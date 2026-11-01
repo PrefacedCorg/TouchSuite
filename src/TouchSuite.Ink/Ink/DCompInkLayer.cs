@@ -89,6 +89,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     private Guid _beginIid;
 
     private readonly List<InkStroke> _strokes = new();
+    private int _nextSplitId = 1_000_000;
     private readonly Stack<UndoEntry> _undo = new();
     private readonly Dictionary<int, InkStroke> _active = new();
     private RectI _dirty = RectI.Empty;
@@ -563,20 +564,38 @@ internal sealed class DCompInkLayer : InkLayerBase
                 {
                     ClearPrediction();
                     var removed = new List<InkStroke>();
+                    var added = new List<InkStroke>();
                     for (int i = _strokes.Count - 1; i >= 0; i--)
                     {
                         InkStroke st = _strokes[i];
                         if (!st.Bounds.Intersects(RectI.Around(er.X, er.Y, er.Radius)))
                             continue;
-                        if (DistanceToPolyline(st, er.X, er.Y) > er.Radius + st.Last.Width / 2f)
+                        float cut = er.Radius + st.Last.Width / 2f;
+                        if (DistanceToPolyline(st, er.X, er.Y) > cut)
                             continue;
+
                         removed.Add(st);
                         _strokes.RemoveAt(i);
                         _active.Remove(st.Id);
                         MarkDirty(st.Bounds);
+
+                        // 面积擦：只切掉圆内的那一段，圆外的部分按连续段保留成新笔画。
+                        foreach (InkStroke part in SplitOutside(st, er.X, er.Y, cut))
+                        {
+                            var splitPart = new InkStroke
+                            {
+                                Id = _nextSplitId++,
+                                Points = part.Points,
+                                Bounds = part.Bounds,
+                                Modeler = null,
+                            };
+                            _strokes.Add(splitPart);
+                            added.Add(splitPart);
+                            MarkDirty(splitPart.Bounds);
+                        }
                     }
-                    if (removed.Count > 0)
-                        _undo.Push(new UndoEntry(Array.Empty<InkStroke>(), removed));
+                    if (removed.Count > 0 || added.Count > 0)
+                        _undo.Push(new UndoEntry(added, removed));
                     break;
                 }
             case CmdTransform tr:
@@ -1044,6 +1063,125 @@ internal sealed class DCompInkLayer : InkLayerBase
     private static float WidthAt(List<InkSample> pts, int i) => pts[i].Width;
 
     /// <summary>
+    /// 把一笔按圆外连续段切开。圆内的采样点以及跨圆边界的插值点被丢掉，
+    /// 每段圆外点重新组成一支笔画；整笔都在圆内时返回空列表。
+    /// </summary>
+    private List<InkStroke> SplitOutside(InkStroke st, float cx, float cy, float radius)
+    {
+        var result = new List<InkStroke>();
+        var current = new List<InkSample>();
+        bool anyOutside = false;
+        List<InkSample> source = DensifySamples(st.Points, 2.0f);
+
+        for (int i = 0; i < source.Count; i++)
+        {
+            InkSample p = source[i];
+            bool inside = Distance(p.X, p.Y, cx, cy) <= radius;
+
+            if (!inside)
+            {
+                if (current.Count == 0 && i > 0)
+                {
+                    InkSample prev = source[i - 1];
+                    AddCircleCrossing(current, prev, p, cx, cy, radius);
+                }
+                current.Add(p);
+                anyOutside = true;
+            }
+            else
+            {
+                if (current.Count > 0)
+                {
+                    InkSample prev = source[i - 1];
+                    AddCircleCrossing(current, prev, p, cx, cy, radius);
+                    FlushSplit(result, current);
+                }
+            }
+        }
+        FlushSplit(result, current);
+
+        if (!anyOutside)
+            result.Clear();
+        return result;
+    }
+
+    private static List<InkSample> DensifySamples(List<InkSample> points, float step)
+    {
+        var result = new List<InkSample>();
+        if (points.Count == 0)
+            return result;
+        result.Add(points[0]);
+        for (int i = 1; i < points.Count; i++)
+        {
+            InkSample a = points[i - 1], b = points[i];
+            float dx = b.X - a.X, dy = b.Y - a.Y;
+            float len = MathF.Sqrt(dx * dx + dy * dy);
+            int n = Math.Max(1, (int)MathF.Ceiling(len / step));
+            for (int k = 1; k <= n; k++)
+            {
+                float t = (float)k / n;
+                result.Add(a with
+                {
+                    X = a.X + dx * t,
+                    Y = a.Y + dy * t,
+                    Width = a.Width + (b.Width - a.Width) * t,
+                    Ticks = 0,
+                });
+            }
+        }
+        return result;
+    }
+
+    private static void FlushSplit(List<InkStroke> output, List<InkSample> points)
+    {
+        if (points.Count >= 2)
+        {
+            var copy = new List<InkSample>(points);
+            output.Add(new InkStroke
+            {
+                Id = 0,
+                Points = copy,
+                Bounds = BoundsOf(copy),
+            });
+        }
+        points.Clear();
+    }
+
+    /// <summary>线段 a→b 与圆的两个交点中，靠近 a 的那个；没有交点就不加。</summary>
+    private static void AddCircleCrossing(List<InkSample> output, InkSample a, InkSample b,
+        float cx, float cy, float radius)
+    {
+        float dx = b.X - a.X, dy = b.Y - a.Y;
+        float fx = a.X - cx, fy = a.Y - cy;
+        float A = dx * dx + dy * dy;
+        if (A < 1e-6f)
+            return;
+        float B = 2 * (fx * dx + fy * dy);
+        float C = fx * fx + fy * fy - radius * radius;
+        float disc = B * B - 4 * A * C;
+        if (disc < 0)
+            return;
+        float root = MathF.Sqrt(disc);
+        float t1 = (-B - root) / (2 * A);
+        float t2 = (-B + root) / (2 * A);
+        float t = t1 is > 0 and < 1 ? t1 : (t2 is > 0 and < 1 ? t2 : -1);
+        if (t < 0)
+            return;
+        output.Add(a with
+        {
+            X = a.X + dx * t,
+            Y = a.Y + dy * t,
+            Width = a.Width + (b.Width - a.Width) * t,
+        });
+    }
+
+    private static float Distance(float x1, float y1, float x2, float y2)
+    {
+        float dx = x1 - x2, dy = y1 - y2;
+        return MathF.Sqrt(dx * dx + dy * dy);
+    }
+
+    /// <summary>
     /// 抬笔收锋：照抄 Inkeys 3 的 <c>ApplyLiveTipTaper</c>。
     ///
     /// <para>① 用<b>时间</b>定窗口：从末点往回取最后 <see cref="LiveTailSeconds"/> 秒那段，
@@ -1057,6 +1195,9 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// </summary>
     private static void ApplyTaper(InkStroke st, double ageSeconds)
     {
+        // 矢量形状（矩形/三角形/直线/圆）用 Ticks=0 创建，明确不要收锋。
+        if (st.Points.Count == 0 || st.Points[0].Ticks == 0)
+            return;
         if (!InkSettings.Taper)
             return;
 

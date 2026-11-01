@@ -33,6 +33,9 @@ public partial class MainWindow : Window
     private double _widthScale = 2.5;
     private double _pressureInfluence;
     private bool _eraserAreaMode;
+    private InkShapeKind _shapeTool;
+    private readonly Dictionary<int, Point> _shapeAnchors = new();
+    private ContextMenu _shapeMenu;
     private double _eraserAreaSize = 40;
     private float _lastContactW;
     private float _lastContactH;
@@ -312,7 +315,8 @@ public partial class MainWindow : Window
     /// </summary>
     private void OnRawMouse(RawMouseInput.Event mouse)
     {
-        if (!_annotating)
+        if (!_annotating || _shapeMenu is { IsOpen: true })
+            return;
             return;
 
         // 触摸被系统提升成鼠标时，Raw HID 触摸与 RawMouse 会同时上报同一根手指；
@@ -328,13 +332,15 @@ public partial class MainWindow : Window
         if (IsOnToolbar(hit))
             return;
 
-        if (mouse.Down)
+        bool down = mouse.Down || (mouse.LeftDown && !_rawMouseDown);
+        bool up = mouse.Up || (!mouse.LeftDown && _rawMouseDown);
+        if (down)
         {
             _rawMouseDown = true;
             PointerDown(MousePointerId, screen, 1f);
             StartRawMouseWatch();
         }
-        else if (mouse.Up)
+        else if (up)
         {
             _rawMouseDown = false;
             PointerUp(MousePointerId);
@@ -560,6 +566,8 @@ public partial class MainWindow : Window
     /// <summary>第二根非手掌手指落下：取消两指已画的湿墨，进入双指平移/缩放/旋转。</summary>
     private bool TryStartGesture(int id, Point p)
     {
+        if (_shapeTool != InkShapeKind.None)
+            return false;
         if (_multiWritingEnabled)
             return false;
         int other = 0;
@@ -1315,6 +1323,16 @@ public partial class MainWindow : Window
         if (_layer is null || _strokeOfPointer.ContainsKey(pointerId))
             return;
 
+        if (_shapeTool != InkShapeKind.None)
+        {
+            if (_shapeAnchors.ContainsKey(pointerId))
+                return;
+            _shapeAnchors[pointerId] = SnapPoint(screenPx);
+            _strokeOfPointer[pointerId] = 0;
+            _lastPointOf[pointerId] = screenPx;
+            return;
+        }
+
         if (pointerId != MousePointerId)
         {
             if (_gestureIgnore.Contains(pointerId))
@@ -1409,6 +1427,12 @@ public partial class MainWindow : Window
         if (_layer is null)
             return;
 
+        if (_shapeAnchors.ContainsKey(pointerId))
+        {
+            _lastPointOf[pointerId] = screenPx;
+            return;
+        }
+
         if (_palmPointers.Contains(pointerId))
         {
             _lastPointOf[pointerId] = screenPx;
@@ -1461,16 +1485,20 @@ public partial class MainWindow : Window
         if (_gestureIgnore.Remove(pointerId))
             return;
 
+        if (_shapeAnchors.Remove(pointerId, out Point shapeAnchor))
+        {
+            Point shapeEnd = _lastPointOf.TryGetValue(pointerId, out Point shapeLast) ? shapeLast : shapeAnchor;
+            _strokeOfPointer.Remove(pointerId);
+            _lastPointOf.Remove(pointerId);
+            DrawShapeDrag(shapeAnchor, SnapPoint(shapeEnd), _shapeTool);
+            return;
+        }
+
         _lastPointOf.Remove(pointerId);
         if (_layer is null || !_strokeOfPointer.Remove(pointerId, out int strokeId))
             return;
         if (strokeId != 0)
         {
-            if (TryRecognizeShape(pointerId, strokeId))
-            {
-                CleanupStrokeTracking(pointerId);
-                return;
-            }
             _lastCommittedStrokeId = strokeId;
             _lastCommittedTicks = Environment.TickCount64;
             RememberRegularEndpoints(pointerId);
@@ -1736,6 +1764,183 @@ public partial class MainWindow : Window
         InkSettings.Width = _width;
         InkSettings.Save();
         UpdateStatus();
+    }
+
+    private void OnShapeMenu(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu
+        {
+            PlacementTarget = ShapeButton,
+            Placement = PlacementMode.Bottom,
+        };
+        _shapeMenu = menu;
+        menu.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(_shapeMenu, menu))
+                _shapeMenu = null;
+        };
+        AddShapeMenuItem(menu, "直线", InkShapeKind.Line);
+        AddShapeMenuItem(menu, "矩形", InkShapeKind.Rectangle);
+        AddShapeMenuItem(menu, "正方形", InkShapeKind.Square);
+        AddShapeMenuItem(menu, "等边三角形", InkShapeKind.TriangleEquilateral);
+        AddShapeMenuItem(menu, "等腰三角形", InkShapeKind.TriangleIsosceles);
+        AddShapeMenuItem(menu, "直角三角形", InkShapeKind.TriangleRight);
+        AddShapeMenuItem(menu, "圆", InkShapeKind.Circle);
+        AddShapeMenuItem(menu, "椭圆", InkShapeKind.Ellipse);
+        menu.Items.Add(new Separator());
+        AddShapeMenuItem(menu, "退出几何", InkShapeKind.None);
+        menu.IsOpen = true;
+    }
+
+    private void AddShapeMenuItem(ContextMenu menu, string label, InkShapeKind kind)
+    {
+        var item = new MenuItem { Header = label };
+        item.Click += (_, _) => SelectShapeTool(kind);
+        menu.Items.Add(item);
+    }
+
+    private void SelectShapeTool(InkShapeKind kind)
+    {
+        _shapeMenu?.IsOpen = false;
+        _shapeMenu = null;
+
+        // 菜单点击的按下/抬起可能落在弹层窗口上而没走 PointerUp，清掉误开的鼠标笔画。
+        if (_strokeOfPointer.Remove(MousePointerId, out int staleStroke) && staleStroke != 0)
+            _layer?.Cancel(staleStroke);
+        _lastPointOf.Remove(MousePointerId);
+        _shapeAnchors.Remove(MousePointerId);
+        _rawMouseDown = false;
+        RawMouseInput.ResetButtons();
+
+        _shapeTool = kind;
+        ShapeButton.Content = kind == InkShapeKind.None ? "几何" : kind switch
+        {
+            InkShapeKind.Line => "直线",
+            InkShapeKind.Rectangle => "矩形",
+            InkShapeKind.Square => "正方形",
+            InkShapeKind.TriangleEquilateral => "等边三角",
+            InkShapeKind.TriangleIsosceles => "等腰三角",
+            InkShapeKind.TriangleRight => "直角三角",
+            InkShapeKind.Circle => "圆",
+            InkShapeKind.Ellipse => "椭圆",
+            _ => "几何",
+        };
+        if (kind == InkShapeKind.None)
+            return;
+        _tool = InkToolKind.Pen;
+        _annotating = true;
+        ToolPen.IsChecked = true;
+        ToolEraser.IsChecked = false;
+        ModeAnnotate.IsChecked = true;
+        ModeMouse.IsChecked = false;
+        UpdateStatus();
+    }
+
+    /// <summary>几何菜单：按住起点拖到终点，松手直接生成对应图形（不做手写识别）。</summary>
+    private void DrawShapeDrag(Point a, Point b, InkShapeKind kind)
+    {
+        if (_layer is null)
+            return;
+        List<Point> points = BuildShapePoints(kind, a, b);
+        if (points.Count < 2)
+            return;
+
+        int id = ++_strokeSeq;
+        InkSample prototype = MakeSample(points[0], 1f) with { Ticks = 0 };
+        _layer.Begin(id, prototype);
+        for (int i = 1; i < points.Count; i++)
+            _layer.Extend(id, prototype with { X = (float)points[i].X, Y = (float)points[i].Y });
+        _layer.End(id);
+        _lastCommittedStrokeId = id;
+        _lastCommittedTicks = Environment.TickCount64;
+        RememberSnapPoints(points);
+        Log.Write($"[几何] 菜单绘制 {kind}，点数={points.Count}");
+    }
+
+    private static List<Point> BuildShapePoints(InkShapeKind kind, Point a, Point b)
+    {
+        var pts = new List<Point>();
+        double l = Math.Min(a.X, b.X), r = Math.Max(a.X, b.X);
+        double t = Math.Min(a.Y, b.Y), bt = Math.Max(a.Y, b.Y);
+        double w = r - l, h = bt - t;
+        if (w < 2 || h < 2)
+            return pts;
+
+        switch (kind)
+        {
+            case InkShapeKind.Line:
+                pts.Add(a);
+                pts.Add(b);
+                break;
+            case InkShapeKind.Rectangle:
+                pts.Add(new Point(l, t)); pts.Add(new Point(r, t));
+                pts.Add(new Point(r, bt)); pts.Add(new Point(l, bt));
+                pts.Add(new Point(l, t));
+                break;
+            case InkShapeKind.Square:
+                {
+                    double side = Math.Min(w, h);
+                    double x2 = a.X + Math.Sign(b.X - a.X) * side;
+                    double y2 = a.Y + Math.Sign(b.Y - a.Y) * side;
+                    double sl = Math.Min(a.X, x2), sr = Math.Max(a.X, x2);
+                    double st = Math.Min(a.Y, y2), sb = Math.Max(a.Y, y2);
+                    pts.Add(new Point(sl, st)); pts.Add(new Point(sr, st));
+                    pts.Add(new Point(sr, sb)); pts.Add(new Point(sl, sb));
+                    pts.Add(new Point(sl, st));
+                    break;
+                }
+            case InkShapeKind.TriangleEquilateral:
+                {
+                    double side = w;
+                    double height = Math.Sqrt(3) / 2 * side;
+                    if (height > h)
+                    {
+                        height = h;
+                        side = 2 * height / Math.Sqrt(3);
+                    }
+                    double cx = (l + r) / 2;
+                    pts.Add(new Point(cx - side / 2, bt));
+                    pts.Add(new Point(cx + side / 2, bt));
+                    pts.Add(new Point(cx, bt - height));
+                    pts.Add(new Point(cx - side / 2, bt));
+                    break;
+                }
+            case InkShapeKind.TriangleIsosceles:
+                pts.Add(new Point(l, bt));
+                pts.Add(new Point(r, bt));
+                pts.Add(new Point((l + r) / 2, t));
+                pts.Add(new Point(l, bt));
+                break;
+            case InkShapeKind.TriangleRight:
+                pts.Add(new Point(l, bt));
+                pts.Add(new Point(r, bt));
+                pts.Add(new Point(l, t));
+                pts.Add(new Point(l, bt));
+                break;
+            case InkShapeKind.Circle:
+                {
+                    double cx = (l + r) / 2, cy = (t + bt) / 2;
+                    double radius = Math.Min(w, h) / 2;
+                    for (int i = 0; i <= 72; i++)
+                    {
+                        double ang = Math.PI * 2 * i / 72;
+                        pts.Add(new Point(cx + radius * Math.Cos(ang), cy + radius * Math.Sin(ang)));
+                    }
+                    break;
+                }
+            case InkShapeKind.Ellipse:
+                {
+                    double cx = (l + r) / 2, cy = (t + bt) / 2;
+                    double rx = w / 2, ry = h / 2;
+                    for (int i = 0; i <= 72; i++)
+                    {
+                        double ang = Math.PI * 2 * i / 72;
+                        pts.Add(new Point(cx + rx * Math.Cos(ang), cy + ry * Math.Sin(ang)));
+                    }
+                    break;
+                }
+        }
+        return pts;
     }
 
     private void OnEraserModeChanged(object sender, SelectionChangedEventArgs e)

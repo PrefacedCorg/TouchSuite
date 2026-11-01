@@ -19,7 +19,7 @@ internal static class RawMouseInput
     private const ushort RI_MOUSE_LEFT_BUTTON_DOWN = 0x0001;
     private const ushort RI_MOUSE_LEFT_BUTTON_UP = 0x0002;
 
-    public readonly record struct Event(int X, int Y, bool Down, bool Up, bool Move, ushort ButtonFlags, uint Extra);
+    public readonly record struct Event(int X, int Y, bool Down, bool Up, bool Move, ushort ButtonFlags, uint Extra, bool LeftDown);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICE
@@ -76,6 +76,9 @@ internal static class RawMouseInput
     private static bool _leftDown;
 
     public static bool IsLeftButtonDown => (GetAsyncKeyState(0x01) & 0x8000) != 0;
+
+    /// <summary>弹层/菜单吞掉鼠标消息后，把按键沿状态重新对齐到物理键。</summary>
+    public static void ResetButtons() => _leftDown = IsLeftButtonDown;
 
     public static bool Register(IntPtr hwnd, out int error)
     {
@@ -157,7 +160,7 @@ internal static class RawMouseInput
                 return false;
             }
 
-            ev = new Event(p.X, p.Y, down, up, !down && !up, mouse.usButtonFlags, extra);
+            ev = new Event(p.X, p.Y, down, up, !down && !up, mouse.usButtonFlags, extra, keyDown);
             return true;
         }
         catch (Exception ex)

@@ -58,6 +58,7 @@
         <ToggleButton x:Name="ToolMultiWrite" Style="{StaticResource ToolToggle}" Content="多指书写" IsChecked="False" Click="OnToolMultiWrite" />
         <ToggleButton x:Name="ToolPalm" Style="{StaticResource ToolToggle}" Content="手掌擦" IsChecked="True" Click="OnToolPalm" />
         <ToggleButton x:Name="ToolGesture" Style="{StaticResource ToolToggle}" Content="双指手势" IsChecked="True" Click="OnToolGesture" />
+        <Button x:Name="ShapeButton" Style="{StaticResource ToolButton}" Content="几何" Click="OnShapeMenu" />
         <Border Style="{StaticResource Divider}" />
         <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF1A1A1A" Tag="#FF1A1A1A" Click="OnSwatch" />
         <Button Style="{StaticResource ToolButton}" Width="26" Background="#FFE23D3D" Tag="#FFE23D3D" Click="OnSwatch" />
