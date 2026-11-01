@@ -70,6 +70,17 @@ internal static class ShapeRecognizer
         if (corners.Count > 1 && Distance(corners[0], corners[^1]) < 2.0)
             corners.RemoveAt(corners.Count - 1);
 
+        // 手画的闭合图形终点常差几像素，RDP 会在起点附近多留一个拐点；
+        // 把离起点很近的末尾拐点并回起点，避免矩形/三角形多一个顶点。
+        if (closed)
+        {
+            double merge = Math.Max(6.0, diag * 0.08);
+            while (corners.Count > 3 && Distance(corners[^1], corners[0]) < merge)
+                corners.RemoveAt(corners.Count - 1);
+            if (corners.Count == 4 && Distance(corners[^1], corners[0]) < merge)
+                corners.RemoveAt(corners.Count - 1);
+        }
+
         if (closed)
         {
             var poly = corners.ToList();
