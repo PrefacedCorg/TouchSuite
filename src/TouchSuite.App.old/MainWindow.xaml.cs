@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text;
 using System.Windows;
 using System.Windows.Controls;
@@ -498,8 +497,12 @@ public partial class MainWindow : Window
 
         var axis = new Line
         {
-            X1 = startX, Y1 = baseline, X2 = startX + maxLen, Y2 = baseline,
-            Stroke = Brushes.Black, StrokeThickness = 1.5,
+            X1 = startX,
+            Y1 = baseline,
+            X2 = startX + maxLen,
+            Y2 = baseline,
+            Stroke = Brushes.Black,
+            StrokeThickness = 1.5,
         };
         RulerCanvas.Children.Add(axis);
 
@@ -510,8 +513,12 @@ public partial class MainWindow : Window
             double x = startX + cm * cmDiu;
             var tick = new Line
             {
-                X1 = x, Y1 = baseline, X2 = x, Y2 = baseline - (cm % 5 == 0 ? 14 : 8),
-                Stroke = Brushes.Black, StrokeThickness = 1,
+                X1 = x,
+                Y1 = baseline,
+                X2 = x,
+                Y2 = baseline - (cm % 5 == 0 ? 14 : 8),
+                Stroke = Brushes.Black,
+                StrokeThickness = 1,
             };
             RulerCanvas.Children.Add(tick);
 
@@ -547,8 +554,12 @@ public partial class MainWindow : Window
 
         var axis = new Line
         {
-            X1 = baseline, Y1 = startY, X2 = baseline, Y2 = startY + maxLen,
-            Stroke = Brushes.Black, StrokeThickness = 1.5,
+            X1 = baseline,
+            Y1 = startY,
+            X2 = baseline,
+            Y2 = startY + maxLen,
+            Stroke = Brushes.Black,
+            StrokeThickness = 1.5,
         };
         RulerCanvasV.Children.Add(axis);
 
@@ -559,8 +570,12 @@ public partial class MainWindow : Window
             double y = startY + cm * cmDiu;
             var tick = new Line
             {
-                X1 = baseline, Y1 = y, X2 = baseline + (cm % 5 == 0 ? 14 : 8), Y2 = y,
-                Stroke = Brushes.Black, StrokeThickness = 1,
+                X1 = baseline,
+                Y1 = y,
+                X2 = baseline + (cm % 5 == 0 ? 14 : 8),
+                Y2 = y,
+                Stroke = Brushes.Black,
+                StrokeThickness = 1,
             };
             RulerCanvasV.Children.Add(tick);
 

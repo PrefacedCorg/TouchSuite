@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -297,181 +296,181 @@ public partial class MainWindow : Window
 
     private void BuildTable(HidApi.HidDevice d)
     {
-      lock (_lock)   // 解码线程同时在跑：重建整份解码状态期间必须持锁
-      {
-        _selected = d;
-        _epoch++;                                // 作废在途的旧设备帧
-        _frames = 0;
-        _lastHex = "";
-        _lastHexLen = 0;
-        _frameIndex = 0;
-        _rawContacts.Clear();
-
-        Rows.Children.Clear();
-        _rows.Clear();
-        _reportLines.Clear();
-        _reportIndex.Clear();
-        _probeLinks.Clear();
-        _logLines.Clear();
-        _pendingLog.Clear();
-        _probeContactCount = null;
-        _lastSubSig = null;                      // 换设备后第一帧不算跳变
-        _allowAnyLink = false;
-        _visLinks.Clear();
-        _rawVisuals.Clear();
-
-        List<HidApi.ValueCap> inVals = HidApi.ValueCaps(d.Preparsed, HidApi.ReportTypeInput, d.Caps.NumberInputValueCaps);
-        List<HidApi.ButtonCap> inBtns = HidApi.ButtonCaps(d.Preparsed, HidApi.ReportTypeInput, d.Caps.NumberInputButtonCaps);
-        List<HidApi.ValueCap> outVals = HidApi.ValueCaps(d.Preparsed, HidApi.ReportTypeOutput, d.Caps.NumberOutputValueCaps);
-        List<HidApi.ButtonCap> outBtns = HidApi.ButtonCaps(d.Preparsed, HidApi.ReportTypeOutput, d.Caps.NumberOutputButtonCaps);
-        List<HidApi.ValueCap> feaVals = HidApi.ValueCaps(d.Preparsed, HidApi.ReportTypeFeature, d.Caps.NumberFeatureValueCaps);
-        List<HidApi.ButtonCap> feaBtns = HidApi.ButtonCaps(d.Preparsed, HidApi.ReportTypeFeature, d.Caps.NumberFeatureButtonCaps);
-
-        StartGrid();
-        AddCells("页", "Usage", "Link", "逻辑 / 物理 / RC（Report Count×位数）/ 属性", "当前值", isHeader: true);
-        AddNote("RC = Report Count × 报文位宽；范围 / 别名 = 范围帽 / 别名帽；ID = 报文 ID；Link = 触点（LinkCollection）；页列与 Link 列重复值已合并。", DimBrush, mono: false);
-        int linkGroups = inVals.Where(c => c.LinkCollection != 0).Select(c => c.LinkCollection).Distinct().Count();
-        _declaredSlots = linkGroups;
-        HidApi.ValueCap? maxCap = feaVals.FirstOrDefault(c => c.UsagePage == 0x0D && c.UsageMin == 0x55);
-        AddNote($"触点由描述符声明：Link 组 {linkGroups} 个"
-                + (maxCap is null ? "" : $"；最大接触数（特征 0x0D:0x55）逻辑 {maxCap.LogicalMin}..{maxCap.LogicalMax}")
-                + "；运行时每帧实际按下的 Link 见状态栏（接触数量 0x0D:0x54）。", DimBrush, mono: false);
-
-        // ---- 输入 · 值：按 页 → Link → usage 排序，页列/Link 列只显示第一次；数组帽（RC>1）实时解 ----
-        AddSection($"输入 · 值（{inVals.Count}）");
-        _contactCountRow = null;
-        var valEntries = new List<(ushort Page, ushort Link, ushort Usage, HidApi.ValueCap Cap, bool Live, bool Array)>();
-        foreach (HidApi.ValueCap c in inVals)
+        lock (_lock)   // 解码线程同时在跑：重建整份解码状态期间必须持锁
         {
-            TrackVisualCap(c);
-            int count = c.IsRange ? c.UsageMax - c.UsageMin + 1 : 1;
-            if (c.ReportCount > 1)
+            _selected = d;
+            _epoch++;                                // 作废在途的旧设备帧
+            _frames = 0;
+            _lastHex = "";
+            _lastHexLen = 0;
+            _frameIndex = 0;
+            _rawContacts.Clear();
+
+            Rows.Children.Clear();
+            _rows.Clear();
+            _reportLines.Clear();
+            _reportIndex.Clear();
+            _probeLinks.Clear();
+            _logLines.Clear();
+            _pendingLog.Clear();
+            _probeContactCount = null;
+            _lastSubSig = null;                      // 换设备后第一帧不算跳变
+            _allowAnyLink = false;
+            _visLinks.Clear();
+            _rawVisuals.Clear();
+
+            List<HidApi.ValueCap> inVals = HidApi.ValueCaps(d.Preparsed, HidApi.ReportTypeInput, d.Caps.NumberInputValueCaps);
+            List<HidApi.ButtonCap> inBtns = HidApi.ButtonCaps(d.Preparsed, HidApi.ReportTypeInput, d.Caps.NumberInputButtonCaps);
+            List<HidApi.ValueCap> outVals = HidApi.ValueCaps(d.Preparsed, HidApi.ReportTypeOutput, d.Caps.NumberOutputValueCaps);
+            List<HidApi.ButtonCap> outBtns = HidApi.ButtonCaps(d.Preparsed, HidApi.ReportTypeOutput, d.Caps.NumberOutputButtonCaps);
+            List<HidApi.ValueCap> feaVals = HidApi.ValueCaps(d.Preparsed, HidApi.ReportTypeFeature, d.Caps.NumberFeatureValueCaps);
+            List<HidApi.ButtonCap> feaBtns = HidApi.ButtonCaps(d.Preparsed, HidApi.ReportTypeFeature, d.Caps.NumberFeatureButtonCaps);
+
+            StartGrid();
+            AddCells("页", "Usage", "Link", "逻辑 / 物理 / RC（Report Count×位数）/ 属性", "当前值", isHeader: true);
+            AddNote("RC = Report Count × 报文位宽；范围 / 别名 = 范围帽 / 别名帽；ID = 报文 ID；Link = 触点（LinkCollection）；页列与 Link 列重复值已合并。", DimBrush, mono: false);
+            int linkGroups = inVals.Where(c => c.LinkCollection != 0).Select(c => c.LinkCollection).Distinct().Count();
+            _declaredSlots = linkGroups;
+            HidApi.ValueCap? maxCap = feaVals.FirstOrDefault(c => c.UsagePage == 0x0D && c.UsageMin == 0x55);
+            AddNote($"触点由描述符声明：Link 组 {linkGroups} 个"
+                    + (maxCap is null ? "" : $"；最大接触数（特征 0x0D:0x55）逻辑 {maxCap.LogicalMin}..{maxCap.LogicalMax}")
+                    + "；运行时每帧实际按下的 Link 见状态栏（接触数量 0x0D:0x54）。", DimBrush, mono: false);
+
+            // ---- 输入 · 值：按 页 → Link → usage 排序，页列/Link 列只显示第一次；数组帽（RC>1）实时解 ----
+            AddSection($"输入 · 值（{inVals.Count}）");
+            _contactCountRow = null;
+            var valEntries = new List<(ushort Page, ushort Link, ushort Usage, HidApi.ValueCap Cap, bool Live, bool Array)>();
+            foreach (HidApi.ValueCap c in inVals)
             {
-                valEntries.Add((c.UsagePage, c.LinkCollection, c.UsageMin, c, true, true));
-                continue;
+                TrackVisualCap(c);
+                int count = c.IsRange ? c.UsageMax - c.UsageMin + 1 : 1;
+                if (c.ReportCount > 1)
+                {
+                    valEntries.Add((c.UsagePage, c.LinkCollection, c.UsageMin, c, true, true));
+                    continue;
+                }
+                if (count > 16)
+                {
+                    valEntries.Add((c.UsagePage, c.LinkCollection, c.UsageMin, c, false, false));
+                    continue;
+                }
+                for (int u = c.UsageMin; u <= c.UsageMax; u++)
+                    valEntries.Add((c.UsagePage, c.LinkCollection, (ushort)u, c, true, false));
             }
-            if (count > 16)
+            List<ushort> pageOrder = valEntries.Select(x => x.Page).Distinct().ToList();
+            valEntries = valEntries.OrderBy(x => pageOrder.IndexOf(x.Page)).ThenBy(x => x.Link).ThenBy(x => x.Usage).ToList();
+
+            ushort prevPage = ushort.MaxValue, prevLink = ushort.MaxValue;
+            foreach (var (page, link, usage, cap, live, isArray) in valEntries)
             {
-                valEntries.Add((c.UsagePage, c.LinkCollection, c.UsageMin, c, false, false));
-                continue;
+                string pageText = page != prevPage ? HidApi.PageText(page) : "";
+                string linkText = link != prevLink ? link.ToString() : "";
+                prevPage = page;
+                prevLink = link;
+
+                string rangeText = HidApi.RangeText(cap);
+                if (!live)
+                    rangeText += $"　（范围 {cap.UsageMax - cap.UsageMin + 1} 项，不实时解）";
+
+                LiveRow? liveRow = live ? new LiveRow { Cap = cap, Page = page, Link = link, Usage = usage, IsArray = isArray } : null;
+                if (liveRow is not null && page == 0x0D && usage == 0x54)
+                    _contactCountRow = liveRow;
+                AddDataRow(pageText, HidApi.UsageLabel(page, usage) + (isArray ? "（数组）" : ""), linkText, rangeText, liveRow);
             }
-            for (int u = c.UsageMin; u <= c.UsageMax; u++)
-                valEntries.Add((c.UsagePage, c.LinkCollection, (ushort)u, c, true, false));
-        }
-        List<ushort> pageOrder = valEntries.Select(x => x.Page).Distinct().ToList();
-        valEntries = valEntries.OrderBy(x => pageOrder.IndexOf(x.Page)).ThenBy(x => x.Link).ThenBy(x => x.Usage).ToList();
+            if (inVals.Count == 0)
+                AddDataRow("", "", "", "（无）", null);
 
-        ushort prevPage = ushort.MaxValue, prevLink = ushort.MaxValue;
-        foreach (var (page, link, usage, cap, live, isArray) in valEntries)
-        {
-            string pageText = page != prevPage ? HidApi.PageText(page) : "";
-            string linkText = link != prevLink ? link.ToString() : "";
-            prevPage = page;
-            prevLink = link;
-
-            string rangeText = HidApi.RangeText(cap);
-            if (!live)
-                rangeText += $"　（范围 {cap.UsageMax - cap.UsageMin + 1} 项，不实时解）";
-
-            LiveRow? liveRow = live ? new LiveRow { Cap = cap, Page = page, Link = link, Usage = usage, IsArray = isArray } : null;
-            if (liveRow is not null && page == 0x0D && usage == 0x54)
-                _contactCountRow = liveRow;
-            AddDataRow(pageText, HidApi.UsageLabel(page, usage) + (isArray ? "（数组）" : ""), linkText, rangeText, liveRow);
-        }
-        if (inVals.Count == 0)
-            AddDataRow("", "", "", "（无）", null);
-
-        // ---- 输入 · 按钮 ----
-        AddSection($"输入 · 按钮（{inBtns.Count}）");
-        var btnEntries = new List<(ushort Page, ushort Link, ushort Usage, HidApi.ButtonCap Btn, bool Summary)>();
-        foreach (HidApi.ButtonCap b in inBtns)
-        {
-            int count = b.IsRange ? b.UsageMax - b.UsageMin + 1 : 1;
-            if (count > 4)
+            // ---- 输入 · 按钮 ----
+            AddSection($"输入 · 按钮（{inBtns.Count}）");
+            var btnEntries = new List<(ushort Page, ushort Link, ushort Usage, HidApi.ButtonCap Btn, bool Summary)>();
+            foreach (HidApi.ButtonCap b in inBtns)
             {
-                btnEntries.Add((b.UsagePage, b.LinkCollection, 0, b, true));
-                continue;
+                int count = b.IsRange ? b.UsageMax - b.UsageMin + 1 : 1;
+                if (count > 4)
+                {
+                    btnEntries.Add((b.UsagePage, b.LinkCollection, 0, b, true));
+                    continue;
+                }
+                for (int u = b.UsageMin; u <= b.UsageMax; u++)
+                    btnEntries.Add((b.UsagePage, b.LinkCollection, (ushort)u, b, false));
             }
-            for (int u = b.UsageMin; u <= b.UsageMax; u++)
-                btnEntries.Add((b.UsagePage, b.LinkCollection, (ushort)u, b, false));
-        }
-        List<ushort> btnPageOrder = btnEntries.Select(x => x.Page).Distinct().ToList();
-        btnEntries = btnEntries.OrderBy(x => btnPageOrder.IndexOf(x.Page)).ThenBy(x => x.Link).ThenBy(x => x.Usage).ToList();
+            List<ushort> btnPageOrder = btnEntries.Select(x => x.Page).Distinct().ToList();
+            btnEntries = btnEntries.OrderBy(x => btnPageOrder.IndexOf(x.Page)).ThenBy(x => x.Link).ThenBy(x => x.Usage).ToList();
 
-        foreach (HidApi.ButtonCap b in inBtns)
-            TrackVisualButton(b);   // 记下各 Link 的「笔尖接触」，左侧红圈据此判断哪几个槽位真的按下
+            foreach (HidApi.ButtonCap b in inBtns)
+                TrackVisualButton(b);   // 记下各 Link 的「笔尖接触」，左侧红圈据此判断哪几个槽位真的按下
 
-        prevPage = prevLink = ushort.MaxValue;
-        foreach (var (page, link, usage, btn, summary) in btnEntries)
-        {
-            string pageText = page != prevPage ? HidApi.PageText(page) : "";
-            string linkText = link != prevLink ? link.ToString() : "";
-            prevPage = page;
-            prevLink = link;
-
-            string rangeText = HidApi.RangeText(btn) + (summary ? "　（按下汇总）" : "");
-            var liveRow = new LiveRow { Btn = btn, Page = page, Link = link, Usage = usage, IsButton = true, Summary = summary };
-            AddDataRow(pageText, summary ? "（整段）" : HidApi.UsageLabel(page, usage), linkText, rangeText, liveRow);
-        }
-        if (inBtns.Count == 0)
-            AddDataRow("", "", "", "（无）", null);
-
-        // ---- 输出 / 特征（仅范围） ----
-        AddSection($"输出（值 {outVals.Count} / 按钮 {outBtns.Count}）　特征（值 {feaVals.Count} / 按钮 {feaBtns.Count}）　仅列范围");
-        int others = 0;
-        foreach (HidApi.ValueCap c in outVals) { AddStaticCap(c); others++; }
-        foreach (HidApi.ButtonCap b in outBtns) { AddStaticBtn(b); others++; }
-        foreach (HidApi.ValueCap c in feaVals) { AddStaticCap(c); others++; }
-        foreach (HidApi.ButtonCap b in feaBtns) { AddStaticBtn(b); others++; }
-        if (others == 0)
-            AddDataRow("", "", "", "（无）", null);
-
-        // ---- 探针：每份子报文逐 Link 解码（看 5 指时哪几个槽位真的活着） ----
-        _probeContactCount = inVals.FirstOrDefault(c => c.UsagePage == 0x0D && c.UsageMin == 0x54 && c.ReportCount <= 1);
-        List<ushort> probeLinks = inVals.Where(c => c.LinkCollection != 0).Select(c => c.LinkCollection)
-            .Concat(inBtns.Where(b => b.LinkCollection != 0).Select(b => b.LinkCollection))
-            .Distinct().OrderBy(x => x).ToList();
-        foreach (ushort link in probeLinks)
-        {
-            _probeLinks.Add((link,
-                inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x0D && c.UsageMin == 0x51 && c.ReportCount <= 1),
-                inBtns.FirstOrDefault(b => b.LinkCollection == link && b.UsagePage == 0x0D && !b.IsRange),
-                inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x01 && c.UsageMin == 0x30 && c.ReportCount <= 1),
-                inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x01 && c.UsageMin == 0x31 && c.ReportCount <= 1),
-                inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x0D && c.UsageMin == 0x48 && c.ReportCount <= 1),
-                inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x0D && c.UsageMin == 0x49 && c.ReportCount <= 1)));
-        }
-
-        // 报文日志放在表格外（内容很长，放进表格会撑开 Auto 列宽）
-        AddNote("最近报文（每份子报文逐 Link 解码，4 帧取 1 条）", HeaderBrush, mono: false, bold: true);
-        for (int i = 0; i < LogLineCount; i++)
-        {
-            var tb = new TextBlock
+            prevPage = prevLink = ushort.MaxValue;
+            foreach (var (page, link, usage, btn, summary) in btnEntries)
             {
-                Text = "",
-                FontFamily = new FontFamily("Consolas"),
-                FontSize = 11.5,
-                Foreground = MonoBrush,
-                TextWrapping = TextWrapping.NoWrap,
-                HorizontalAlignment = HorizontalAlignment.Left,
-                TextAlignment = TextAlignment.Left,
-                Margin = new Thickness(0, 1, 0, 1),
-            };
-            Rows.Children.Add(tb);
-            _logLines.Add(tb);
-        }
+                string pageText = page != prevPage ? HidApi.PageText(page) : "";
+                string linkText = link != prevLink ? link.ToString() : "";
+                prevPage = page;
+                prevLink = link;
 
-        // ---- 日志：完整能力表（供离线分析） ----
-        Log.Info($"=== 能力表 {HidApi.TlcText(d.UsagePage, d.Usage)}：值帽 {inVals.Count}，按钮帽 {inBtns.Count}，Link 组 {linkGroups}，最大接触数 {(maxCap is null ? "未声明" : $"{maxCap.LogicalMin}..{maxCap.LogicalMax}")}，输入报文 {d.Caps.InputReportByteLength}B ===");
-        foreach (HidApi.ValueCap v in inVals)
-            Log.Info($"  值帽 {HidApi.UsageLabel(v.UsagePage, v.UsageMin)} L{v.LinkCollection} {HidApi.RangeText(v)}");
-        foreach (HidApi.ButtonCap b in inBtns)
-            Log.Info($"  按钮帽 {HidApi.UsageLabel(b.UsagePage, b.UsageMin)} L{b.LinkCollection} {HidApi.RangeText(b)}");
+                string rangeText = HidApi.RangeText(btn) + (summary ? "　（按下汇总）" : "");
+                var liveRow = new LiveRow { Btn = btn, Page = page, Link = link, Usage = usage, IsButton = true, Summary = summary };
+                AddDataRow(pageText, summary ? "（整段）" : HidApi.UsageLabel(page, usage), linkText, rangeText, liveRow);
+            }
+            if (inBtns.Count == 0)
+                AddDataRow("", "", "", "（无）", null);
 
-        _canvasView = BuildCanvasView();   // 换设备立刻清掉画布上的旧接触
-      }   // end lock(_lock)
+            // ---- 输出 / 特征（仅范围） ----
+            AddSection($"输出（值 {outVals.Count} / 按钮 {outBtns.Count}）　特征（值 {feaVals.Count} / 按钮 {feaBtns.Count}）　仅列范围");
+            int others = 0;
+            foreach (HidApi.ValueCap c in outVals) { AddStaticCap(c); others++; }
+            foreach (HidApi.ButtonCap b in outBtns) { AddStaticBtn(b); others++; }
+            foreach (HidApi.ValueCap c in feaVals) { AddStaticCap(c); others++; }
+            foreach (HidApi.ButtonCap b in feaBtns) { AddStaticBtn(b); others++; }
+            if (others == 0)
+                AddDataRow("", "", "", "（无）", null);
 
-      RequestRender();
+            // ---- 探针：每份子报文逐 Link 解码（看 5 指时哪几个槽位真的活着） ----
+            _probeContactCount = inVals.FirstOrDefault(c => c.UsagePage == 0x0D && c.UsageMin == 0x54 && c.ReportCount <= 1);
+            List<ushort> probeLinks = inVals.Where(c => c.LinkCollection != 0).Select(c => c.LinkCollection)
+                .Concat(inBtns.Where(b => b.LinkCollection != 0).Select(b => b.LinkCollection))
+                .Distinct().OrderBy(x => x).ToList();
+            foreach (ushort link in probeLinks)
+            {
+                _probeLinks.Add((link,
+                    inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x0D && c.UsageMin == 0x51 && c.ReportCount <= 1),
+                    inBtns.FirstOrDefault(b => b.LinkCollection == link && b.UsagePage == 0x0D && !b.IsRange),
+                    inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x01 && c.UsageMin == 0x30 && c.ReportCount <= 1),
+                    inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x01 && c.UsageMin == 0x31 && c.ReportCount <= 1),
+                    inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x0D && c.UsageMin == 0x48 && c.ReportCount <= 1),
+                    inVals.FirstOrDefault(c => c.LinkCollection == link && c.UsagePage == 0x0D && c.UsageMin == 0x49 && c.ReportCount <= 1)));
+            }
+
+            // 报文日志放在表格外（内容很长，放进表格会撑开 Auto 列宽）
+            AddNote("最近报文（每份子报文逐 Link 解码，4 帧取 1 条）", HeaderBrush, mono: false, bold: true);
+            for (int i = 0; i < LogLineCount; i++)
+            {
+                var tb = new TextBlock
+                {
+                    Text = "",
+                    FontFamily = new FontFamily("Consolas"),
+                    FontSize = 11.5,
+                    Foreground = MonoBrush,
+                    TextWrapping = TextWrapping.NoWrap,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    TextAlignment = TextAlignment.Left,
+                    Margin = new Thickness(0, 1, 0, 1),
+                };
+                Rows.Children.Add(tb);
+                _logLines.Add(tb);
+            }
+
+            // ---- 日志：完整能力表（供离线分析） ----
+            Log.Info($"=== 能力表 {HidApi.TlcText(d.UsagePage, d.Usage)}：值帽 {inVals.Count}，按钮帽 {inBtns.Count}，Link 组 {linkGroups}，最大接触数 {(maxCap is null ? "未声明" : $"{maxCap.LogicalMin}..{maxCap.LogicalMax}")}，输入报文 {d.Caps.InputReportByteLength}B ===");
+            foreach (HidApi.ValueCap v in inVals)
+                Log.Info($"  值帽 {HidApi.UsageLabel(v.UsagePage, v.UsageMin)} L{v.LinkCollection} {HidApi.RangeText(v)}");
+            foreach (HidApi.ButtonCap b in inBtns)
+                Log.Info($"  按钮帽 {HidApi.UsageLabel(b.UsagePage, b.UsageMin)} L{b.LinkCollection} {HidApi.RangeText(b)}");
+
+            _canvasView = BuildCanvasView();   // 换设备立刻清掉画布上的旧接触
+        }   // end lock(_lock)
+
+        RequestRender();
     }
 
     /// <summary>把一份子报文解码成一行：报文ID、接触数量、以及每个"活着"的 Link 的 CID/TS/X/Y/W/H。</summary>
@@ -1109,7 +1108,12 @@ public partial class MainWindow : Window
             // 槽位号做 key（ContactID 有的设备一直是 0/1，碰撞了就看不出多指）
             _rawContacts[lc.Link] = new RawContact
             {
-                Xn = xv, Yn = yv, Wn = wn, Hn = hn, AzDeg = az, Seen = Compat.NowMs(),
+                Xn = xv,
+                Yn = yv,
+                Wn = wn,
+                Hn = hn,
+                AzDeg = az,
+                Seen = Compat.NowMs(),
             };
         }
     }

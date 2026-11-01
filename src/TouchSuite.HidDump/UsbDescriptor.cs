@@ -276,7 +276,8 @@ internal static class UsbDescriptor
         return false;
     }
 
-    private static bool PortMatches(IntPtr hub, int connectionIndex, ushort vid, ushort pid)    {
+    private static bool PortMatches(IntPtr hub, int connectionIndex, ushort vid, ushort pid)
+    {
         var info = new byte[256];
         BitConverter.GetBytes(connectionIndex).CopyTo(info, 0);
         if (!DeviceIoControl(hub, IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX, info, 4, info, (uint)info.Length, out _, IntPtr.Zero))

@@ -98,12 +98,12 @@ internal static class ReportDescriptor
                         case 0x3: text = $"{ind}Physical Min ({sval})"; break;
                         case 0x4: text = $"{ind}Physical Max ({sval})"; break;
                         case 0x5:
-                        {
-                            int e = (int)(uval & 0xF);   // 指数按 4 位补码显示（0x0E = -2）
-                            if (e >= 8) e -= 16;
-                            text = $"{ind}Unit Exponent ({e})";
-                            break;
-                        }
+                            {
+                                int e = (int)(uval & 0xF);   // 指数按 4 位补码显示（0x0E = -2）
+                                if (e >= 8) e -= 16;
+                                text = $"{ind}Unit Exponent ({e})";
+                                break;
+                            }
                         case 0x6: text = $"{ind}Unit (0x{uval:X})"; break;
                         case 0x7:
                             reportSize = (int)uval;

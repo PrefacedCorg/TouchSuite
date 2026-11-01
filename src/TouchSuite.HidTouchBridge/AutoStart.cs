@@ -1,6 +1,5 @@
-using System.Diagnostics;
-using System.Windows.Forms;
 using Microsoft.Win32;
+using System.Diagnostics;
 
 namespace TouchSuite.HidTouchBridge;
 
