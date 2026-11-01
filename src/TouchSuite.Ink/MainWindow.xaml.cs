@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -26,54 +25,29 @@ public partial class MainWindow : Window
     private InkSurfaceWindow? _inkWindow;
     private IInkLayer? _layer;
 
-    private InkToolKind _tool = InkToolKind.Pen;
-    private Color _color = Color.FromRgb(0xE2, 0x3D, 0x3D);
-    private double _width = 6;
+    /// <summary>工具栏状态的唯一来源（MVVM）：模式/工具/颜色/粗细/橡皮/双指/手掌擦/几何。</summary>
+    private readonly InkToolViewModel _vm;
+
     private int _widthMode;
     private double _widthScale = 2.5;
     private double _pressureInfluence;
-    private bool _eraserAreaMode;
-    private InkShapeKind _shapeTool;
+
+    private int _eraserCursorPointer = -1;
+
     private readonly Dictionary<int, Point> _shapeAnchors = new();
-    private ContextMenu _shapeMenu;
+    private ContextMenu? _shapeMenu;
     private double _eraserAreaSize = 40;
     private float _lastContactW;
     private float _lastContactH;
-    private bool _annotating;
 
     private const int MousePointerId = 0;
 
-    /// <summary>
-    /// 同一次物理点击的去抖窗口：触摸会同时产生 Stylus 与 Touch 两条通道，
-    /// 还可能被 WPF 再提升成一份鼠标事件 —— 三者都算"一次点击"。
-    /// </summary>
-    private static readonly long TapDedupeTicks = Stopwatch.Frequency / 4;   // 250ms
-
-    private long _lastToolbarTapStamp;
-    private object? _lastToolbarTapTarget;
-    private long _menuOpenedStamp;
-
-    // 正在拖动的滑块（触摸/触笔没有 WPF 的 Thumb 拖拽，只能自己跟手）
-    private Slider? _sliderDragTarget;
-    private int _sliderDragChannel;   // 0=无 1=触笔 2=触摸
-    private int _sliderDragId;
-
     private int _strokeSeq;
 
-    // ---- 输入源（工具栏下拉框） ----
+    // ---- 输入：RawInput（触摸 HID 自解析 + 鼠标 RAWMOUSE） ----
     private const int WM_INPUT = 0x00FF;
 
-    /// <summary>WM_POINTER 的 pointerId 加这个偏移当笔画键，避免与 RawInput 的 StableId 撞键。</summary>
-    private const uint PointerIdBase = 100000;
-
-    private InkInputMode _mode = InkInputMode.RawHid;
-
-    /// <summary>WPF 的 Stylus/Touch 通道是否放行。非 WPF 模式下这两条通道必须门掉，否则会被提升重复落笔。</summary>
-    private bool _wpfChannelActive;
-    private bool _rawMouseRegistered;
     private bool _rawMouseDown;
-    private int _lastCommittedStrokeId;
-    private long _lastCommittedTicks;
     private DispatcherTimer? _rawMouseWatch;
 
     private IntPtr _hwnd;
@@ -83,17 +57,8 @@ public partial class MainWindow : Window
 
     private readonly List<ContactTracker.ContactEvent> _events = new();
     private string _rawInfo = "";
-    private string _pointerInfo = "";
-    private int _rawActiveCount;
-    private int _pointerActiveCount;
-    private int _gateDroppedStylus;
-    private int _gateDroppedMouse;
-    private long _pointerFrames;
 
-    // ---- 手掌擦 / 双指手势 ----
-    private bool _palmEnabled = true;
-    private bool _gestureEnabled = true;
-    private bool _multiWritingEnabled;
+    // ---- 手势阈值 ----
     private const float PalmMinSizePx = 24f;
     private readonly HashSet<int> _palmPointers = new();
     private readonly HashSet<int> _gestureIgnore = new();
@@ -101,6 +66,46 @@ public partial class MainWindow : Window
     private int _gestureA, _gestureB;
     private readonly Dictionary<int, Point> _gestureCurrent = new();
     private readonly Dictionary<int, Point> _gestureLast = new();
+
+    /// <summary>两指间距至少这么远才可能是"有意双指"；太近多半是同一根手指被重复上报。</summary>
+    private const double GestureMinSeparationPx = 40.0;
+
+    // 双指手势模式（常规）：够用就好；单指书写不误触发靠"两指都必须移动"保证。
+    private const long GestureHoldMs = 100;
+    private const double GestureEachPx = 12.0;
+    private const double GestureMidPx = 24.0;
+    private const double GestureSpanPx = 24.0;
+    private const double GestureAngleDeg = 10.0;
+
+    // 自动手势模式（严苛）：只认"双指捏合/张开"，别的动作一律按多指书写。
+    private const long AutoGestureHoldMs = 200;
+
+    /// <summary>间距至少变化这么多才算捏合/张开。</summary>
+    private const double AutoGestureSpanPx = 40.0;
+
+    /// <summary>每根手指沿两指连线方向至少要移动这么多（方向和连线垂直的那种不算）。</summary>
+    private const double AutoGesturePinchEachPx = 16.0;
+
+    /// <summary>捏合时中点不该乱跑；漂移超过这个就当成"各自在写"。</summary>
+    private const double AutoGestureMidDriftPx = 50.0;
+
+    /// <summary>捏合不该带明显旋转。</summary>
+    private const double AutoGestureAngleDeg = 12.0;
+
+    /// <summary>起手两指离得太远（左右各坐着一个人）不认，单人手势的跨度不会这么大。</summary>
+    private const double AutoGestureMaxSeparationPx = 400.0;
+
+    /// <summary>自动模式的候选期最长存活时间：两个人一直写下去，候选早晚会凑出"像捏合"的数据。</summary>
+    private const long AutoGestureCandidateTtlMs = 1200;
+
+    private long ArmHoldMs => _vm.StrictGesture ? AutoGestureHoldMs : GestureHoldMs;
+
+    /// <summary>候选期状态：第二指刚落，还没确认是手势；期间原笔画照常书写。</summary>
+    private bool _gestureCandidate;
+    private int _gestureCandA, _gestureCandB;
+    private Point _gestureCandStartA, _gestureCandStartB;
+    private Point _gestureCandCurA, _gestureCandCurB;
+    private long _gestureCandTicks;
 
     // 虚拟屏范围 + 墨迹层范围（层只铺主屏，RawInput 坐标按虚拟屏换算后裁剪进来）
     private int _vx, _vy, _vw, _vh, _layerW, _layerH;
@@ -114,8 +119,7 @@ public partial class MainWindow : Window
     /// 本次要用的采样时间戳（QPC）。0 = 用当前时刻。
     /// <para>一条消息里带回多个历史子帧时，它们必须是<b>不同</b>的时间戳；否则
     /// <see cref="StrokeModeler.Update"/> 会因 dt&lt;=0 直接跳过建模，那些点退化成未平滑的原始点，
-    /// 笔画出现折角、速度估计失真，快写/转圈时就会"一顿一甩"。WM_POINTER 用系统给的
-    /// <c>POINTER_INFO.PerformanceCount</c>，RawInput 按子帧数把消息间隔回推分摊。</para>
+    /// 笔画出现折角、速度估计失真，快写/转圈时就会"一顿一甩"。RawInput 按子帧数把消息间隔回推分摊。</para>
     /// </summary>
     private long _pendingSampleTicks;
 
@@ -135,32 +139,23 @@ public partial class MainWindow : Window
     private const double SnapRadiusPx = 14.0;
     private const int MaxSnapEndpoints = 256;
 
-    /// <summary>同时在场的触笔指针数（>0 时鼠标事件忽略，避免同一根手指画两遍）。</summary>
-    private int _stylusActiveCount;
-
-    /// <summary>见过触笔通道后就不再走 Touch 通道 —— 触摸会被 WPF 提升成 Stylus，两边都收会重复落笔。</summary>
-    private bool _sawStylus;
-
-    private int _histLogged;
-
     public MainWindow()
     {
         InkSettings.Load();
-        _width = InkSettings.Width;
+        _vm = new InkToolViewModel();
         _widthMode = InkSettings.WidthMode;
         _widthScale = InkSettings.WidthScale;
         _pressureInfluence = InkSettings.PressureInfluence;
         InitializeComponent();
+        DataContext = _vm;
         _eraserAreaSize = InkSettings.EraserAreaSize;
-        CmbEraserMode.SelectedIndex = Math.Clamp(InkSettings.EraserMode, 0, 1);
-        _eraserAreaMode = CmbEraserMode.SelectedIndex == 1;
         Loaded += OnLoaded;
         Closed += OnClosed;
     }
 
     /// <summary>
     /// 句柄与 HwndSource 在这里取（不是 Loaded）：WPF 官方建议的时机，保证早于第一次输入。
-    /// hook 用来收 WM_INPUT（RawInput）与 WM_POINTER*。
+    /// hook 用来收 WM_INPUT（RawInput）。
     /// </summary>
     protected override void OnSourceInitialized(EventArgs e)
     {
@@ -182,8 +177,7 @@ public partial class MainWindow : Window
         Log.Write($"[输入] 句柄=0x{_hwnd.ToInt64():X} hook={(_hwndSrc is not null)} "
                 + $"虚拟屏=({_vx},{_vy},{_vw},{_vh}) 墨迹层={_layerW}x{_layerH}");
 
-        if (App.StartupInput != InkInputMode.Wpf)
-            SwitchInputSource(App.StartupInput);
+        RegisterRawInput();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -194,12 +188,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        // 后端选择顺序与 Inkeys 一致：DComp（GPU 合成）→ ULW（分层窗口 + GDI+）。
+        // 两种后端都是独立的纯 Win32 窗口，WPF 窗口只负责工具栏。
         _inkWindow = new InkSurfaceWindow();
 
         DCompInkLayer? dcomp = null;
         if (!InkSettings.DComp)
         {
-            Log.Write("设置：DComp 已关闭 → 不创建墨迹层，直接用 WPF 层");
+            Log.Write("设置：DComp 已关闭 → 直接用 ULW 回退后端");
         }
         else if (_inkWindow.Handle != IntPtr.Zero)
         {
@@ -213,12 +209,12 @@ public partial class MainWindow : Window
             }
             else
             {
-                Log.Write($"DComp 初始化失败：{dcomp.LastError} → 回退 WPF 层");
+                Log.Write($"DComp 初始化失败：{dcomp.LastError} → 回退 ULW 层");
             }
         }
         else
         {
-            Log.Write("底层墨迹窗口创建失败 → 回退 WPF 层");
+            Log.Write("底层墨迹窗口创建失败 → 回退 ULW 层");
         }
 
         if (_layer is null)
@@ -227,11 +223,36 @@ public partial class MainWindow : Window
                 ?? (InkSettings.DComp ? "底层窗口创建失败" : "设置里关掉了 DComp");
             dcomp?.Dispose();
             _inkWindow.Dispose();
+
+            // ULW 需要 WS_EX_LAYERED 窗口，DComp 窗口不能复用。
+            _inkWindow = new InkSurfaceWindow(layered: true);
+            if (_inkWindow.Handle != IntPtr.Zero)
+            {
+                var gdi = new GdiInkLayer(_inkWindow.Handle, _inkWindow.X, _inkWindow.Y,
+                    _inkWindow.Width, _inkWindow.Height);
+                Log.Write($"准备初始化 ULW 回退层（原因：{reason}）……");
+                if (gdi.Initialize())
+                {
+                    _layer = gdi;
+                    Log.Write($"墨迹层后端 = {gdi.BackendName}");
+                }
+                else
+                {
+                    Log.Write($"ULW 回退层初始化失败：{gdi.LastError}");
+                    gdi.Dispose();
+                }
+            }
+            else
+            {
+                Log.Write("ULW 回退窗口创建失败");
+            }
+        }
+
+        if (_layer is null)
+        {
+            Log.Write("没有可用的墨迹后端：本次只显示工具栏，落笔无效");
+            _inkWindow?.Dispose();
             _inkWindow = null;
-            var wpf = new WpfInkLayer(FallbackCanvas) { LastError = reason };
-            wpf.Initialize();
-            _layer = wpf;
-            Log.Write($"墨迹层后端 = {wpf.BackendName}");
         }
 
         SetAnnotating(true);
@@ -276,47 +297,30 @@ public partial class MainWindow : Window
         Log.Write("MainWindow 已关闭");
     }
 
-    // ================= 输入源：RawInput / WM_POINTER =================
+    // ================= 输入：RawInput（触摸 HID + 鼠标 RAWMOUSE） =================
 
-    /// <summary>WM_INPUT 与 WM_POINTER* 都在这里收（hook 委托已存字段，不会被 GC）。</summary>
+    /// <summary>WM_INPUT 在这里收（hook 委托已存字段，不会被 GC）。</summary>
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        switch (msg)
-        {
-            case WM_INPUT:
-                _rawWmInputCount++;
-                if (_annotating && _mode is InkInputMode.RawHid or InkInputMode.Combo)
-                {
-                    // 鼠标用系统预解析的 RAWMOUSE；不是鼠标再交给触摸 HID 自解析。
-                    if (RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
-                    {
-                        OnRawMouse(mouse);
-                    }
-                    else
-                    {
-                        OnRawInput(lParam);
-                    }
-                }
-                break;
+        if (msg != WM_INPUT)
+            return IntPtr.Zero;
 
-            case PointerTouchFrame.WM_POINTERDOWN:
-            case PointerTouchFrame.WM_POINTERUPDATE:
-            case PointerTouchFrame.WM_POINTERUP:
-                if (_annotating && _mode is InkInputMode.WmPointer or InkInputMode.Combo)
-                    OnPointerMessage(wParam);
-                break;
-        }
+        _rawWmInputCount++;
+        if (!_vm.Annotating)
+            return IntPtr.Zero;
+
+        // 鼠标用系统预解析的 RAWMOUSE；不是鼠标再交给触摸 HID 自解析。
+        if (RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
+            OnRawMouse(mouse);
+        else
+            OnRawInput(lParam);
         return IntPtr.Zero;
     }
 
-    /// <summary>
-    /// RawInput 一帧：一条 WM_INPUT 里可能带**多份子报文**（等于多份历史采样），
-    /// 逐份按"一帧"回放，绝不合并取最后一条（Android 端踩过这个坑）。
-    /// </summary>
+    /// <summary>鼠标 RAWMOUSE：坐标统一用 GetCursorPos 的屏幕像素，按键沿做软件兜底。</summary>
     private void OnRawMouse(RawMouseInput.Event mouse)
     {
-        if (!_annotating || _shapeMenu is { IsOpen: true })
-            return;
+        if (_shapeMenu is { IsOpen: true })
             return;
 
         // 触摸被系统提升成鼠标时，Raw HID 触摸与 RawMouse 会同时上报同一根手指；
@@ -328,8 +332,8 @@ public partial class MainWindow : Window
         Point local = PointFromScreen(screen);
         if (local.X < 0 || local.Y < 0 || local.X > ActualWidth || local.Y > ActualHeight)
             return;
-        var hit = InputHitTest(local) as DependencyObject;
-        if (IsOnToolbar(hit))
+        // 指针在工具栏上时不落笔：工具栏是 WPF 自己的 UI，点击由控件自己处理。
+        if (InputHitTest(local) is DependencyObject hit && ToolbarBorder.IsAncestorOf(hit))
             return;
 
         bool down = mouse.Down || (mouse.LeftDown && !_rawMouseDown);
@@ -371,6 +375,10 @@ public partial class MainWindow : Window
 
     private void StopRawMouseWatch() => _rawMouseWatch?.Stop();
 
+    /// <summary>
+    /// 触摸 RawInput 一帧：一条 WM_INPUT 里可能带**多份子报文**（等于多份历史采样），
+    /// 逐份按"一帧"回放，绝不合并取最后一条（Android 端踩过这个坑）。
+    /// </summary>
     private void OnRawInput(IntPtr lParam)
     {
         if (!RawHidTouch.TryReadFrames(lParam, out List<RawHidTouch.RawFrame> frames) || frames.Count == 0)
@@ -425,10 +433,9 @@ public partial class MainWindow : Window
         }
         _pendingSampleTicks = 0;
 
-        _rawActiveCount = _tracker!.ActiveCount;
         if (_probeFrames % 240 == 0)
         {
-            _rawInfo = $"HID 0x0D RIDEV_INPUTSINK 消息={_probeFrames} {_tracker.Describe()}";
+            _rawInfo = $"HID 0x0D RIDEV_INPUTSINK 消息={_probeFrames} {_tracker!.Describe()}";
             UpdateStatus();
         }
     }
@@ -470,7 +477,7 @@ public partial class MainWindow : Window
     /// <summary>把合成后的手指事件落到既有的落笔/移动/抬笔函数上（不另开绘制通路）。</summary>
     private void FeedEvents()
     {
-        if (!_annotating || _layer is null)
+        if (!_vm.Annotating || _layer is null)
             return;
 
         foreach (ContactTracker.ContactEvent e in _events)
@@ -486,13 +493,13 @@ public partial class MainWindow : Window
             }
 
             // 手掌：接触面积超过阈值时当成手掌，直接擦除，不建笔画。
-            if (_palmEnabled && e.W >= PalmMinSizePx && e.H >= PalmMinSizePx)
+            if (_vm.PalmEraseEnabled && e.W >= PalmMinSizePx && e.H >= PalmMinSizePx)
             {
                 HandlePalm(e, p);
                 continue;
             }
 
-            if (_gestureEnabled && !_multiWritingEnabled)
+            if (_vm.GestureEnabled)
             {
                 if (_gestureActive)
                 {
@@ -518,8 +525,52 @@ public partial class MainWindow : Window
                     continue;
                 }
 
-                if (e.Kind == ContactTracker.Kind.Down && TryStartGesture(e.StableId, p))
+                // 候选期：第二指刚落下。先不撤正在写的笔画 —— 它可能只是误触。
+                // 只有两指都明显移动且按住够久，才正式转成手势；否则原笔画继续。
+                if (_gestureCandidate && (e.StableId == _gestureCandA || e.StableId == _gestureCandB))
+                {
+                    bool writingFinger = e.StableId == _gestureCandA;
+                    if (e.Kind == ContactTracker.Kind.Up)
+                    {
+                        CancelGestureCandidate(e.StableId);
+                        // 手势模式：第二指候选期不落笔，抬起直接丢弃；自动模式按多指书写正常抬笔
+                        if (!writingFinger && !_vm.StrictGesture)
+                            continue;
+                    }
+                    else
+                    {
+                        UpdateGestureCandidate(e.StableId, p);
+                        if (TryArmGesture())
+                            continue;
+                        if (!writingFinger && !_vm.StrictGesture)
+                            continue;   // 候选期第二指不落笔（自动模式下它会正常书写）
+                    }
+                }
+                else if (_gestureCandidate && !_vm.StrictGesture)
+                {
+                    // 候选期里的第三根手指：一律不落笔（自动模式按多指书写，放行）
+                    if (e.Kind == ContactTracker.Kind.Down)
+                        _gestureIgnore.Add(e.StableId);
+                    else if (e.Kind == ContactTracker.Kind.Up)
+                        _gestureIgnore.Remove(e.StableId);
                     continue;
+                }
+                else if (_gestureCandidate && _vm.StrictGesture && e.Kind == ContactTracker.Kind.Down)
+                {
+                    // 自动模式：只有恰好两指才可能成手势，第三根一落下就作废候选，回到普通多指书写。
+                    CancelGestureCandidate(_gestureCandA);
+                }
+
+                if (e.Kind == ContactTracker.Kind.Down && TryHandleSecondFinger(e.StableId, p))
+                {
+                    // 双指手势模式：第二指不落笔，直接接管这一下。
+                    // 自动模式：先按多指书写照常落笔，真判定成手势时再把两笔一起撤掉。
+                    if (!_vm.StrictGesture)
+                    {
+                        CancelPointerStroke(e.StableId);
+                        continue;
+                    }
+                }
             }
 
             switch (e.Kind)
@@ -563,14 +614,22 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>第二根非手掌手指落下：取消两指已画的湿墨，进入双指平移/缩放/旋转。</summary>
-    private bool TryStartGesture(int id, Point p)
+    /// <summary>
+    /// 第二根非手掌手指落下时接管这一下：够远 → 进入候选期；太近 → 当作同一根手指被重复上报，直接忽略。
+    /// 返回 true 表示这一下已处理（调用方不要再当普通笔画）。
+    /// </summary>
+    private bool TryHandleSecondFinger(int id, Point p)
     {
-        if (_shapeTool != InkShapeKind.None)
+        if (_vm.ShapeTool != InkShapeKind.None || !_vm.GestureEnabled || _gestureCandidate)
             return false;
-        if (_multiWritingEnabled)
+        // 自动模式：只有恰好两指在场时才可能是手势；已经三指及以上就按多指书写。
+        if (_vm.StrictGesture && _tracker is not null && _tracker.ActiveCount > 2)
             return false;
+        if (id == MousePointerId || _palmPointers.Contains(id))
+            return false;
+
         int other = 0;
+        Point otherPoint = default;
         foreach (int candidate in _strokeOfPointer.Keys)
         {
             // 鼠标通道（MousePointerId=0）不能当手势手指：触摸被提升成鼠标时会混进来。
@@ -578,39 +637,201 @@ public partial class MainWindow : Window
                 || _palmPointers.Contains(candidate) || !_lastPointOf.ContainsKey(candidate))
                 continue;
             other = candidate;
+            otherPoint = _lastPointOf[candidate];
             break;
         }
         if (other == 0)
             return false;
 
-        Point otherPoint = _lastPointOf[other];
-        CancelPointerStroke(other);
-        CancelPointerStroke(id);
-        // 同时按下时两根手指的 Begin 可能落在不同事件里，按 ID 取消会漏；直接清空所有湿墨与映射。
-        _layer?.CancelAllActive();
-        // 两指同时按下时第一指可能已经抬手提交，CancelAllActive 只清在途笔画；
-        // 把刚刚提交的那一笔也撤掉，避免第一指墨迹留在画布上。
-        if (_lastCommittedStrokeId != 0 && Environment.TickCount64 - _lastCommittedTicks < 800)
+        double dx = p.X - otherPoint.X, dy = p.Y - otherPoint.Y;
+        if (dx * dx + dy * dy < GestureMinSeparationPx * GestureMinSeparationPx)
         {
-            _layer?.RemoveStroke(_lastCommittedStrokeId);
-            _lastCommittedStrokeId = 0;
+            // 自动模式：太近也照常按多指书写落笔，不拦。
+            if (_vm.StrictGesture)
+                return false;
+            // 双指手势模式：太近多半是同一根手指被重复上报，别让它再画一笔，等它抬起。
+            _gestureIgnore.Add(id);
+            Log.Write($"[手势] 第二指 {id} 距书写指仅 {Math.Sqrt(dx * dx + dy * dy):0.#}px，按重复上报忽略");
+            return true;
         }
+
+        // 双指手势模式：候选期只保留 A 这一根继续书写；其它在场笔画撤掉 ——
+        // 否则它们的移动会被候选期丢弃，留下永远不结束的湿墨。
+        // 自动模式是多指书写兜底，其它手指的笔画不用动。
+        if (!_vm.StrictGesture)
+        {
+            foreach (int otherId in new List<int>(_strokeOfPointer.Keys))
+            {
+                if (otherId != other && otherId != id && !_palmPointers.Contains(otherId))
+                    CancelPointerStroke(otherId);
+            }
+        }
+
+        _gestureCandidate = true;
+        _gestureCandA = other;       // 原有那一指：候选期间继续书写
+        _gestureCandB = id;          // 新落下的那一指：候选期间不落笔
+        _gestureCandStartA = otherPoint;
+        _gestureCandStartB = p;
+        _gestureCandCurA = otherPoint;
+        _gestureCandCurB = p;
+        _gestureCandTicks = Environment.TickCount64;
+        Log.Write($"[手势] 候选 A={other}({otherPoint.X:0.#},{otherPoint.Y:0.#}) "
+                + $"B={id}({p.X:0.#},{p.Y:0.#}) 间距={Math.Sqrt(dx * dx + dy * dy):0.#}");
+        return true;
+    }
+
+    private void UpdateGestureCandidate(int id, Point p)
+    {
+        if (id == _gestureCandA)
+            _gestureCandCurA = p;
+        else if (id == _gestureCandB)
+            _gestureCandCurB = p;
+    }
+
+    /// <summary>
+    /// 候选期判定：按住够久 + 两指都动过 + 中点位移/间距变化/旋转角度任一过阈值 → 正式进入手势。
+    /// 按住不动的第二根手指会让"两指都动过"不成立，写字时误触不会触发手势。
+    /// </summary>
+    private bool TryArmGesture()
+    {
+        // 自动模式：屏幕上必须恰好两指 —— 三指及以上一律不算手势，交给多指书写。
+        if (_vm.StrictGesture && _tracker is not null && _tracker.ActiveCount > 2)
+            return false;
+
+        if (Environment.TickCount64 - _gestureCandTicks < ArmHoldMs)
+            return false;
+
+        // 自动模式：候选挂太久就不是"捏合"了（两个人各自写字会一直挂着它），直接作废。
+        if (_vm.StrictGesture && Environment.TickCount64 - _gestureCandTicks > AutoGestureCandidateTtlMs)
+        {
+            CancelGestureCandidate(_gestureCandA);
+            return false;
+        }
+
+        Point a0 = _gestureCandStartA, b0 = _gestureCandStartB;
+        Point a = _gestureCandCurA, b = _gestureCandCurB;
+
+        double midMove = Distance(
+            new Point((a0.X + b0.X) * 0.5, (a0.Y + b0.Y) * 0.5),
+            new Point((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5));
+        double spanDelta = Math.Abs(Distance(a, b) - Distance(a0, b0));
+        double angleDelta = Math.Abs(WrapDegrees(
+            Math.Atan2(b.Y - a.Y, b.X - a.X) - Math.Atan2(b0.Y - a0.Y, b0.X - a0.X)));
+
+        if (_vm.StrictGesture)
+        {
+            // 自动模式只认"双指捏合/张开"：两指沿连线方向反向移动、间距明显变化，中点基本不动。
+            // 左右两个人各自写字时，两指的运动方向与连线无关，中点也会漂，因此不会被误判。
+            if (Distance(a0, b0) > AutoGestureMaxSeparationPx)
+                return false;
+            if (spanDelta < AutoGestureSpanPx || midMove > AutoGestureMidDriftPx
+                || angleDelta > AutoGestureAngleDeg)
+                return false;
+            if (!IsPinchLike(a0, b0, a, b))
+                return false;
+        }
+        else
+        {
+            // 双指手势模式：宽松些，中点平移 / 缩放 / 旋转任一达标就进。
+            if (Distance(a0, a) < GestureEachPx || Distance(b0, b) < GestureEachPx)
+                return false;
+            if (midMove < GestureMidPx && spanDelta < GestureSpanPx && angleDelta < GestureAngleDeg)
+                return false;
+        }
+
+        ArmGesture(midMove, spanDelta, angleDelta);
+        return true;
+    }
+
+    /// <summary>
+    /// 判定两指的运动是不是"捏合/张开"：以起手两指的连线为轴，两根手指必须沿轴方向反向移动，
+    /// 且各自垂直于轴的分量很小。两个人各写各的时，运动方向不会这样贴着对方连线。
+    /// </summary>
+    private static bool IsPinchLike(Point a0, Point b0, Point a, Point b)
+    {
+        double axisX = b0.X - a0.X, axisY = b0.Y - a0.Y;
+        double axisLen = Math.Sqrt(axisX * axisX + axisY * axisY);
+        if (axisLen < 1.0)
+            return false;
+        double ux = axisX / axisLen, uy = axisY / axisLen;
+
+        double dax = a.X - a0.X, day = a.Y - a0.Y;
+        double dbx = b.X - b0.X, dby = b.Y - b0.Y;
+
+        double alongA = dax * ux + day * uy;      // >0：A 朝 B 靠近
+        double alongB = dbx * ux + dby * uy;      // <0：B 朝 A 靠近
+        double perpA = Math.Abs(dax * -uy + day * ux);
+        double perpB = Math.Abs(dbx * -uy + dby * ux);
+
+        if (Math.Abs(alongA) < AutoGesturePinchEachPx || Math.Abs(alongB) < AutoGesturePinchEachPx)
+            return false;
+        if (perpA > Math.Abs(alongA) * 0.6 + 4 || perpB > Math.Abs(alongB) * 0.6 + 4)
+            return false;
+        return (alongA * alongB) < 0;             // 方向相反 = 捏合或张开
+    }
+
+    private static double Distance(Point p, Point q)
+    {
+        double dx = p.X - q.X, dy = p.Y - q.Y;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    /// <summary>弧度差折算到 (-180,180]，避免跨 ±π 时算成接近 360°。</summary>
+    private static double WrapDegrees(double radians)
+    {
+        double deg = radians * (180.0 / Math.PI);
+        while (deg > 180)
+            deg -= 360;
+        while (deg <= -180)
+            deg += 360;
+        return deg;
+    }
+
+    /// <summary>正式进入双指手势：撤销湿墨与刚提交的笔画，以当前两指位置为起点（不会跳一下）。</summary>
+    private void ArmGesture(double midMove, double spanDelta, double angleDelta)
+    {
+        int a = _gestureCandA, b = _gestureCandB;
+        Point pa = _gestureCandCurA, pb = _gestureCandCurB;
+
+        CancelPointerStroke(a);
+        CancelPointerStroke(b);
+        // 只清在途笔画：已经提交的笔画是用户写/画完的，手势起手不能把它吃掉。
+        _layer?.CancelAllActive();
         _strokeOfPointer.Clear();
         _lastPointOf.Clear();
         ClearStrokeTracking();
         _palmPointers.Clear();
 
+        _gestureCandidate = false;
         _gestureActive = true;
-        _gestureA = other;
-        _gestureB = id;
+        _gestureA = a;
+        _gestureB = b;
         _gestureCurrent.Clear();
-        _gestureCurrent[other] = otherPoint;
-        _gestureCurrent[id] = p;
         _gestureLast.Clear();
-        _gestureLast[other] = otherPoint;
-        _gestureLast[id] = p;
-        Log.Write($"[手势] 开始 A={other}({otherPoint.X:0.#},{otherPoint.Y:0.#}) B={id}({p.X:0.#},{p.Y:0.#})");
-        return true;
+        _gestureCurrent[a] = pa;
+        _gestureCurrent[b] = pb;
+        _gestureLast[a] = pa;
+        _gestureLast[b] = pb;
+        Log.Write($"[手势] 开始 A={a}({pa.X:0.#},{pa.Y:0.#}) B={b}({pb.X:0.#},{pb.Y:0.#}) "
+                + $"中点位移={midMove:0.#} 间距变化={spanDelta:0.#} 角度={angleDelta:0.#}° "
+                + $"候选期={Environment.TickCount64 - _gestureCandTicks}ms");
+    }
+
+    /// <summary>
+    /// 候选没到阈值就结束了：<b>不撤销原笔画</b>（第二指误触时书写可以接着进行）。
+    /// 写字的指头先抬起时，另一根若还按着就记进忽略集合，避免它接着落笔。
+    /// </summary>
+    private void CancelGestureCandidate(int lifter)
+    {
+        bool writingFinger = lifter == _gestureCandA;
+        int other = writingFinger ? _gestureCandB : _gestureCandA;
+        // 自动模式下第二指本来就在正常书写，别把它塞进忽略集合 —— 那样它的 Up 会被吞掉，湿墨永远不结束。
+        if (writingFinger && other != 0 && !_strokeOfPointer.ContainsKey(other))
+            _gestureIgnore.Add(other);
+        Log.Write($"[手势] 候选取消 lifted={lifter} 候选期={Environment.TickCount64 - _gestureCandTicks}ms（未达阈值，笔画保留）");
+        _gestureCandidate = false;
+        _gestureCandA = 0;
+        _gestureCandB = 0;
     }
 
     private void CancelPointerStroke(int id)
@@ -643,7 +864,7 @@ public partial class MainWindow : Window
         double m11 = cos, m12 = sin, m21 = -sin, m22 = cos;
         double ox = newMid.X - (m11 * oldMid.X + m21 * oldMid.Y);
         double oy = newMid.Y - (m12 * oldMid.X + m22 * oldMid.Y);
-        _layer!.Transform(new Matrix(m11, m12, m21, m22, ox, oy));
+        _layer!.Transform(new InkMatrix((float)m11, (float)m12, (float)m21, (float)m22, (float)ox, (float)oy));
 
         _gestureLast[_gestureA] = a;
         _gestureLast[_gestureB] = b;
@@ -663,232 +884,68 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// WM_POINTER：用帧 API 一次读全该帧所有触点。历史采样（historyCount&gt;1）按 API 返回顺序逐帧回放；
-    /// 处理完整帧后必须 SkipPointerFrameMessages，否则同一帧会被派发 N 次。
+    /// 注册 RawInput：触摸 HID（WM_INPUT 自解析）+ 鼠标 RAWMOUSE。
+    /// 注册失败不静默，状态栏会显示实际生效情况；鼠标注册失败时鼠标不能落笔。
     /// </summary>
-    private void OnPointerMessage(IntPtr wParam)
+    private void RegisterRawInput()
     {
-        uint pid = PointerTouchFrame.GetPointerId(wParam);
-        if (!PointerTouchFrame.TryReadFrame(pid, out List<PointerTouchFrame.PointerContact> contacts,
-                out bool isTouch, out int err))
-        {
-            if (err != 0)
-                Log.Write($"[POINTER] 读帧失败 pointerId={pid} Win32={err}"
-                        + (err == 5 ? "（hook 挂错窗口）" : err == 232 ? "（帧已被消费）" : ""));
-            return;
-        }
-        if (!isTouch)
-            return;
-
-        _probeFrames++;
-        _probeContacts += contacts.Count;
-        _pointerFrames++;
-
-        if (contacts.Count > 0 && contacts[0].HistoryCount > 1 &&
-            PointerTouchFrame.TryReadFrameHistory(pid, out List<List<PointerTouchFrame.PointerContact>> history, out _))
-        {
-            if (_pointerFrames <= 3)
-                Log.Write($"[POINTER] historyCount={contacts[0].HistoryCount} → 历史帧 {history.Count} 条，"
-                        + $"各帧首点X=[{string.Join(",", history.ConvertAll(f => f.Count > 0 ? f[0].Xpx.ToString() : "-"))}]"
-                        + "（实测新的在前，所以倒序回放）");
-            _probeSubReports += history.Count;
-            // 实测 GetPointerFrameTouchInfoHistory 返回的是「新的在前」（注入递增 440→800，数组里是 800→440）。
-            // 必须倒序回放才是时间正序，否则笔画会被画反、笔尖退回到上一采样。
-            for (int i = history.Count - 1; i >= 0; i--)
-                ApplyPointerFrame(history[i]);
-        }
-        else
-        {
-            ApplyPointerFrame(contacts);
-        }
-
-        PointerTouchFrame.SkipFrame(pid);
-        _pointerActiveCount = _strokeOfPointer.Keys.Count(k => k >= PointerIdBase);
-        _pointerInfo = $"GetPointerFrameTouchInfo 帧 API（PT_TOUCH 帧={_pointerFrames}，末帧 {contacts.Count} 点）";
-        if (_pointerFrames % 240 == 0)
-            UpdateStatus();
-    }
-
-    private void ApplyPointerFrame(List<PointerTouchFrame.PointerContact> frame)
-    {
-        if (!_annotating || _layer is null)
-            return;
-
-        // 同一帧的所有触点是同一时刻采样的：统一用系统给的真实采样时刻（POINTER_INFO.PerformanceCount，
-        // 与 Stopwatch 同源）。这样即使这条消息在 UI 线程排了 20ms，模型看到的间隔仍然是真的。
-        long saved = _pendingSampleTicks;
-        for (int i = 0; i < frame.Count; i++)
-        {
-            if (frame[i].PerformanceCount == 0)
-                continue;
-            _pendingSampleTicks = (long)frame[i].PerformanceCount;
-            break;
-        }
-
-        foreach (PointerTouchFrame.PointerContact c in frame)
-        {
-            int id = (int)(PointerIdBase + c.PointerId);
-            var p = new Point(Math.Clamp(c.Xpx, 0, _layerW - 1), Math.Clamp(c.Ypx, 0, _layerH - 1));
-            float w = c.Contact.IsValid ? c.Contact.Width : 0;
-            float h = c.Contact.IsValid ? c.Contact.Height : 0;
-            float pressure = c.Pressure1024 / 1024f;
-
-            if (c.InContact)
-            {
-                if (!_strokeOfPointer.ContainsKey(id))
-                    PointerDown(id, p, pressure, w, h);
-                else
-                    PointerMove(id, p, pressure, w, h);
-            }
-            else
-            {
-                PointerUp(id);
-            }
-        }
-
-        _pendingSampleTicks = saved;
-    }
-
-    /// <summary>工具栏上的「输入源」按钮：展开/收起 Popup 面板。</summary>
-    private void OnInputSourceToggle(object sender, RoutedEventArgs e)
-    {
-        if (InputSourceMenu.IsOpen)
-        {
-            // 同一次触摸可能把 Click 送到这里两次（Stylus / Touch 两条通道，或手动派发 + 提升出来的鼠标）。
-            // 刚打开就又被要求关闭 = 重复派发，忽略；不然就是"闪一下就没了"。
-            if (Stopwatch.GetTimestamp() - _menuOpenedStamp < TapDedupeTicks)
-                return;
-            CloseInputSourceMenu();
-            return;
-        }
-        InputSourceMenu.IsOpen = true;
-        InputSourceButton.IsChecked = true;
-        _menuOpenedStamp = Stopwatch.GetTimestamp();
-    }
-
-    /// <summary>下拉面板里选一项：收起面板再切源。</summary>
-    private void OnInputSourcePicked(object sender, RoutedEventArgs e)
-    {
-        CloseInputSourceMenu();
-        if (sender is not FrameworkElement item || item.Tag is not string tag || !int.TryParse(tag, out int index))
-            return;
-        var requested = (InkInputMode)Math.Clamp(index, 0, 3);
-        if (requested == _mode)
-            return;
-        Log.Write($"[输入源] 选定 {InkInputModes.Label(requested)}");
-        SwitchInputSource(requested);
-    }
-
-    /// <summary>收起下拉面板；返回"刚才是否展开着"。</summary>
-    private bool CloseInputSourceMenu()
-    {
-        if (!InputSourceMenu.IsOpen)
-            return false;
-        InputSourceMenu.IsOpen = false;
-        InputSourceButton.IsChecked = false;
-        return true;
-    }
-
-    /// <summary>
-    /// 切源：先把在场笔画全部 End（否则会留下永远不结束的笔画），再拆旧源、启新源；
-    /// 新源启用失败则记日志并把下拉框打回 WPF（不静默失败）。
-    /// </summary>
-    private void SwitchInputSource(InkInputMode mode)
-    {
-        foreach (int sid in _strokeOfPointer.Values)
-        {
-            if (sid != 0)
-                _layer?.End(sid);
-        }
-        _strokeOfPointer.Clear();
         _tracker?.Reset();
-        _rawActiveCount = 0;
-        _pointerActiveCount = 0;
+        _rawInfo = "";
         StopRawMouseWatch();
         _rawMouseDown = false;
 
-        if (_mode is InkInputMode.RawHid or InkInputMode.Combo)
+        if (_hwnd == IntPtr.Zero)
         {
-            RawHidTouch.Unregister();
-            RawMouseInput.Unregister();
-            _rawMouseRegistered = false;
+            _rawInfo = "窗口句柄为空";
         }
-        _rawInfo = "";
-        _pointerInfo = "";
-
-        string err = "";
-        if (mode is InkInputMode.RawHid or InkInputMode.Combo)
+        else if (!RawHidTouch.Register(_hwnd, out int win32Error))
         {
-            if (_hwnd == IntPtr.Zero)
+            _rawInfo = $"RawInput 注册失败 err={win32Error}";
+            Log.Write($"[输入源] RawInput 注册失败 err={win32Error}");
+        }
+        else
+        {
+            List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
+            _rawInfo = $"HID 0x0D RIDEV_INPUTSINK 设备 {devices.Count}";
+            _probeFrames = _probeSubReports = _probeContacts = 0;
+            foreach (RawHidTouch.HidDeviceInfo d in devices)
             {
-                err = "窗口句柄为空";
+                Log.Write($"[输入源] 设备 0x{d.UsagePage:X2}:0x{d.Usage:X2} 槽={d.LinkCount} "
+                        + $"CID={d.HasContactId} Tip={d.HasTipSwitch} Count={d.HasContactCount} "
+                        + $"宽高={d.HasWidth}/{d.HasHeight} 压感={d.HasPressure}  {d.Name}");
             }
-            else if (RawHidTouch.Register(_hwnd, out int win32Error))
-            {
-                List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
-                _rawInfo = $"HID 0x0D RIDEV_INPUTSINK 设备 {devices.Count}" + (_rawMouseRegistered ? " + 鼠标 RAWMOUSE" : "");
-                _probeFrames = _probeSubReports = _probeContacts = 0;
-                foreach (RawHidTouch.HidDeviceInfo d in devices)
-                {
-                    Log.Write($"[输入源] 设备 0x{d.UsagePage:X2}:0x{d.Usage:X2} 槽={d.LinkCount} "
-                            + $"CID={d.HasContactId} Tip={d.HasTipSwitch} Count={d.HasContactCount} "
-                            + $"宽高={d.HasWidth}/{d.HasHeight} 压感={d.HasPressure}  {d.Name}");
-                }
-                if (devices.Count == 0)
-                    Log.Write("[输入源] 提示：没枚举到触摸/数字化器 HID 集合，RawInput 收不到报文");
-                else if (!devices.TrueForAll(d => d.HasContactId))
-                    Log.Write("[输入源] 提示：设备未声明 Contact Identifier(0x0D:0x51)，手指身份走最近邻跟踪");
-                if (!devices.Exists(d => d.HasPressure))
-                    Log.Write("[输入源] 提示：本机设备未声明压感(0x0D:0x30)，笔宽按满压感");
-                if (!devices.Exists(d => d.HasWidth && d.HasHeight))
-                    Log.Write("[输入源] 提示：本机设备未声明接触宽高(0x0D:0x48/0x49)，接触尺寸拿不到");
+            if (devices.Count == 0)
+                Log.Write("[输入源] 提示：没枚举到触摸/数字化器 HID 集合，RawInput 收不到报文");
+            else if (!devices.TrueForAll(d => d.HasContactId))
+                Log.Write("[输入源] 提示：设备未声明 Contact Identifier(0x0D:0x51)，手指身份走最近邻跟踪");
+            if (!devices.Exists(d => d.HasPressure))
+                Log.Write("[输入源] 提示：本机设备未声明压感(0x0D:0x30)，笔宽按满压感");
+            if (!devices.Exists(d => d.HasWidth && d.HasHeight))
+                Log.Write("[输入源] 提示：本机设备未声明接触宽高(0x0D:0x48/0x49)，接触尺寸拿不到");
 
-                if (RawMouseInput.Register(_hwnd, out int mouseError))
-                {
-                    _rawMouseRegistered = true;
-                    Log.Write("[输入源] 鼠标 RawInput 预解析注册成功（RAWMOUSE）");
-                }
-                else
-                {
-                    _rawMouseRegistered = false;
-                    Log.Write($"[输入源] 鼠标 RawInput 注册失败 err={mouseError}，鼠标仍走 WPF 事件");
-                }
+            if (RawMouseInput.Register(_hwnd, out int mouseError))
+            {
+                _rawInfo += " + 鼠标 RAWMOUSE";
+                Log.Write("[输入源] 鼠标 RawInput 预解析注册成功（RAWMOUSE）");
             }
             else
             {
-                err = $"RawInput 注册失败 err={win32Error}";
+                Log.Write($"[输入源] 鼠标 RawInput 注册失败 err={mouseError}，鼠标无法落笔");
             }
         }
 
-        if (err.Length > 0)
-        {
-            Log.Write($"[输入源] 启用失败：{err} → 回退 WPF 事件");
-            mode = InkInputMode.Wpf;
-            _rawInfo = "";
-            RawMouseInput.Unregister();
-            _rawMouseRegistered = false;
-        }
-
-        _mode = mode;
-        _wpfChannelActive = mode == InkInputMode.Wpf;
-        if (_wpfChannelActive)
-            _sawStylus = false;
-
-        InputSourceButton.Content = InkInputModes.Label(mode);
-
-        Log.Write($"[输入源] 切换到 {InkInputModes.Label(mode)}：{InkInputModes.ApiName(mode, _rawInfo, _pointerInfo)}");
+        Log.Write($"[输入源] RawInput：{_rawInfo}");
         UpdateStatus();
     }
 
     // ================= 输入探针（--inputprobe） =================
 
-    /// <summary>只测不画：注册 → 打设备清单 → 收 5 秒报文 → 打帧/子报文/触点直方图 → 退出。</summary>
+    /// <summary>只测不画：注册 → 打设备清单 → 收 10 秒报文 → 打帧/子报文/触点直方图 → 退出。</summary>
     private void RunInputProbe()
     {
-        InkInputMode mode = App.StartupInput == InkInputMode.Wpf ? InkInputMode.RawHid : App.StartupInput;
-        Log.Write($"[探针] 输入源={InkInputModes.Label(mode)}，开始收集 10 秒（请在这 10 秒内触摸屏幕）……");
+        Log.Write("[探针] 输入源=RawInput，开始收集 10 秒（请在这 10 秒内触摸屏幕）……");
         SetAnnotating(true);            // hook 里的输入处理受这个门控（探针也要收报文）
-        SwitchInputSource(mode);
+        RegisterRawInput();
         _probeWatch = Stopwatch.StartNew();
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
@@ -904,10 +961,9 @@ public partial class MainWindow : Window
     private string ProbeSummary()
     {
         double sec = Math.Max(0.001, _probeWatch?.Elapsed.TotalSeconds ?? 0);
-        return $"[探针] 结果 输入源={InkInputModes.Label(_mode)} "
+        return "[探针] 结果 "
              + $"WM_INPUT总数={_rawWmInputCount}（解出消息={_probeFrames} 子报文={_probeSubReports} 触点={_probeContacts}，"
              + $"{_probeFrames / sec:0.#} 消息/秒，{_probeContacts / sec:0.#} 点/秒） "
-             + $"门丢弃 Stylus={_gateDroppedStylus} Mouse={_gateDroppedMouse} "
              + $"身份={_tracker?.Describe() ?? "无"}";
     }
 
@@ -923,11 +979,7 @@ public partial class MainWindow : Window
     /// </summary>
     private void SetAnnotating(bool on)
     {
-        _annotating = on;
-        ModeMouse.IsChecked = !on;
-        ModeAnnotate.IsChecked = on;
-        CloseInputSourceMenu();
-
+        _vm.Annotating = on;   // 两个 Toggle 由绑定跟着刷新
         InputSurface.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         _inkWindow?.SetVisible(on);
 
@@ -943,379 +995,6 @@ public partial class MainWindow : Window
         UpdateStatus();
     }
 
-    // ================= 落笔（鼠标 / 触笔） =================
-
-    /// <summary>
-    /// 触摸/触笔刚被我们直接派发过点击时，WPF 还会把同一次接触"提升"成一份鼠标事件；
-    /// 若它再落到按钮上就是点两下（下拉框闪一下就消失）。这里把提升出来的那一份吞掉。
-    /// 真鼠标的 <c>StylusDevice</c> 为 null，不受影响。
-    /// </summary>
-    private void OnPreviewPromotedMouse(object sender, MouseButtonEventArgs e)
-    {
-        if (e.StylusDevice is not null &&
-            Stopwatch.GetTimestamp() - _lastToolbarTapStamp < TapDedupeTicks)
-            e.Handled = true;
-    }
-
-    private void OnMouseDown(object sender, MouseButtonEventArgs e)
-    {
-        bool onToolbar = IsOnToolbar(e.OriginalSource);
-        Log.Write($"[鼠标] 按下 pos=({e.GetPosition(this).X:0.#},{e.GetPosition(this).Y:0.#}) 按钮={e.ChangedButton} "
-                + $"在工具栏={onToolbar} 触笔在用={_stylusActiveCount > 0} 层={_layer?.GetType().Name ?? "无"}");
-        if (!_annotating)
-            return;
-        // 工具栏是 WPF 自己的 UI：不管是真鼠标还是触摸/触笔提升出来的鼠标，都必须放行给按钮，
-        // 也不能在它下面落笔。这个判断必须在下面的门控之前 —— 否则非 WPF 输入源模式下
-        // 触摸点不动工具栏。
-        if (onToolbar)
-            return;
-        if (CloseInputSourceMenu())
-            return;   // 这一下只是关下拉面板，不落笔
-        // 鼠标 RawInput 已接管落笔；WPF 只负责工具栏等 UI，避免同一笔双画。
-        if (_rawMouseRegistered)
-            return;
-        // 非 WPF 模式下，触摸/触笔会被提升成鼠标事件：只丢提升事件，真鼠标必须放行。
-        if (!_wpfChannelActive && e.StylusDevice is not null)
-        {
-            _gateDroppedMouse++;
-            return;
-        }
-        if (_stylusActiveCount > 0)
-            return;
-        PointerDown(MousePointerId, PointToScreen(e.GetPosition(this)), 1f);
-        CaptureMouse();
-        e.Handled = true;
-    }
-
-    /// <summary>工具栏（含输入源下拉面板）上的点击不要当成落笔（事件会从子元素冒泡到 Window）。</summary>
-    private bool IsOnToolbar(object? source) =>
-        source is DependencyObject d && (ToolbarBorder.IsAncestorOf(d) || InputSourceMenu.IsAncestorOf(d));
-
-    /// <summary>
-    /// 触摸/触笔落在工具栏上时，直接把这一次点击派发给命中的控件。
-    ///
-    /// <para>为什么不交给 WPF 自己处理：工具栏上的 Click 是鼠标语义，触摸/触笔要先被 WPF
-    /// 提升成鼠标事件；而本窗口为了落笔把触摸/触笔事件全都 Handle 掉了，画过一笔之后
-    /// 第一次点击经常被吞掉（实测要点两下）。这里自己派发，一次就生效。</para>
-    /// </summary>
-    private bool TryTapToolbar(object? source)
-    {
-        if (source is not DependencyObject node)
-            return false;
-
-        if (FindAncestor<ButtonBase>(node) is not ButtonBase button)
-            return false;
-
-        // 同一次接触可能同时走 Stylus 与 Touch 两条通道（WPF 对触摸会两条都发），
-        // 那样一个 Tap 会被派发两次（下拉框闪一下就没了、撤销一次退两步）。
-        // 同一个控件在去抖窗口内只认第一次；换了控件则不受影响，快速连点不会被吞。
-        long now = Stopwatch.GetTimestamp();
-        bool repeated = ReferenceEquals(button, _lastToolbarTapTarget) && now - _lastToolbarTapStamp < TapDedupeTicks;
-        _lastToolbarTapTarget = button;
-        _lastToolbarTapStamp = now;
-        if (repeated)
-            return true;
-
-        if (button is ToggleButton toggle)
-            toggle.IsChecked = !(toggle.IsChecked == true);   // RaiseEvent 不会走 OnClick，得自己翻
-        button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent, button));
-        return true;
-    }
-
-    // ---- 工具栏滑块：触摸/触笔自己跟手拖 ----
-
-    /// <summary>
-    /// 触摸/触笔按下滑块时开始拖动。WPF 的 Slider 靠 Thumb + 鼠标捕获工作，而工具栏上的
-    /// 触摸/触笔事件被本层吞掉了，它收不到 Move，所以只能自己按位置算值并跟着手指更新。
-    /// </summary>
-    private bool TryBeginSliderDrag(object? source, int channel, int pointerId, Func<IInputElement, Point> positionOf)
-    {
-        if (source is not DependencyObject node || FindAncestor<Slider>(node) is not Slider slider)
-            return false;
-
-        _sliderDragTarget = slider;
-        _sliderDragChannel = channel;
-        _sliderDragId = pointerId;
-        SetSliderFromPoint(slider, positionOf(slider));
-        _lastToolbarTapStamp = Stopwatch.GetTimestamp();   // 压住提升出来的鼠标事件，别让 Thumb 同时再拖一遍
-        return true;
-    }
-
-    /// <summary>拖动中：跟着这个触点更新滑块。返回 true 表示这次 Move 属于滑块。</summary>
-    private bool ContinueSliderDrag(int channel, int pointerId, Func<IInputElement, Point> positionOf)
-    {
-        if (_sliderDragTarget is null || _sliderDragChannel != channel || _sliderDragId != pointerId)
-            return false;
-        SetSliderFromPoint(_sliderDragTarget, positionOf(_sliderDragTarget));
-        _lastToolbarTapStamp = Stopwatch.GetTimestamp();   // 拖动期间继续压住提升出来的鼠标事件
-        return true;
-    }
-
-    private bool EndSliderDrag(int channel, int pointerId)
-    {
-        if (_sliderDragTarget is null || _sliderDragChannel != channel || _sliderDragId != pointerId)
-            return false;
-        _sliderDragTarget = null;
-        _sliderDragChannel = 0;
-        return true;
-    }
-
-    private static void SetSliderFromPoint(Slider slider, Point p)
-    {
-        if (slider.ActualWidth <= 0)
-            return;
-        double ratio = Math.Clamp(p.X / slider.ActualWidth, 0, 1);
-        slider.Value = slider.Minimum + ratio * (slider.Maximum - slider.Minimum);
-    }
-
-    private static T? FindAncestor<T>(DependencyObject? node) where T : DependencyObject
-    {
-        while (node is not null)
-        {
-            if (node is T match)
-                return match;
-            node = VisualTreeHelper.GetParent(node);
-        }
-        return null;
-    }
-
-    private void OnMouseMove(object sender, MouseEventArgs e)
-    {
-        if (!_annotating)
-            return;
-        if (_rawMouseRegistered)
-            return;
-        if (!_wpfChannelActive && e.StylusDevice is not null)
-        {
-            _gateDroppedMouse++;
-            return;
-        }
-        if (_stylusActiveCount > 0 || e.LeftButton != MouseButtonState.Pressed)
-            return;
-        PointerMove(MousePointerId, PointToScreen(e.GetPosition(this)), 1f);
-        e.Handled = true;
-    }
-
-    private void OnMouseUp(object sender, MouseButtonEventArgs e)
-    {
-        if (_rawMouseRegistered)
-            return;
-        if (_stylusActiveCount > 0)
-            return;
-        PointerUp(MousePointerId);
-        ReleaseMouseCapture();
-        e.Handled = true;
-    }
-
-    private void OnStylusDown(object sender, StylusDownEventArgs e)
-    {
-        // 鼠标模式：别接、也别 handle —— 留在 WPF 手里，触笔才能点工具栏（提升成鼠标点击）。
-        if (!_annotating)
-            return;
-
-        // 落在工具栏上：自己派发点击（见 TryTapToolbar），既不落笔，也不靠 WPF 的提升。
-        if (IsOnToolbar(e.OriginalSource))
-        {
-            e.Handled = true;
-            if (TryBeginSliderDrag(e.OriginalSource, 1, e.StylusDevice.Id, element => e.GetPosition(element)))
-                return;
-            TryTapToolbar(e.OriginalSource);
-            return;
-        }
-        if (CloseInputSourceMenu())
-        {
-            e.Handled = true;
-            return;
-        }
-
-        if (!_wpfChannelActive)
-        {
-            // 非 WPF 模式下触笔由 RawInput 通道负责（真实触笔不会走 WM_POINTER），这里只记丢弃计数
-            _gateDroppedStylus++;
-            e.Handled = true;
-            return;
-        }
-
-        _sawStylus = true;
-        _stylusActiveCount++;
-        int pointerId = e.StylusDevice.Id;
-
-        // 一个 Stylus 事件里可能带回多条采样（输入栈会把积压的移动合并进来）。
-        // 只取最后一条 = 中间那些点被吃掉，表现为"跳过几个点直接连线" —— 必须逐条回放。
-        StylusPointCollection pts = e.GetStylusPoints(this);
-        if (pts.Count == 0)
-            return;
-
-        StylusPoint first = pts[0];
-        PointerDown(pointerId, PointToScreen(new Point(first.X, first.Y)), first.PressureFactor);
-        for (int i = 1; i < pts.Count; i++)
-            PointerMove(pointerId, PointToScreen(new Point(pts[i].X, pts[i].Y)), pts[i].PressureFactor);
-
-        CaptureStylus();
-        e.Handled = true;
-    }
-
-    private void OnStylusMove(object sender, StylusEventArgs e)
-    {
-        int pointerId = e.StylusDevice.Id;
-
-        if (ContinueSliderDrag(1, pointerId, element => e.GetPosition(element)))
-        {
-            e.Handled = true;
-            return;
-        }
-
-        // 不是墨迹层起的笔画（例如落在工具栏上、交给 WPF 提升成鼠标的那一笔）→ 一律不接管。
-        if (!_strokeOfPointer.ContainsKey(pointerId))
-            return;
-
-        if (!_wpfChannelActive)
-        {
-            _gateDroppedStylus++;
-            e.Handled = true;
-            return;
-        }
-
-        StylusPointCollection pts = e.GetStylusPoints(this);
-        if (pts.Count > 1 && _histLogged < 20)
-        {
-            _histLogged++;
-            Log.Write($"[采样] 单个 Stylus 事件带回 {pts.Count} 条采样（合并），已逐条回放");
-        }
-        for (int i = 0; i < pts.Count; i++)
-        {
-            StylusPoint sp = pts[i];
-            PointerMove(pointerId, PointToScreen(new Point(sp.X, sp.Y)), sp.PressureFactor);
-        }
-        e.Handled = true;
-    }
-
-    private void OnStylusUp(object sender, StylusEventArgs e)
-    {
-        int pointerId = e.StylusDevice.Id;
-
-        if (EndSliderDrag(1, pointerId))
-        {
-            e.Handled = true;
-            return;
-        }
-
-        if (!_strokeOfPointer.ContainsKey(pointerId))
-            return;   // 没在本层起笔（例如点在工具栏）→ 留给 WPF 提升成鼠标点击
-
-        if (!_wpfChannelActive)
-        {
-            _gateDroppedStylus++;
-            e.Handled = true;
-            return;
-        }
-
-        PointerUp(pointerId);
-        if (_stylusActiveCount > 0)
-            _stylusActiveCount--;
-        if (_stylusActiveCount == 0)
-            ReleaseStylusCapture();
-        e.Handled = true;
-    }
-
-    // ---- 触摸通道：只在"这台机器没有触笔通道"时启用 ----
-    // 说明：有触笔通道时，触摸会被 WPF 提升成 Stylus 事件；两条通道都收就会同一根手指画两遍。
-    private bool TouchUsable => !_sawStylus;
-
-    private void OnTouchDown(object sender, TouchEventArgs e)
-    {
-        // 鼠标模式：别接、也别 handle —— 留在 WPF 手里，手指才能点工具栏（提升成鼠标点击）。
-        if (!_annotating)
-            return;
-
-        // 落在工具栏上：自己派发点击（见 TryTapToolbar），既不落笔，也不靠 WPF 的提升。
-        if (IsOnToolbar(e.OriginalSource))
-        {
-            e.Handled = true;
-            if (TryBeginSliderDrag(e.OriginalSource, 2, e.TouchDevice.Id, element => e.GetTouchPoint(element).Position))
-                return;
-            TryTapToolbar(e.OriginalSource);
-            return;
-        }
-        if (CloseInputSourceMenu())
-        {
-            e.Handled = true;
-            return;
-        }
-
-        if (!_wpfChannelActive)
-        {
-            _gateDroppedStylus++;
-            e.Handled = true;
-            return;
-        }
-
-        if (!TouchUsable)
-            return;
-        TouchPoint tp = e.GetTouchPoint(this);
-        PointerDown(e.TouchDevice.Id, PointToScreen(tp.Position), 1f, (float)tp.Bounds.Width, (float)tp.Bounds.Height);
-        e.Handled = true;
-    }
-
-    private void OnTouchMove(object sender, TouchEventArgs e)
-    {
-        if (ContinueSliderDrag(2, e.TouchDevice.Id, element => e.GetTouchPoint(element).Position))
-        {
-            e.Handled = true;
-            return;
-        }
-
-        // 不是墨迹层起的触点（例如落在工具栏上、交给 WPF 提升成鼠标的那根手指）→ 一律不接管。
-        // 手掌/手势的触点没有笔画，但必须继续收 Move/Up。
-        if (!_strokeOfPointer.ContainsKey(e.TouchDevice.Id)
-            && !_palmPointers.Contains(e.TouchDevice.Id)
-            && !(_gestureActive && (e.TouchDevice.Id == _gestureA || e.TouchDevice.Id == _gestureB)))
-            return;
-
-        if (!_annotating)
-            return;
-        if (!_wpfChannelActive)
-        {
-            _gateDroppedStylus++;
-            e.Handled = true;
-            return;
-        }
-
-        if (!TouchUsable)
-            return;
-        TouchPoint tp = e.GetTouchPoint(this);
-        PointerMove(e.TouchDevice.Id, PointToScreen(tp.Position), 1f, (float)tp.Bounds.Width, (float)tp.Bounds.Height);
-        e.Handled = true;
-    }
-
-    private void OnTouchUp(object sender, TouchEventArgs e)
-    {
-        if (EndSliderDrag(2, e.TouchDevice.Id))
-        {
-            e.Handled = true;
-            return;
-        }
-
-        if (!_strokeOfPointer.ContainsKey(e.TouchDevice.Id)
-            && !_palmPointers.Contains(e.TouchDevice.Id)
-            && !(_gestureActive && (e.TouchDevice.Id == _gestureA || e.TouchDevice.Id == _gestureB))
-            && !_gestureIgnore.Contains(e.TouchDevice.Id))
-            return;
-        if (!_annotating)
-            return;
-        if (!_wpfChannelActive)
-        {
-            _gateDroppedStylus++;
-            e.Handled = true;
-            return;
-        }
-
-        if (!TouchUsable)
-            return;
-        PointerUp(e.TouchDevice.Id);
-        e.Handled = true;
-    }
-
     // ================= 笔画生命周期（多指：一根手指一条笔画） =================
 
     private void PointerDown(int pointerId, Point screenPx, float pressure, float contactWpx = 0, float contactHpx = 0)
@@ -1323,7 +1002,7 @@ public partial class MainWindow : Window
         if (_layer is null || _strokeOfPointer.ContainsKey(pointerId))
             return;
 
-        if (_shapeTool != InkShapeKind.None)
+        if (_vm.ShapeTool != InkShapeKind.None)
         {
             if (_shapeAnchors.ContainsKey(pointerId))
                 return;
@@ -1342,7 +1021,7 @@ public partial class MainWindow : Window
                 _gestureIgnore.Add(pointerId);
                 return;
             }
-            if (_palmEnabled && contactWpx >= PalmMinSizePx && contactHpx >= PalmMinSizePx)
+            if (_vm.PalmEraseEnabled && contactWpx >= PalmMinSizePx && contactHpx >= PalmMinSizePx)
             {
                 _palmPointers.Add(pointerId);
                 _strokeOfPointer[pointerId] = 0;
@@ -1351,16 +1030,15 @@ public partial class MainWindow : Window
                     Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)EraserRadius));
                 return;
             }
-            if (_gestureEnabled && !_multiWritingEnabled && contactWpx > 0 && TryStartGesture(pointerId, screenPx))
-                return;
         }
 
-        if (_tool == InkToolKind.Eraser)
+        if (_vm.Tool == InkToolKind.Eraser)
         {
             _strokeOfPointer[pointerId] = 0;   // 0 = 只标记"这根在擦"，不建笔画
             _lastPointOf[pointerId] = screenPx;
-            float radius = _eraserAreaMode ? EraserAreaRadius(contactWpx, contactHpx) : (float)EraserRadius;
-            _layer.Erase((float)screenPx.X, (float)screenPx.Y, radius);
+            float radius = EraserRadiusFor(contactWpx, contactHpx);
+            EraseAt(screenPx, radius);
+            ShowEraserCursor(pointerId, screenPx, radius);
             return;
         }
 
@@ -1381,27 +1059,18 @@ public partial class MainWindow : Window
         _strokeFirstMoveTicks[pointerId] = 0;
         _layer.Begin(strokeId, firstSample);
         Log.Write($"[落笔] 触点={pointerId} 来源={SourceName(src)} 笔画={strokeId} "
-                + $"px=({screenPx.X:0.#},{screenPx.Y:0.#}) 压感={pressure:0.##} 宽度={_width:0.#} "
+                + $"px=({screenPx.X:0.#},{screenPx.Y:0.#}) 压感={pressure:0.##} 宽度={_vm.StrokeWidth:0.#} "
                 + $"接触尺寸={contactWpx:0.#}x{contactHpx:0.#}px 同时在场={_strokeOfPointer.Count}");
     }
 
-    /// <summary>来源代码：0=鼠标，1=RawInput，2=WM_POINTER，3=WPF Stylus/Touch。用于互斥自检与日志。</summary>
-    private int SourceOf(int pointerId) =>
-        pointerId == MousePointerId ? 0
-        : pointerId >= PointerIdBase ? 2
-        : _wpfChannelActive ? 3 : 1;
+    /// <summary>来源代码：0=鼠标，1=RawInput。用于互斥自检与日志。</summary>
+    private static int SourceOf(int pointerId) => pointerId == MousePointerId ? 0 : 1;
 
-    private static string SourceName(int code) => code switch
-    {
-        0 => "鼠标",
-        2 => "WM_POINTER",
-        3 => "WPF",
-        _ => "RawInput",
-    };
+    private static string SourceName(int code) => code == 0 ? "鼠标" : "RawInput";
 
     /// <summary>
     /// 同一位置（&lt;3px）有另一条来源不同的在场笔画 → 记 WARN 并拒绝这一笔。
-    /// 比事后翻日志快得多，是"三源互斥"失效的即时信号。
+    /// 典型场景：触摸被系统提升成鼠标时，RawMouse 与 Raw HID 报的是同一根手指。
     /// </summary>
     private bool CheckDoubleDraw(int pointerId, Point screenPx)
     {
@@ -1456,10 +1125,11 @@ public partial class MainWindow : Window
         _lastContactW = contactWpx;
         _lastContactH = contactHpx;
 
-        if (_tool == InkToolKind.Eraser || strokeId == 0)
+        if (_vm.Tool == InkToolKind.Eraser || strokeId == 0)
         {
-            float radius = _eraserAreaMode ? EraserAreaRadius(contactWpx, contactHpx) : (float)EraserRadius;
-            _layer.Erase((float)screenPx.X, (float)screenPx.Y, radius);
+            float radius = EraserRadiusFor(contactWpx, contactHpx);
+            EraseAt(screenPx, radius);
+            ShowEraserCursor(pointerId, screenPx, radius);
             return;
         }
         var moveSample = MakeSample(screenPx, pressure, contactWpx, contactHpx);
@@ -1469,6 +1139,7 @@ public partial class MainWindow : Window
 
     private void PointerUp(int pointerId)
     {
+        HideEraserCursor(pointerId);
         if (_gestureActive && (pointerId == _gestureA || pointerId == _gestureB))
         {
             FinishGesture(pointerId);
@@ -1490,7 +1161,7 @@ public partial class MainWindow : Window
             Point shapeEnd = _lastPointOf.TryGetValue(pointerId, out Point shapeLast) ? shapeLast : shapeAnchor;
             _strokeOfPointer.Remove(pointerId);
             _lastPointOf.Remove(pointerId);
-            DrawShapeDrag(shapeAnchor, SnapPoint(shapeEnd), _shapeTool);
+            DrawShapeDrag(shapeAnchor, SnapPoint(shapeEnd), _vm.ShapeTool);
             return;
         }
 
@@ -1499,8 +1170,6 @@ public partial class MainWindow : Window
             return;
         if (strokeId != 0)
         {
-            _lastCommittedStrokeId = strokeId;
-            _lastCommittedTicks = Environment.TickCount64;
             RememberRegularEndpoints(pointerId);
             CleanupStrokeTracking(pointerId);
             _layer.End(strokeId);
@@ -1543,7 +1212,7 @@ public partial class MainWindow : Window
 
     private bool TryRecognizeShape(int pointerId, int strokeId)
     {
-        if (_tool != InkToolKind.Pen || _layer is null)
+        if (_vm.Tool != InkToolKind.Pen || _layer is null)
             return false;
         if (!_strokeSamples.TryGetValue(pointerId, out List<InkSample>? list) || list.Count < 4)
             return false;
@@ -1599,8 +1268,6 @@ public partial class MainWindow : Window
         for (int i = 1; i < path.Count; i++)
             _layer.Extend(id, first with { X = (float)path[i].X, Y = (float)path[i].Y });
         _layer.End(id);
-        _lastCommittedStrokeId = id;
-        _lastCommittedTicks = Environment.TickCount64;
 
         if (shape.Kind == InkShapeKind.Line)
             RememberSnapPoints(new[] { path[0], path[^1] });
@@ -1666,26 +1333,82 @@ public partial class MainWindow : Window
             _snapEndpoints.RemoveRange(0, _snapEndpoints.Count - MaxSnapEndpoints);
     }
 
-    private double EraserRadius => Math.Max(8.0, _width * 2.5);
+    private double EraserRadius => Math.Max(8.0, _vm.StrokeWidth * 2.5);
 
-    /// <summary>面积擦：优先用接触框尺寸当擦除直径（手掌/手指按多大擦多大），无接触尺寸才退回笔宽。</summary>
+    /// <summary>圆形/矩形擦：优先用接触框尺寸当擦除范围（手掌/手指按多大擦多大），无接触尺寸才退回设置值。</summary>
     private float EraserAreaRadius(float contactWpx, float contactHpx)
         => Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)Math.Max(EraserRadius, _eraserAreaSize));
+
+    /// <summary>擦除半径：线擦按笔宽的小半径；圆形/矩形擦按面积设置（接触更大时取接触尺寸）。</summary>
+    private float EraserRadiusFor(float contactWpx, float contactHpx)
+        => _vm.EraserShape == EraserShape.Line ? (float)EraserRadius : EraserAreaRadius(contactWpx, contactHpx);
+
+    /// <summary>按当前橡皮形状擦一下：矩形擦走矩形裁剪，线擦/圆形擦按圆形。</summary>
+    private void EraseAt(Point screenPx, float radius)
+    {
+        if (_layer is null)
+            return;
+        if (_vm.EraserShape == EraserShape.Rect)
+            _layer.EraseRect((float)screenPx.X, (float)screenPx.Y, radius, radius);
+        else
+            _layer.Erase((float)screenPx.X, (float)screenPx.Y, radius);
+    }
+
+    /// <summary>橡皮光标：形状/尺寸跟当前模式走（线擦/圆形擦画圆，矩形擦画方框）。</summary>
+    private void ShowEraserCursor(int pointerId, Point screenPx, float radius)
+    {
+        if (PresentationSource.FromVisual(this) is not HwndSource src)
+            return;
+
+        _eraserCursorPointer = pointerId;
+        double scale = src.CompositionTarget.TransformFromDevice.M11;   // 物理像素 → DIP
+        Point c = PointFromScreen(new Point(screenPx.X, screenPx.Y));
+        double r = Math.Max(2.0, radius * scale);
+
+        if (_vm.EraserShape == EraserShape.Rect)
+        {
+            EraserCursorCircle.Visibility = Visibility.Collapsed;
+            EraserCursorRect.Visibility = Visibility.Visible;
+            Canvas.SetLeft(EraserCursorRect, c.X - r);
+            Canvas.SetTop(EraserCursorRect, c.Y - r);
+            EraserCursorRect.Width = r * 2;
+            EraserCursorRect.Height = r * 2;
+        }
+        else
+        {
+            EraserCursorRect.Visibility = Visibility.Collapsed;
+            EraserCursorCircle.Visibility = Visibility.Visible;
+            Canvas.SetLeft(EraserCursorCircle, c.X - r);
+            Canvas.SetTop(EraserCursorCircle, c.Y - r);
+            EraserCursorCircle.Width = r * 2;
+            EraserCursorCircle.Height = r * 2;
+        }
+    }
+
+    /// <summary>抬起时收起光标；传 -1 强制收起（切回笔时用）。</summary>
+    private void HideEraserCursor(int pointerId)
+    {
+        if (pointerId != _eraserCursorPointer && pointerId != -1)
+            return;
+        _eraserCursorPointer = -1;
+        EraserCursorCircle.Visibility = Visibility.Collapsed;
+        EraserCursorRect.Visibility = Visibility.Collapsed;
+    }
 
     private InkSample MakeSample(Point screenPx, float pressure, float contactWpx = 0, float contactHpx = 0)
     {
         float t = Math.Clamp(pressure, 0f, 1f);
-        double baseWidth = _width;
+        double baseWidth = _vm.StrokeWidth;
         if (_widthMode == 1)
             baseWidth = Math.Max(contactWpx, contactHpx);
         else if (_widthMode == 2)
             baseWidth = Math.Max(contactWpx, contactHpx) * _widthScale;
         double pressureFactor = 1.0 - _pressureInfluence + _pressureInfluence * (0.35 + 0.65 * t);
         float w = (float)Math.Clamp(baseWidth * pressureFactor, 0.5, 64.0);
-        // 优先用调用方给的**真实采样时刻**（WM_POINTER 的 PerformanceCount / RawInput 子帧回推），
+        // 优先用调用方给的**真实采样时刻**（RawInput 子帧回推），
         // 都没有才退化成"处理时刻"。QPC 时间戳：TickCount 只有 15.6ms 粒度，估不准速度。
         long ticks = _pendingSampleTicks != 0 ? _pendingSampleTicks : Stopwatch.GetTimestamp();
-        return new InkSample((float)screenPx.X, (float)screenPx.Y, w, _color.R, _color.G, _color.B, _color.A, ticks);
+        return new InkSample((float)screenPx.X, (float)screenPx.Y, w, _vm.PenColor.R, _vm.PenColor.G, _vm.PenColor.B, _vm.PenColor.A, ticks);
     }
 
     // ================= 工具栏 =================
@@ -1696,56 +1419,49 @@ public partial class MainWindow : Window
 
     private void OnToolPen(object sender, RoutedEventArgs e)
     {
-        if (sender is ToggleButton tb && tb.IsChecked != true)
-            tb.IsChecked = true;   // 不许把两个工具都取消
-        _tool = InkToolKind.Pen;
-        ToolEraser.IsChecked = false;
+        // 绑定是单向的：点击后由 VM 统一决定两个 Toggle 的最终状态（不许两个都取消）。
+        _vm.Tool = InkToolKind.Pen;
+        HideEraserCursor(-1);
     }
 
     private void OnToolEraser(object sender, RoutedEventArgs e)
     {
-        if (sender is ToggleButton tb && tb.IsChecked != true)
-            tb.IsChecked = true;
-        _tool = InkToolKind.Eraser;
-        ToolPen.IsChecked = false;
+        _vm.Tool = InkToolKind.Eraser;
     }
 
-    private void OnToolMultiWrite(object sender, RoutedEventArgs e)
+    private void OnTwoFingerModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        _multiWritingEnabled = ToolMultiWrite.IsChecked == true;
-        // 多指书写与双指手势互斥：写模式下手势开关自动关闭。
-        if (_multiWritingEnabled)
-        {
-            _gestureEnabled = false;
-            ToolGesture.IsChecked = false;
-            if (_gestureActive)
-                FinishGesture(_gestureB);
-        }
-        Log.Write($"[工具栏] 多指书写={_multiWritingEnabled}");
+        if (CmbTwoFinger is null || StatusText is null)
+            return;   // InitializeComponent 期间控件还没赋值
+
+        TwoFingerMode mode = (TwoFingerMode)Math.Clamp(CmbTwoFinger.SelectedIndex, 0, 2);
+        if (mode == _vm.TwoFingerMode)
+            return;
+
+        // 切换模式时把进行中的候选/手势收尾，避免状态残留。
+        if (_gestureCandidate)
+            CancelGestureCandidate(_gestureCandA);
+        if (_gestureActive)
+            FinishGesture(_gestureB);
+
+        _vm.TwoFingerModeIndex = (int)mode;
+        Log.Write($"[工具栏] 双指模式={TwoFingerName(mode)}");
         UpdateStatus();
     }
+
+    private static string TwoFingerName(TwoFingerMode mode) => mode switch
+    {
+        TwoFingerMode.MultiWrite => "多指书写",
+        TwoFingerMode.Gesture => "双指手势",
+        _ => "自动手势",
+    };
 
     private void OnToolPalm(object sender, RoutedEventArgs e)
     {
-        _palmEnabled = ToolPalm.IsChecked == true;
-        if (!_palmEnabled)
+        _vm.PalmEraseEnabled = ToolPalm.IsChecked == true;
+        if (!_vm.PalmEraseEnabled)
             _palmPointers.Clear();
-        Log.Write($"[工具栏] 手掌擦={_palmEnabled}");
-        UpdateStatus();
-    }
-
-    private void OnToolGesture(object sender, RoutedEventArgs e)
-    {
-        _gestureEnabled = ToolGesture.IsChecked == true;
-        // 双指手势与多指书写互斥：手势模式下手写开关自动关闭。
-        if (_gestureEnabled)
-        {
-            _multiWritingEnabled = false;
-            ToolMultiWrite.IsChecked = false;
-        }
-        if (!_gestureEnabled && _gestureActive)
-            FinishGesture(_gestureB);
-        Log.Write($"[工具栏] 双指手势={_gestureEnabled}");
+        Log.Write($"[工具栏] 手掌擦={_vm.PalmEraseEnabled}");
         UpdateStatus();
     }
 
@@ -1753,15 +1469,15 @@ public partial class MainWindow : Window
     {
         if (sender is Button b && b.Tag is string hex && ColorConverter.ConvertFromString(hex) is Color c)
         {
-            _color = c;
+            _vm.PenColor = c;
             Log.Write($"[工具栏] 颜色 → {hex}");
         }
     }
 
     private void OnWidthChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
-        _width = e.NewValue;
-        InkSettings.Width = _width;
+        _vm.StrokeWidth = e.NewValue;
+        InkSettings.Width = _vm.StrokeWidth;
         InkSettings.Save();
         UpdateStatus();
     }
@@ -1812,27 +1528,11 @@ public partial class MainWindow : Window
         _rawMouseDown = false;
         RawMouseInput.ResetButtons();
 
-        _shapeTool = kind;
-        ShapeButton.Content = kind == InkShapeKind.None ? "几何" : kind switch
-        {
-            InkShapeKind.Line => "直线",
-            InkShapeKind.Rectangle => "矩形",
-            InkShapeKind.Square => "正方形",
-            InkShapeKind.TriangleEquilateral => "等边三角",
-            InkShapeKind.TriangleIsosceles => "等腰三角",
-            InkShapeKind.TriangleRight => "直角三角",
-            InkShapeKind.Circle => "圆",
-            InkShapeKind.Ellipse => "椭圆",
-            _ => "几何",
-        };
+        _vm.ShapeTool = kind;
         if (kind == InkShapeKind.None)
             return;
-        _tool = InkToolKind.Pen;
-        _annotating = true;
-        ToolPen.IsChecked = true;
-        ToolEraser.IsChecked = false;
-        ModeAnnotate.IsChecked = true;
-        ModeMouse.IsChecked = false;
+        _vm.Tool = InkToolKind.Pen;
+        _vm.Annotating = true;
         UpdateStatus();
     }
 
@@ -1851,8 +1551,6 @@ public partial class MainWindow : Window
         for (int i = 1; i < points.Count; i++)
             _layer.Extend(id, prototype with { X = (float)points[i].X, Y = (float)points[i].Y });
         _layer.End(id);
-        _lastCommittedStrokeId = id;
-        _lastCommittedTicks = Environment.TickCount64;
         RememberSnapPoints(points);
         Log.Write($"[几何] 菜单绘制 {kind}，点数={points.Count}");
     }
@@ -1945,22 +1643,27 @@ public partial class MainWindow : Window
 
     private void OnEraserModeChanged(object sender, SelectionChangedEventArgs e)
     {
-        _eraserAreaMode = CmbEraserMode.SelectedIndex == 1;
-        InkSettings.EraserMode = CmbEraserMode.SelectedIndex;
+        _vm.EraserModeIndex = Math.Clamp(CmbEraserMode.SelectedIndex, 0, 2);
+        InkSettings.EraserMode = _vm.EraserModeIndex;
         InkSettings.Save();
-        Log.Write($"[工具栏] 橡皮模式={(_eraserAreaMode ? "面积擦" : "线擦")}");
+        Log.Write($"[工具栏] 橡皮模式={EraserName(_vm.EraserShape)}");
     }
+
+    private static string EraserName(EraserShape shape) => shape switch
+    {
+        EraserShape.Circle => "圆形擦",
+        EraserShape.Rect => "矩形擦",
+        _ => "线擦",
+    };
 
     /// <summary>设置窗口改动后重新读入粗细策略；不重建墨迹层。</summary>
     internal void ApplyInkSettings()
     {
-        _width = InkSettings.Width;
+        _vm.StrokeWidth = InkSettings.Width;
         _widthMode = InkSettings.WidthMode;
         _widthScale = InkSettings.WidthScale;
         _pressureInfluence = InkSettings.PressureInfluence;
         _eraserAreaSize = InkSettings.EraserAreaSize;
-        if (WidthSlider is not null)
-            WidthSlider.Value = _width;
         UpdateStatus();
     }
 
@@ -1992,9 +1695,8 @@ public partial class MainWindow : Window
         if (StatusText is null)
             return;   // InitializeComponent 期间控件还没赋值
         string backend = _layer?.BackendName ?? "尚未初始化";
-        string hint = _annotating ? "批注模式：可落笔" : "鼠标模式：点击穿透到桌面";
-        string input = InkInputModes.ApiName(_mode, _rawInfo, _pointerInfo);
-        string gestures = $"手掌擦={(_palmEnabled ? "开" : "关")} 多指书写={(_multiWritingEnabled ? "开" : "关")} 双指手势={(_gestureEnabled ? "开" : "关")}";
-        StatusText.Text = $"{backend}　|　输入源：{InkInputModes.Label(_mode)}（{input}）　|　{hint}　|　{gestures}　|　Ctrl+滚轮/滑块调粗细";
+        string hint = _vm.Annotating ? "批注模式：可落笔" : "鼠标模式：点击穿透到桌面";
+        string gestures = $"手掌擦={(_vm.PalmEraseEnabled ? "开" : "关")} 双指={TwoFingerName(_vm.TwoFingerMode)}";
+        _vm.StatusText = $"{backend}　|　输入：RawInput（{_rawInfo}）　|　{hint}　|　{gestures}　|　Ctrl+滚轮/滑块调粗细";
     }
 }

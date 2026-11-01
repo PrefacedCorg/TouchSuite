@@ -3,10 +3,6 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="TouchSuite.Ink" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize" WindowState="Maximized"
-        MouseLeftButtonDown="OnMouseDown" MouseMove="OnMouseMove" MouseLeftButtonUp="OnMouseUp"
-        PreviewMouseLeftButtonDown="OnPreviewPromotedMouse" PreviewMouseLeftButtonUp="OnPreviewPromotedMouse"
-        StylusDown="OnStylusDown" StylusMove="OnStylusMove" StylusUp="OnStylusUp"
-        TouchDown="OnTouchDown" TouchMove="OnTouchMove" TouchUp="OnTouchUp"
         SnapsToDevicePixels="True" UseLayoutRounding="False">
   <Window.Resources>
     <Style x:Key="ToolToggle" TargetType="ToggleButton">
@@ -29,36 +25,69 @@
   </Window.Resources>
 
   <Grid>
-    <!-- 回退墨迹层（只在 DComp 不可用时用到）；不参与命中测试 -->
-    <Canvas x:Name="FallbackCanvas" IsHitTestVisible="False" />
-
     <!-- 落笔区：alpha=1 的近乎不可见背景 —— 分层窗口按 alpha 命中测试，
          真正全透明(alpha=0)的像素会把鼠标放过去，谁也点不到。
          鼠标模式下把这个 Border 收起（窗口其余像素 alpha=0），点击就穿到桌面；
          工具栏本身是不透明像素，所以仍然点得动。 -->
     <Border x:Name="InputSurface" Background="#01000000" />
 
+    <!-- 橡皮光标：形状/尺寸跟着当前橡皮模式走；不参与命中测试 -->
+    <Canvas x:Name="EraserCursorLayer" IsHitTestVisible="False">
+      <Ellipse x:Name="EraserCursorCircle" Visibility="Collapsed"
+               Stroke="#CCFFFFFF" StrokeThickness="1.5" Fill="#1AFFFFFF" />
+      <Rectangle x:Name="EraserCursorRect" Visibility="Collapsed"
+                 Stroke="#CCFFFFFF" StrokeThickness="1.5" Fill="#1AFFFFFF" />
+    </Canvas>
+
+
     <!-- 工具栏（WPF 层，永远在墨迹层之上） -->
     <Border x:Name="ToolbarBorder" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,20,0,0"
             Background="#E61B1B20" CornerRadius="12" Padding="10,8">
       <StackPanel Orientation="Horizontal">
-        <ToggleButton x:Name="ModeMouse" Style="{StaticResource ToolToggle}" Content="鼠标模式" Click="OnModeMouse" />
-        <ToggleButton x:Name="ModeAnnotate" Style="{StaticResource ToolToggle}" Content="批注模式" IsChecked="True" Click="OnModeAnnotate" />
+        <ToggleButton x:Name="ModeMouse" Style="{StaticResource ToolToggle}" Content="鼠标模式" Click="OnModeMouse"
+                      IsChecked="{Binding IsMouseMode, Mode=OneWay}" />
+        <ToggleButton x:Name="ModeAnnotate" Style="{StaticResource ToolToggle}" Content="批注模式" Click="OnModeAnnotate"
+                      IsChecked="{Binding IsAnnotateMode, Mode=OneWay}" />
         <Border Style="{StaticResource Divider}" />
         <TextBlock Text="输入：RawInput（触摸自解析 + 鼠标预解析）" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="4,0,8,0" FontSize="13" />
-        <ToggleButton x:Name="InputSourceButton" Visibility="Collapsed" Content="RawInput" Click="OnInputSourceToggle" />
         <Border Style="{StaticResource Divider}" />
-        <ToggleButton x:Name="ToolPen" Style="{StaticResource ToolToggle}" Content="笔" IsChecked="True" Click="OnToolPen" />
-        <ToggleButton x:Name="ToolEraser" Style="{StaticResource ToolToggle}" Content="橡皮" Click="OnToolEraser" />
-        <ComboBox x:Name="CmbEraserMode" Width="86" SelectedIndex="0" VerticalAlignment="Center" Margin="2,0"
-                  SelectionChanged="OnEraserModeChanged" ToolTip="橡皮：线擦 / 面积擦">
-          <ComboBoxItem Content="线擦" />
-          <ComboBoxItem Content="面积擦" />
+        <ToggleButton x:Name="ToolPen" Style="{StaticResource ToolToggle}" Content="笔" Click="OnToolPen"
+                      IsChecked="{Binding IsPenTool, Mode=OneWay}" />
+        <ToggleButton x:Name="ToolEraser" Style="{StaticResource ToolToggle}" Content="橡皮" Click="OnToolEraser"
+                      IsChecked="{Binding IsEraserTool, Mode=OneWay}" />
+        <ComboBox x:Name="CmbEraserMode" Width="112" VerticalAlignment="Center" Margin="2,0"
+                  SelectedIndex="{Binding EraserModeIndex, Mode=OneWay}"
+                  SelectionChanged="OnEraserModeChanged" ToolTip="橡皮：线擦 / 圆形擦 / 矩形擦">
+          <ComboBoxItem>
+            <StackPanel Orientation="Horizontal">
+              <Rectangle Width="14" Height="2" Fill="#FF1B1B20" VerticalAlignment="Center" Margin="0,0,6,0" />
+              <TextBlock Text="线擦" VerticalAlignment="Center" />
+            </StackPanel>
+          </ComboBoxItem>
+          <ComboBoxItem>
+            <StackPanel Orientation="Horizontal">
+              <Ellipse Width="12" Height="12" Stroke="#FF1B1B20" StrokeThickness="1.2" VerticalAlignment="Center" Margin="0,0,6,0" />
+              <TextBlock Text="圆形擦" VerticalAlignment="Center" />
+            </StackPanel>
+          </ComboBoxItem>
+          <ComboBoxItem>
+            <StackPanel Orientation="Horizontal">
+              <Rectangle Width="13" Height="10" Stroke="#FF1B1B20" StrokeThickness="1.2" VerticalAlignment="Center" Margin="0,0,6,0" />
+              <TextBlock Text="矩形擦" VerticalAlignment="Center" />
+            </StackPanel>
+          </ComboBoxItem>
         </ComboBox>
-        <ToggleButton x:Name="ToolMultiWrite" Style="{StaticResource ToolToggle}" Content="多指书写" IsChecked="False" Click="OnToolMultiWrite" />
-        <ToggleButton x:Name="ToolPalm" Style="{StaticResource ToolToggle}" Content="手掌擦" IsChecked="True" Click="OnToolPalm" />
-        <ToggleButton x:Name="ToolGesture" Style="{StaticResource ToolToggle}" Content="双指手势" IsChecked="True" Click="OnToolGesture" />
-        <Button x:Name="ShapeButton" Style="{StaticResource ToolButton}" Content="几何" Click="OnShapeMenu" />
+        <ComboBox x:Name="CmbTwoFinger" Width="104" VerticalAlignment="Center" Margin="2,0"
+                  SelectedIndex="{Binding TwoFingerModeIndex, Mode=OneWay}"
+                  SelectionChanged="OnTwoFingerModeChanged" ToolTip="双指：自动手势 / 多指书写 / 双指手势">
+          <ComboBoxItem Content="自动手势" />
+          <ComboBoxItem Content="多指书写" />
+          <ComboBoxItem Content="双指手势" />
+        </ComboBox>
+        <ToggleButton x:Name="ToolPalm" Style="{StaticResource ToolToggle}" Content="手掌擦" Click="OnToolPalm"
+                      IsChecked="{Binding PalmEraseEnabled, Mode=OneWay}" />
+        <Button x:Name="ShapeButton" Style="{StaticResource ToolButton}" Click="OnShapeMenu"
+                Content="{Binding ShapeLabel, Mode=OneWay}" />
         <Border Style="{StaticResource Divider}" />
         <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF1A1A1A" Tag="#FF1A1A1A" Click="OnSwatch" />
         <Button Style="{StaticResource ToolButton}" Width="26" Background="#FFE23D3D" Tag="#FFE23D3D" Click="OnSwatch" />
@@ -67,7 +96,8 @@
         <Button Style="{StaticResource ToolButton}" Width="26" Background="#66FFE24D" Tag="#66FFE24D" Click="OnSwatch" />
         <Border Style="{StaticResource Divider}" />
         <TextBlock Text="粗细" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="4,0,6,0" FontSize="13" />
-        <Slider x:Name="WidthSlider" Minimum="2" Maximum="32" Value="6" Width="110"
+        <Slider x:Name="WidthSlider" Minimum="2" Maximum="32" Width="110"
+                Value="{Binding StrokeWidth, Mode=OneWay}"
                 VerticalAlignment="Center" ValueChanged="OnWidthChanged" />
         <Border Style="{StaticResource Divider}" />
         <Button Style="{StaticResource ToolButton}" Content="撤销" Click="OnUndo" />
@@ -77,19 +107,8 @@
       </StackPanel>
     </Border>
 
-    <!-- 输入源下拉：用独立 Popup 窗口，才能压住顶置的 DComp 墨迹窗口。 -->
-    <Popup x:Name="InputSourceMenu" PlacementTarget="{Binding ElementName=InputSourceButton}"
-           Placement="Bottom" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
-    <Border Background="#F21B1B20" BorderBrush="#33FFFFFF" BorderThickness="1"
-            CornerRadius="8" Padding="6">
-      <StackPanel>
-        <Button Style="{StaticResource ToolButton}" Tag="1" Width="260" HorizontalContentAlignment="Left"
-                Background="#1FFFFFFF" BorderBrush="#33FFFFFF" Content="RawInput（触摸自解析 + 鼠标预解析）" Click="OnInputSourcePicked" />
-      </StackPanel>
-    </Border>
-    </Popup>
-
     <TextBlock x:Name="StatusText" Foreground="#B3FFFFFF" FontSize="12"
+               Text="{Binding StatusText, Mode=OneWay}"
                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="16,0,0,12" />
   </Grid>
 </Window>

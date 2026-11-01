@@ -25,7 +25,11 @@ internal sealed class InkSurfaceWindow : IDisposable
     public int Width { get; }
     public int Height { get; }
 
-    public InkSurfaceWindow()
+    /// <param name="layered">
+    /// true 时创建 WS_EX_LAYERED 窗口，供 ULW（UpdateLayeredWindow）回退后端使用；
+    /// DComp 后端必须用非分层窗口（DComp 管线不能挂在 layered 窗口上）。
+    /// </param>
+    public InkSurfaceWindow(bool layered = false)
     {
         // MVP 只覆盖主屏：原点 (0,0) + 主屏像素尺寸。多屏要改成虚拟屏范围。
         X = 0;
@@ -44,8 +48,10 @@ internal sealed class InkSurfaceWindow : IDisposable
         ushort atom = Win32.RegisterClassW(ref wc);
         Log.Write($"InkSurfaceWindow: RegisterClass atom={atom}");
 
-        const int exStyle = Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW
-                          | Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TRANSPARENT;
+        int exStyle = Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW
+                    | Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TRANSPARENT;
+        if (layered)
+            exStyle |= Win32.WS_EX_LAYERED;
 
         _hwnd = Win32.CreateWindowExW(exStyle, ClassName, "TouchSuite.Ink 墨迹层",
             Win32.WS_POPUP, X, Y, Width, Height, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);

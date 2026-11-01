@@ -52,11 +52,11 @@
               <Slider x:Name="SliderPressure" Minimum="0" Maximum="1" TickFrequency="0.05" IsSnapToTickEnabled="True" ValueChanged="OnPressureChanged" />
             </DockPanel>
             <DockPanel Margin="0,0,0,4">
-              <TextBlock Text="面积擦半径" Width="96" VerticalAlignment="Center" />
+              <TextBlock Text="圆形/矩形擦半径" Width="96" VerticalAlignment="Center" />
               <TextBlock x:Name="TxtEraserArea" Width="56" TextAlignment="Right" VerticalAlignment="Center" Foreground="#FF7FD4FF" />
               <Slider x:Name="SliderEraserArea" Minimum="8" Maximum="160" TickFrequency="2" IsSnapToTickEnabled="True" ValueChanged="OnEraserAreaChanged" />
             </DockPanel>
-            <TextBlock Text="面积擦用这个半径成片擦除；线擦仍按笔宽的小半径。触摸接触更大时会取接触尺寸。" Foreground="#FF777777" FontSize="11" Margin="0,0,0,12" TextWrapping="Wrap" />
+            <TextBlock Text="圆形擦/矩形擦用这个半径成片擦除；线擦仍按笔宽的小半径。触摸接触更大时会取接触尺寸。" Foreground="#FF777777" FontSize="11" Margin="0,0,0,12" TextWrapping="Wrap" />
             <TextBlock Text="压感/面积归一需要校准数据；未校准时压感影响设为 0 最稳定。" Foreground="#FF777777" FontSize="11" Margin="0,0,0,16" TextWrapping="Wrap" />
           </StackPanel>
         </ScrollViewer>

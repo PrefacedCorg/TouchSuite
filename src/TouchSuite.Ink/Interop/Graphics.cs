@@ -19,6 +19,7 @@ internal static class Gfx
     // ================= D3D11 =================
 
     public const int D3D_DRIVER_TYPE_HARDWARE = 1;
+    public const int D3D_DRIVER_TYPE_WARP = 5;
     public const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
     public const uint D3D11_SDK_VERSION = 7;
 

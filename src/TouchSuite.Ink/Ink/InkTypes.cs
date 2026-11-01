@@ -35,11 +35,16 @@ internal readonly record struct RectI(int L, int T, int R, int B)
     public bool Intersects(RectI o) => L < o.R && o.L < R && T < o.B && o.T < B;
 }
 
+/// <summary>
+/// 2×3 仿射矩阵（双指平移/缩放/旋转）。只用系统无关的字段，避免墨迹层依赖 WPF 的 Matrix。
+/// </summary>
+internal readonly record struct InkMatrix(float M11, float M12, float M21, float M22, float OffsetX, float OffsetY);
+
 /// <summary>一支墨迹（源数据，渲染线程独占）。</summary>
 internal sealed class InkStroke
 {
-    public required int Id { get; init; }
-    public required List<InkSample> Points { get; init; }
+    public int Id { get; init; }
+    public List<InkSample> Points { get; init; } = new();
     public RectI Bounds { get; set; } = RectI.Empty;
 
     /// <summary>位置模型（弹簧 + wobble + 固定间隔重采样）。关掉平滑或没有时间戳时为 null，直接用原始点。</summary>
@@ -60,7 +65,8 @@ internal sealed record CmdCancel(int Id) : InkCommand;
 internal sealed record CmdCancelAllActive : InkCommand;
 internal sealed record CmdRemoveStroke(int Id) : InkCommand;
 internal sealed record CmdErase(float X, float Y, float Radius) : InkCommand;
-internal sealed record CmdTransform(System.Windows.Media.Matrix Matrix) : InkCommand;
+internal sealed record CmdEraseRect(float X, float Y, float HalfW, float HalfH) : InkCommand;
+internal sealed record CmdTransform(InkMatrix Matrix) : InkCommand;
 internal sealed record CmdUndo : InkCommand;
 internal sealed record CmdClear : InkCommand;
 internal sealed record CmdResize(int Width, int Height) : InkCommand;
@@ -86,8 +92,10 @@ internal interface IInkLayer : IDisposable
     void CancelAllActive();
     void RemoveStroke(int id);
     void Erase(float x, float y, float radius);
+    /// <summary>矩形擦：以 (x,y) 为中心、半宽半高各 halfW/halfH 的轴对齐矩形，只切掉框内的笔迹。</summary>
+    void EraseRect(float x, float y, float halfW, float halfH);
     /// <summary>把当前所有笔画按矩阵整体变换（双指平移/缩放/旋转）。</summary>
-    void Transform(System.Windows.Media.Matrix matrix);
+    void Transform(InkMatrix matrix);
     void Undo();
     void Clear();
     void Resize(int width, int height);
@@ -112,7 +120,8 @@ internal abstract class InkLayerBase : IInkLayer
     public void CancelAllActive() => Post(new CmdCancelAllActive());
     public void RemoveStroke(int id) => Post(new CmdRemoveStroke(id));
     public void Erase(float x, float y, float radius) => Post(new CmdErase(x, y, radius));
-    public void Transform(System.Windows.Media.Matrix matrix) => Post(new CmdTransform(matrix));
+    public void EraseRect(float x, float y, float halfW, float halfH) => Post(new CmdEraseRect(x, y, halfW, halfH));
+    public void Transform(InkMatrix matrix) => Post(new CmdTransform(matrix));
     public void Undo() => Post(new CmdUndo());
     public void Clear() => Post(new CmdClear());
     public void Resize(int width, int height) => Post(new CmdResize(width, height));

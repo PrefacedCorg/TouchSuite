@@ -222,6 +222,16 @@ internal sealed class DCompInkLayer : InkLayerBase
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevels, (uint)FeatureLevels.Length,
             D3D11_SDK_VERSION, out ID3D11Device d3d, out int level, out _);
         Log.Hr($"D3D11CreateDevice(硬件, FL=0x{level:X})", hr);
+
+        // 硬件设备失败（老显卡/驱动/远程桌面）时退到 WARP（软件光栅化），呈现路径不变。
+        if (hr < 0)
+        {
+            Log.Write("硬件 D3D11 设备失败 → 改试 WARP");
+            hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevels, (uint)FeatureLevels.Length,
+                D3D11_SDK_VERSION, out d3d, out level, out _);
+            Log.Hr($"D3D11CreateDevice(WARP, FL=0x{level:X})", hr);
+        }
         if (hr < 0)
         {
             _error = $"D3D11CreateDevice 失败 (0x{hr:X8})";
@@ -579,8 +589,46 @@ internal sealed class DCompInkLayer : InkLayerBase
                         _active.Remove(st.Id);
                         MarkDirty(st.Bounds);
 
-                        // 面积擦：只切掉圆内的那一段，圆外的部分按连续段保留成新笔画。
+                        // 圆形擦：只切掉圆内的那一段，圆外的部分按连续段保留成新笔画。
                         foreach (InkStroke part in SplitOutside(st, er.X, er.Y, cut))
+                        {
+                            var splitPart = new InkStroke
+                            {
+                                Id = _nextSplitId++,
+                                Points = part.Points,
+                                Bounds = part.Bounds,
+                                Modeler = null,
+                            };
+                            _strokes.Add(splitPart);
+                            added.Add(splitPart);
+                            MarkDirty(splitPart.Bounds);
+                        }
+                    }
+                    if (removed.Count > 0 || added.Count > 0)
+                        _undo.Push(new UndoEntry(added, removed));
+                    break;
+                }
+            case CmdEraseRect er:
+                {
+                    ClearPrediction();
+                    var removed = new List<InkStroke>();
+                    var added = new List<InkStroke>();
+                    RectI box = RectAround(er.X, er.Y, er.HalfW, er.HalfH);
+                    for (int i = _strokes.Count - 1; i >= 0; i--)
+                    {
+                        InkStroke st = _strokes[i];
+                        if (!st.Bounds.Intersects(box))
+                            continue;
+                        if (!TouchesRect(st, er.X, er.Y, er.HalfW, er.HalfH))
+                            continue;
+
+                        removed.Add(st);
+                        _strokes.RemoveAt(i);
+                        _active.Remove(st.Id);
+                        MarkDirty(st.Bounds);
+
+                        // 矩形擦：只切掉框内的那一段，框外的部分按连续段保留成新笔画。
+                        foreach (InkStroke part in SplitOutsideRect(st, er.X, er.Y, er.HalfW, er.HalfH))
                         {
                             var splitPart = new InkStroke
                             {
@@ -1104,6 +1152,52 @@ internal sealed class DCompInkLayer : InkLayerBase
             result.Clear();
         return result;
     }
+
+    /// <summary>矩形擦的命中判定：任一采样点（含笔宽）落进矩形就算碰到。</summary>
+    private static bool TouchesRect(InkStroke st, float cx, float cy, float halfW, float halfH)
+    {
+        float left = cx - halfW, right = cx + halfW, top = cy - halfH, bottom = cy + halfH;
+        foreach (InkSample p in st.Points)
+        {
+            float pad = p.Width * 0.5f;
+            if (p.X + pad >= left && p.X - pad <= right && p.Y + pad >= top && p.Y - pad <= bottom)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>把笔画按矩形切成"框外"的连续段；框内那一段丢弃。按 2px 加密采样，切口误差不超过 2px。</summary>
+    private static List<InkStroke> SplitOutsideRect(InkStroke st, float cx, float cy, float halfW, float halfH)
+    {
+        var result = new List<InkStroke>();
+        var current = new List<InkSample>();
+        bool anyOutside = false;
+        float left = cx - halfW, right = cx + halfW, top = cy - halfH, bottom = cy + halfH;
+        List<InkSample> source = DensifySamples(st.Points, 2.0f);
+
+        foreach (InkSample p in source)
+        {
+            bool inside = p.X >= left && p.X <= right && p.Y >= top && p.Y <= bottom;
+            if (!inside)
+            {
+                current.Add(p);
+                anyOutside = true;
+            }
+            else if (current.Count > 0)
+            {
+                FlushSplit(result, current);
+            }
+        }
+        FlushSplit(result, current);
+
+        if (!anyOutside)
+            result.Clear();
+        return result;
+    }
+
+    private static RectI RectAround(float x, float y, float halfW, float halfH) =>
+        new((int)MathF.Floor(x - halfW - 2), (int)MathF.Floor(y - halfH - 2),
+            (int)MathF.Ceiling(x + halfW + 2), (int)MathF.Ceiling(y + halfH + 2));
 
     private static List<InkSample> DensifySamples(List<InkSample> points, float step)
     {
