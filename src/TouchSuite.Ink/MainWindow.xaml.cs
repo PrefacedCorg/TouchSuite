@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private double _widthScale = 2.5;
     private double _pressureInfluence;
     private bool _eraserAreaMode;
+    private double _eraserAreaSize = 40;
     private float _lastContactW;
     private float _lastContactH;
     private bool _annotating;
@@ -147,6 +148,9 @@ public partial class MainWindow : Window
         _widthScale = InkSettings.WidthScale;
         _pressureInfluence = InkSettings.PressureInfluence;
         InitializeComponent();
+        _eraserAreaSize = InkSettings.EraserAreaSize;
+        CmbEraserMode.SelectedIndex = Math.Clamp(InkSettings.EraserMode, 0, 1);
+        _eraserAreaMode = CmbEraserMode.SelectedIndex == 1;
         Loaded += OnLoaded;
         Closed += OnClosed;
     }
@@ -1638,7 +1642,7 @@ public partial class MainWindow : Window
 
     /// <summary>面积擦：优先用接触框尺寸当擦除直径（手掌/手指按多大擦多大），无接触尺寸才退回笔宽。</summary>
     private float EraserAreaRadius(float contactWpx, float contactHpx)
-        => Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)EraserRadius);
+        => Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)Math.Max(EraserRadius, _eraserAreaSize));
 
     private InkSample MakeSample(Point screenPx, float pressure, float contactWpx = 0, float contactHpx = 0)
     {
@@ -1737,6 +1741,8 @@ public partial class MainWindow : Window
     private void OnEraserModeChanged(object sender, SelectionChangedEventArgs e)
     {
         _eraserAreaMode = CmbEraserMode.SelectedIndex == 1;
+        InkSettings.EraserMode = CmbEraserMode.SelectedIndex;
+        InkSettings.Save();
         Log.Write($"[工具栏] 橡皮模式={(_eraserAreaMode ? "面积擦" : "线擦")}");
     }
 
@@ -1747,6 +1753,7 @@ public partial class MainWindow : Window
         _widthMode = InkSettings.WidthMode;
         _widthScale = InkSettings.WidthScale;
         _pressureInfluence = InkSettings.PressureInfluence;
+        _eraserAreaSize = InkSettings.EraserAreaSize;
         if (WidthSlider is not null)
             WidthSlider.Value = _width;
         UpdateStatus();

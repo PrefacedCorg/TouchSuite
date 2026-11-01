@@ -17,6 +17,11 @@ internal sealed class InkSettingsData
     public double WidthScale { get; set; } = 2.5;
     /// <summary>压感对粗细的影响 0..1；0=完全按固定/触摸尺寸，1=完全按压力。</summary>
     public double PressureInfluence { get; set; } = 0;
+
+    /// <summary>面积擦半径（像素）；线擦仍用笔宽派生的小半径。</summary>
+    public double EraserAreaSize { get; set; } = 40;
+    /// <summary>橡皮模式：0=线擦，1=面积擦。</summary>
+    public int EraserMode { get; set; }
 }
 
 internal static class InkSettings
@@ -72,6 +77,18 @@ internal static class InkSettings
     {
         get => _data.PressureInfluence;
         set => _data.PressureInfluence = Math.Clamp(value, 0, 1);
+    }
+
+    public static double EraserAreaSize
+    {
+        get => _data.EraserAreaSize;
+        set => _data.EraserAreaSize = Math.Clamp(value, 8, 200);
+    }
+
+    public static int EraserMode
+    {
+        get => _data.EraserMode;
+        set => _data.EraserMode = Math.Clamp(value, 0, 1);
     }
 
     public static void Load()

@@ -28,6 +28,7 @@ public partial class SettingsWindow : Window
         SliderWidth.Value = InkSettings.Width;
         SliderWidthScale.Value = InkSettings.WidthScale;
         SliderPressure.Value = InkSettings.PressureInfluence;
+        SliderEraserArea.Value = InkSettings.EraserAreaSize;
         UpdateWidthLabels();
 
         Loaded += (_, _) =>
@@ -88,12 +89,23 @@ public partial class SettingsWindow : Window
         _main?.ApplyInkSettings();
     }
 
+    private void OnEraserAreaChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_initializing) return;
+        InkSettings.EraserAreaSize = e.NewValue;
+        InkSettings.Save();
+        UpdateWidthLabels();
+        _main?.ApplyInkSettings();
+    }
+
     private void UpdateWidthLabels()
     {
         if (TxtWidth is null) return;
         TxtWidth.Text = $"{InkSettings.Width:0.0} px";
         TxtWidthScale.Text = $"×{InkSettings.WidthScale:0.0}";
         TxtPressure.Text = $"{InkSettings.PressureInfluence:0.00}";
+        if (TxtEraserArea is not null)
+            TxtEraserArea.Text = $"{InkSettings.EraserAreaSize:0} px";
     }
 
     private void ReloadCalibration()
