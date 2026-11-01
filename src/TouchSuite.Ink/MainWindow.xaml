@@ -45,12 +45,19 @@
         <ToggleButton x:Name="ModeMouse" Style="{StaticResource ToolToggle}" Content="鼠标模式" Click="OnModeMouse" />
         <ToggleButton x:Name="ModeAnnotate" Style="{StaticResource ToolToggle}" Content="批注模式" IsChecked="True" Click="OnModeAnnotate" />
         <Border Style="{StaticResource Divider}" />
-        <TextBlock Text="输入源" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="4,0,6,0" FontSize="13" />
-        <ToggleButton x:Name="InputSourceButton" Style="{StaticResource ToolToggle}" Content="WPF 事件"
-                      Click="OnInputSourceToggle" />
+        <TextBlock Text="输入：RawInput（触摸自解析 + 鼠标预解析）" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="4,0,8,0" FontSize="13" />
+        <ToggleButton x:Name="InputSourceButton" Visibility="Collapsed" Content="RawInput" Click="OnInputSourceToggle" />
         <Border Style="{StaticResource Divider}" />
         <ToggleButton x:Name="ToolPen" Style="{StaticResource ToolToggle}" Content="笔" IsChecked="True" Click="OnToolPen" />
         <ToggleButton x:Name="ToolEraser" Style="{StaticResource ToolToggle}" Content="橡皮" Click="OnToolEraser" />
+        <ComboBox x:Name="CmbEraserMode" Width="86" SelectedIndex="0" VerticalAlignment="Center" Margin="2,0"
+                  SelectionChanged="OnEraserModeChanged" ToolTip="橡皮：线擦 / 面积擦">
+          <ComboBoxItem Content="线擦" />
+          <ComboBoxItem Content="面积擦" />
+        </ComboBox>
+        <ToggleButton x:Name="ToolMultiWrite" Style="{StaticResource ToolToggle}" Content="多指书写" IsChecked="False" Click="OnToolMultiWrite" />
+        <ToggleButton x:Name="ToolPalm" Style="{StaticResource ToolToggle}" Content="手掌擦" IsChecked="True" Click="OnToolPalm" />
+        <ToggleButton x:Name="ToolGesture" Style="{StaticResource ToolToggle}" Content="双指手势" IsChecked="True" Click="OnToolGesture" />
         <Border Style="{StaticResource Divider}" />
         <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF1A1A1A" Tag="#FF1A1A1A" Click="OnSwatch" />
         <Button Style="{StaticResource ToolButton}" Width="26" Background="#FFE23D3D" Tag="#FFE23D3D" Click="OnSwatch" />
@@ -69,23 +76,17 @@
       </StackPanel>
     </Border>
 
-    <!-- 输入源下拉：故意不用 ComboBox —— 它的弹出列表是独立 HWND，窗口排不进置顶带，
-         永远压在墨迹窗口下面，超出工具栏那几项就点不到。放在本窗口内部就始终在墨迹层之上。 -->
-    <Border x:Name="InputSourceMenu" Visibility="Collapsed"
-            HorizontalAlignment="Center" VerticalAlignment="Top"
-            Background="#F21B1B20" BorderBrush="#33FFFFFF" BorderThickness="1"
+    <!-- 输入源下拉：用独立 Popup 窗口，才能压住顶置的 DComp 墨迹窗口。 -->
+    <Popup x:Name="InputSourceMenu" PlacementTarget="{Binding ElementName=InputSourceButton}"
+           Placement="Bottom" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+    <Border Background="#F21B1B20" BorderBrush="#33FFFFFF" BorderThickness="1"
             CornerRadius="8" Padding="6">
       <StackPanel>
-        <Button Style="{StaticResource ToolButton}" Tag="0" Width="200" HorizontalContentAlignment="Left"
-                Background="#1FFFFFFF" BorderBrush="#33FFFFFF" Content="WPF 事件（现状）" Click="OnInputSourcePicked" />
-        <Button Style="{StaticResource ToolButton}" Tag="1" Width="200" HorizontalContentAlignment="Left"
-                Background="#1FFFFFFF" BorderBrush="#33FFFFFF" Content="RawInput 原始 HID" Click="OnInputSourcePicked" />
-        <Button Style="{StaticResource ToolButton}" Tag="2" Width="200" HorizontalContentAlignment="Left"
-                Background="#1FFFFFFF" BorderBrush="#33FFFFFF" Content="WM_POINTER 帧 API" Click="OnInputSourcePicked" />
-        <Button Style="{StaticResource ToolButton}" Tag="3" Width="200" HorizontalContentAlignment="Left"
-                Background="#1FFFFFFF" BorderBrush="#33FFFFFF" Content="组合 RawInput+POINTER" Click="OnInputSourcePicked" />
+        <Button Style="{StaticResource ToolButton}" Tag="1" Width="260" HorizontalContentAlignment="Left"
+                Background="#1FFFFFFF" BorderBrush="#33FFFFFF" Content="RawInput（触摸自解析 + 鼠标预解析）" Click="OnInputSourcePicked" />
       </StackPanel>
     </Border>
+    </Popup>
 
     <TextBlock x:Name="StatusText" Foreground="#B3FFFFFF" FontSize="12"
                HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="16,0,0,12" />

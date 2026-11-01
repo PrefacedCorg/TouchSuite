@@ -56,7 +56,11 @@ internal abstract record InkCommand;
 internal sealed record CmdBegin(int Id, InkSample S) : InkCommand;
 internal sealed record CmdExtend(int Id, InkSample S) : InkCommand;
 internal sealed record CmdEnd(int Id) : InkCommand;
+internal sealed record CmdCancel(int Id) : InkCommand;
+internal sealed record CmdCancelAllActive : InkCommand;
+internal sealed record CmdRemoveStroke(int Id) : InkCommand;
 internal sealed record CmdErase(float X, float Y, float Radius) : InkCommand;
+internal sealed record CmdTransform(System.Windows.Media.Matrix Matrix) : InkCommand;
 internal sealed record CmdUndo : InkCommand;
 internal sealed record CmdClear : InkCommand;
 internal sealed record CmdResize(int Width, int Height) : InkCommand;
@@ -76,7 +80,14 @@ internal interface IInkLayer : IDisposable
     void Begin(int id, InkSample sample);
     void Extend(int id, InkSample sample);
     void End(int id);
+    /// <summary>撤销一根尚未抬起的笔画（双指手势起手时取消第一指墨迹）。</summary>
+    void Cancel(int id);
+    /// <summary>取消所有尚未抬起的湿墨（双指手势起手时清掉第一指预览）。</summary>
+    void CancelAllActive();
+    void RemoveStroke(int id);
     void Erase(float x, float y, float radius);
+    /// <summary>把当前所有笔画按矩阵整体变换（双指平移/缩放/旋转）。</summary>
+    void Transform(System.Windows.Media.Matrix matrix);
     void Undo();
     void Clear();
     void Resize(int width, int height);
@@ -97,7 +108,11 @@ internal abstract class InkLayerBase : IInkLayer
     public void Begin(int id, InkSample sample) => Post(new CmdBegin(id, sample));
     public void Extend(int id, InkSample sample) => Post(new CmdExtend(id, sample));
     public void End(int id) => Post(new CmdEnd(id));
+    public void Cancel(int id) => Post(new CmdCancel(id));
+    public void CancelAllActive() => Post(new CmdCancelAllActive());
+    public void RemoveStroke(int id) => Post(new CmdRemoveStroke(id));
     public void Erase(float x, float y, float radius) => Post(new CmdErase(x, y, radius));
+    public void Transform(System.Windows.Media.Matrix matrix) => Post(new CmdTransform(matrix));
     public void Undo() => Post(new CmdUndo());
     public void Clear() => Post(new CmdClear());
     public void Resize(int width, int height) => Post(new CmdResize(width, height));

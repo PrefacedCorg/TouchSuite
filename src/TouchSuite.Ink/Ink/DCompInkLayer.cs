@@ -428,163 +428,224 @@ internal sealed class DCompInkLayer : InkLayerBase
         switch (cmd)
         {
             case CmdBegin b:
-            {
-                ClearPrediction();
-                // 有平滑开关 + 有时间戳才建模；否则（自检/合成样本）直接用原始点
-                StrokeModeler? modeler = null;
-                if (InkSettings.Smoothing && b.S.Ticks != 0)
                 {
-                    modeler = new StrokeModeler();
-                    modeler.Reset(b.S);
-                }
-                var stroke = new InkStroke { Id = b.Id, Points = new List<InkSample> { b.S }, Modeler = modeler };
-                stroke.Bounds = b.S.BoundsAt();
-                _strokes.Add(stroke);
-                _active[b.Id] = stroke;
-                _liveStroke = stroke;
-                _undo.Push(new UndoEntry(new[] { stroke }, Array.Empty<InkStroke>()));
-                MarkDirty(stroke.Bounds);
-                break;
-            }
-            case CmdExtend e:
-            {
-                NoteSample(e.S.Ticks);
-                if (!_active.TryGetValue(e.Id, out InkStroke? stroke))
-                    break;
-
-                RectI appended = RectI.Empty;
-                if (stroke.Modeler is { } modeler)
-                {
-                    _modeled.Clear();
-                    if (modeler.Update(e.S, _modeled) == 0)
+                    ClearPrediction();
+                    // 有平滑开关 + 有时间戳才建模；否则（自检/合成样本）直接用原始点
+                    StrokeModeler? modeler = null;
+                    if (InkSettings.Smoothing && b.S.Ticks != 0)
                     {
-                        // 时间戳异常等：退回原始点，保证笔画不断
+                        modeler = new StrokeModeler();
+                        modeler.Reset(b.S);
+                    }
+                    var stroke = new InkStroke { Id = b.Id, Points = new List<InkSample> { b.S }, Modeler = modeler };
+                    stroke.Bounds = b.S.BoundsAt();
+                    _strokes.Add(stroke);
+                    _active[b.Id] = stroke;
+                    _liveStroke = stroke;
+                    _undo.Push(new UndoEntry(new[] { stroke }, Array.Empty<InkStroke>()));
+                    MarkDirty(stroke.Bounds);
+                    break;
+                }
+            case CmdExtend e:
+                {
+                    NoteSample(e.S.Ticks);
+                    if (!_active.TryGetValue(e.Id, out InkStroke? stroke))
+                        break;
+
+                    RectI appended = RectI.Empty;
+                    if (stroke.Modeler is { } modeler)
+                    {
+                        _modeled.Clear();
+                        if (modeler.Update(e.S, _modeled) == 0)
+                        {
+                            // 时间戳异常等：退回原始点，保证笔画不断
+                            stroke.Points.Add(e.S);
+                            appended = e.S.BoundsAt();
+                            stroke.Bounds = RectI.Union(stroke.Bounds, appended);
+                        }
+                        else
+                        {
+                            foreach (InkSample p in _modeled)
+                            {
+                                stroke.Points.Add(p);
+                                RectI b = p.BoundsAt();
+                                appended = RectI.Union(appended, b);
+                            }
+                            stroke.Bounds = RectI.Union(stroke.Bounds, appended);
+                        }
+                    }
+                    else
+                    {
                         stroke.Points.Add(e.S);
                         appended = e.S.BoundsAt();
                         stroke.Bounds = RectI.Union(stroke.Bounds, appended);
                     }
-                    else
-                    {
-                        foreach (InkSample p in _modeled)
-                        {
-                            stroke.Points.Add(p);
-                            RectI b = p.BoundsAt();
-                            appended = RectI.Union(appended, b);
-                        }
-                        stroke.Bounds = RectI.Union(stroke.Bounds, appended);
-                    }
-                }
-                else
-                {
-                    stroke.Points.Add(e.S);
-                    appended = e.S.BoundsAt();
-                    stroke.Bounds = RectI.Union(stroke.Bounds, appended);
-                }
 
-                // 收锋会改动"笔尖附近"那几段，尾部若干采样一起标脏，否则旧笔尖会留成一条细线
-                MarkDirty(RectI.Union(TailBounds(stroke), appended));
-                UpdatePrediction(stroke);
-                break;
-            }
+                    // 收锋会改动"笔尖附近"那几段，尾部若干采样一起标脏，否则旧笔尖会留成一条细线
+                    MarkDirty(RectI.Union(TailBounds(stroke), appended));
+                    UpdatePrediction(stroke);
+                    break;
+                }
             case CmdEnd end:
-            {
-                ClearPrediction();
-                _liveStroke = null;
-                if (!_active.Remove(end.Id, out InkStroke? done))
-                    break;
-
-                StrokeModeler? modeler = done.Modeler;
-
-                // 抬笔时"距最后一次输入"过了多久：收锋长度按它衰减（停住再抬就没有尾巴）
-                double liftAge = SecondsSince(done.Last.Ticks);
-
-                // 弹簧笔尖会略微落后于真实抬笔点：抬笔时让它追到最后一个输入位置
-                if (modeler is not null)
                 {
-                    _modeled.Clear();
-                    if (modeler.Finish(done.Last, _modeled) > 0)
+                    ClearPrediction();
+                    _liveStroke = null;
+                    if (!_active.Remove(end.Id, out InkStroke? done))
+                        break;
+
+                    StrokeModeler? modeler = done.Modeler;
+
+                    // 抬笔时"距最后一次输入"过了多久：收锋长度按它衰减（停住再抬就没有尾巴）
+                    double liftAge = SecondsSince(done.Last.Ticks);
+
+                    // 弹簧笔尖会略微落后于真实抬笔点：抬笔时让它追到最后一个输入位置
+                    if (modeler is not null)
                     {
-                        foreach (InkSample p in _modeled)
+                        _modeled.Clear();
+                        if (modeler.Finish(done.Last, _modeled) > 0)
                         {
-                            done.Points.Add(p);
-                            done.Bounds = RectI.Union(done.Bounds, p.BoundsAt());
+                            foreach (InkSample p in _modeled)
+                            {
+                                done.Points.Add(p);
+                                done.Bounds = RectI.Union(done.Bounds, p.BoundsAt());
+                            }
                         }
                     }
+
+                    // 收锋：抬笔时一次性改末段宽度（书写过程中宽度恒定，不会出现凹点）
+                    ApplyTaper(done, liftAge);
+
+                    // 抬笔这一帧把**整条笔画**重画一遍：末端补齐 + 收锋 + 撤掉预测尾巴之后的最终形态
+                    // 必须一次提交完。只标尾部的话，收锋那几像素要等下一次有脏区时才被重画，
+                    // 表现就是"笔锋要等下一笔按下才显示"。
+                    MarkDirty(done.Bounds);
+                    break;
                 }
-
-                // 收锋：抬笔时一次性改末段宽度（书写过程中宽度恒定，不会出现凹点）
-                ApplyTaper(done, liftAge);
-
-                // 抬笔这一帧把**整条笔画**重画一遍：末端补齐 + 收锋 + 撤掉预测尾巴之后的最终形态
-                // 必须一次提交完。只标尾部的话，收锋那几像素要等下一次有脏区时才被重画，
-                // 表现就是"笔锋要等下一笔按下才显示"。
-                MarkDirty(done.Bounds);
-                break;
-            }
+            case CmdCancel cn:
+                {
+                    ClearPrediction();
+                    _liveStroke = null;
+                    if (_active.Remove(cn.Id, out InkStroke? cancelled))
+                    {
+                        _strokes.Remove(cancelled);
+                        // 手势开始会连续 Cancel 两指预览；整面重画，避免取消后留下残影。
+                        _dirty = new RectI(0, 0, _width, _height);
+                    }
+                    break;
+                }
+            case CmdCancelAllActive:
+                {
+                    ClearPrediction();
+                    _liveStroke = null;
+                    if (_active.Count > 0)
+                    {
+                        foreach (InkStroke st in _active.Values)
+                            _strokes.Remove(st);
+                        _active.Clear();
+                        _dirty = new RectI(0, 0, _width, _height);
+                    }
+                    break;
+                }
+            case CmdRemoveStroke rs:
+                {
+                    for (int i = _strokes.Count - 1; i >= 0; i--)
+                    {
+                        if (_strokes[i].Id != rs.Id)
+                            continue;
+                        _active.Remove(rs.Id);
+                        _strokes.RemoveAt(i);
+                        _dirty = new RectI(0, 0, _width, _height);
+                        break;
+                    }
+                    break;
+                }
             case CmdErase er:
-            {
-                ClearPrediction();
-                var removed = new List<InkStroke>();
-                for (int i = _strokes.Count - 1; i >= 0; i--)
                 {
-                    InkStroke st = _strokes[i];
-                    if (!st.Bounds.Intersects(RectI.Around(er.X, er.Y, er.Radius)))
-                        continue;
-                    if (DistanceToPolyline(st, er.X, er.Y) > er.Radius + st.Last.Width / 2f)
-                        continue;
-                    removed.Add(st);
-                    _strokes.RemoveAt(i);
-                    _active.Remove(st.Id);
-                    MarkDirty(st.Bounds);
-                }
-                if (removed.Count > 0)
-                    _undo.Push(new UndoEntry(Array.Empty<InkStroke>(), removed));
-                break;
-            }
-            case CmdUndo:
-            {
-                ClearPrediction();
-                if (_undo.Count == 0)
+                    ClearPrediction();
+                    var removed = new List<InkStroke>();
+                    for (int i = _strokes.Count - 1; i >= 0; i--)
+                    {
+                        InkStroke st = _strokes[i];
+                        if (!st.Bounds.Intersects(RectI.Around(er.X, er.Y, er.Radius)))
+                            continue;
+                        if (DistanceToPolyline(st, er.X, er.Y) > er.Radius + st.Last.Width / 2f)
+                            continue;
+                        removed.Add(st);
+                        _strokes.RemoveAt(i);
+                        _active.Remove(st.Id);
+                        MarkDirty(st.Bounds);
+                    }
+                    if (removed.Count > 0)
+                        _undo.Push(new UndoEntry(Array.Empty<InkStroke>(), removed));
                     break;
-                UndoEntry entry = _undo.Pop();
-                foreach (InkStroke st in entry.Removed)     // 撤销"擦除" → 放回去
-                {
-                    _strokes.Add(st);
-                    MarkDirty(st.Bounds);
                 }
-                foreach (InkStroke st in entry.Added)       // 撤销"新增" → 拿掉
+            case CmdTransform tr:
                 {
-                    _strokes.Remove(st);
-                    MarkDirty(st.Bounds);
-                }
-                break;
-            }
-            case CmdClear:
-            {
-                ClearPrediction();
-                if (_strokes.Count == 0)
-                    break;
-                var all = new List<InkStroke>(_strokes);
-                foreach (InkStroke st in _strokes)
-                    MarkDirty(st.Bounds);
-                _strokes.Clear();
-                _active.Clear();
-                _undo.Push(new UndoEntry(Array.Empty<InkStroke>(), all));
-                break;
-            }
-            case CmdResize rs:
-            {
-                _width = Math.Max(1, rs.Width);
-                _height = Math.Max(1, rs.Height);
-                if (CreateSurface())
-                {
-                    var setContent = Vtbl.Slot<Vtbl.D1>(_visual, Gfx.SlotVisualSetContent);
-                    setContent(_visual, _surface);
-                    _device?.Commit();
+                    ClearPrediction();
+                    var m = tr.Matrix;
+                    float scale = (float)Math.Sqrt(Math.Abs(m.M11 * m.M22 - m.M12 * m.M21));
+                    scale = Math.Clamp(scale, 0.05f, 20f);
+                    foreach (InkStroke st in _strokes)
+                    {
+                        RectI old = st.Bounds;
+                        for (int i = 0; i < st.Points.Count; i++)
+                        {
+                            InkSample p = st.Points[i];
+                            st.Points[i] = new InkSample(
+                                (float)(p.X * m.M11 + p.Y * m.M21 + m.OffsetX),
+                                (float)(p.X * m.M12 + p.Y * m.M22 + m.OffsetY),
+                                p.Width * scale, p.R, p.G, p.B, p.A, p.Ticks);
+                        }
+                        st.Bounds = BoundsOf(st.Points);
+                    }
+                    // 双指手势每帧都会变换全部笔画；旧/新包围盒并集容易留下细边残影，直接整面重画。
                     _dirty = new RectI(0, 0, _width, _height);
+                    break;
                 }
-                break;
-            }
+            case CmdUndo:
+                {
+                    ClearPrediction();
+                    if (_undo.Count == 0)
+                        break;
+                    UndoEntry entry = _undo.Pop();
+                    foreach (InkStroke st in entry.Removed)     // 撤销"擦除" → 放回去
+                    {
+                        _strokes.Add(st);
+                        MarkDirty(st.Bounds);
+                    }
+                    foreach (InkStroke st in entry.Added)       // 撤销"新增" → 拿掉
+                    {
+                        _strokes.Remove(st);
+                        MarkDirty(st.Bounds);
+                    }
+                    break;
+                }
+            case CmdClear:
+                {
+                    ClearPrediction();
+                    if (_strokes.Count == 0)
+                        break;
+                    var all = new List<InkStroke>(_strokes);
+                    foreach (InkStroke st in _strokes)
+                        MarkDirty(st.Bounds);
+                    _strokes.Clear();
+                    _active.Clear();
+                    _undo.Push(new UndoEntry(Array.Empty<InkStroke>(), all));
+                    break;
+                }
+            case CmdResize rs:
+                {
+                    _width = Math.Max(1, rs.Width);
+                    _height = Math.Max(1, rs.Height);
+                    if (CreateSurface())
+                    {
+                        var setContent = Vtbl.Slot<Vtbl.D1>(_visual, Gfx.SlotVisualSetContent);
+                        setContent(_visual, _surface);
+                        _device?.Commit();
+                        _dirty = new RectI(0, 0, _width, _height);
+                    }
+                    break;
+                }
             case CmdShutdown:
                 _shutdown = true;
                 break;
@@ -604,6 +665,15 @@ internal sealed class DCompInkLayer : InkLayerBase
         int from = Math.Max(0, pts.Count - TipDirtySamples);
         RectI r = RectI.Empty;
         for (int i = from; i < pts.Count; i++)
+            r = RectI.Union(r, pts[i].BoundsAt());
+        return r;
+    }
+
+    /// <summary>整支笔画的包围盒（双指手势整体变换后重算）。</summary>
+    private static RectI BoundsOf(List<InkSample> pts)
+    {
+        RectI r = RectI.Empty;
+        for (int i = 0; i < pts.Count; i++)
             r = RectI.Union(r, pts[i].BoundsAt());
         return r;
     }

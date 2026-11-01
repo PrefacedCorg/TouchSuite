@@ -51,6 +51,28 @@ internal sealed class WpfInkLayer : IInkLayer
 
     public void End(int id) => _active.Remove(id);
 
+    public void CancelAllActive()
+    {
+        foreach (int id in _active.Keys.ToArray())
+            Cancel(id);
+    }
+
+    public void RemoveStroke(int id)
+    {
+        if (!_active.Remove(id, out WpfStroke? stroke))
+            return;
+        _strokes.Remove(stroke);
+        _canvas.Children.Remove(stroke.Line);
+    }
+
+    public void Cancel(int id)
+    {
+        if (!_active.Remove(id, out WpfStroke? stroke))
+            return;
+        _strokes.Remove(stroke);
+        _canvas.Children.Remove(stroke.Line);
+    }
+
     public void Erase(float x, float y, float radius)
     {
         var removed = new List<WpfStroke>();
@@ -76,6 +98,23 @@ internal sealed class WpfInkLayer : IInkLayer
         }
         if (removed.Count > 0)
             _undo.Push((Array.Empty<WpfStroke>(), removed));
+    }
+
+    public void Transform(Matrix matrix)
+    {
+        double scale = Math.Sqrt(Math.Abs(matrix.M11 * matrix.M22 - matrix.M12 * matrix.M21));
+        scale = Math.Clamp(scale, 0.05, 20.0);
+        foreach (WpfStroke st in _strokes)
+        {
+            st.Line.Points.Clear();
+            foreach (InkSample p in st.Points)
+            {
+                double x = p.X * matrix.M11 + p.Y * matrix.M21 + matrix.OffsetX;
+                double y = p.X * matrix.M12 + p.Y * matrix.M22 + matrix.OffsetY;
+                st.Line.Points.Add(new Point(x, y));
+            }
+            st.Line.StrokeThickness = Math.Max(1.0, st.Width * scale);
+        }
     }
 
     public void Undo()

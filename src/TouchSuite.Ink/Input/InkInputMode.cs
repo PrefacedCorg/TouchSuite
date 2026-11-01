@@ -8,7 +8,6 @@ internal enum InkInputMode
 
     /// <summary>RawInput 抓全量 HID 报告（RegisterRawInputDevices → WM_INPUT → HidP 解析）。不受前台限制。</summary>
     RawHid = 1,
-
     /// <summary>WM_POINTER 帧 API（user32）。依赖命中测试：窗口必须在触点底下且能收到指针消息。</summary>
     WmPointer = 2,
 
@@ -20,7 +19,7 @@ internal static class InkInputModes
 {
     public static string Label(InkInputMode mode) => mode switch
     {
-        InkInputMode.RawHid => "RawInput 原始 HID",
+        InkInputMode.RawHid => "RawInput（触摸自解析 + 鼠标预解析）",
         InkInputMode.WmPointer => "WM_POINTER 帧 API",
         InkInputMode.Combo => "组合 RawInput+POINTER",
         _ => "WPF 事件",

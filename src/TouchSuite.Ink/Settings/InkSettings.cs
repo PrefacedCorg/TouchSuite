@@ -3,13 +3,20 @@ using System.Text.Json;
 
 namespace TouchSuite.Ink;
 
-/// <summary>设置窗口里的四个开关（存到程序目录下 settings.json，读不到就用默认值）。</summary>
+/// <summary>设置窗口里的开关与预测模式（存到程序目录下 settings.json，读不到就用默认值）。</summary>
 internal sealed class InkSettingsData
 {
     public bool DComp { get; set; } = true;        // 是否用 DComp（GPU）墨迹层；关掉则退回 WPF 层
     public bool Prediction { get; set; } = true;   // 笔迹预测（外推笔尖）
     public bool Smoothing { get; set; } = true;    // 二次贝塞尔平滑
     public bool Taper { get; set; } = true;        // 笔锋（收笔渐细）
+
+    /// <summary>粗细模式：0=固定宽度（用 Width），1=跟随触摸接触尺寸，2=触摸尺寸×WidthScale。</summary>
+    public int WidthMode { get; set; } = 0;
+    public double Width { get; set; } = 6;
+    public double WidthScale { get; set; } = 2.5;
+    /// <summary>压感对粗细的影响 0..1；0=完全按固定/触摸尺寸，1=完全按压力。</summary>
+    public double PressureInfluence { get; set; } = 0;
 }
 
 internal static class InkSettings
@@ -41,6 +48,30 @@ internal static class InkSettings
     {
         get => _data.Taper;
         set => _data.Taper = value;
+    }
+
+    public static int WidthMode
+    {
+        get => _data.WidthMode;
+        set => _data.WidthMode = Math.Clamp(value, 0, 2);
+    }
+
+    public static double Width
+    {
+        get => _data.Width;
+        set => _data.Width = Math.Clamp(value, 1, 40);
+    }
+
+    public static double WidthScale
+    {
+        get => _data.WidthScale;
+        set => _data.WidthScale = Math.Clamp(value, 0.5, 8);
+    }
+
+    public static double PressureInfluence
+    {
+        get => _data.PressureInfluence;
+        set => _data.PressureInfluence = Math.Clamp(value, 0, 1);
     }
 
     public static void Load()

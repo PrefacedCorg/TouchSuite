@@ -1,4 +1,3 @@
-using System.IO;
 using System.Windows;
 
 namespace TouchSuite.Ink;
@@ -8,8 +7,8 @@ public partial class App : Application
     /// <summary>--selftest：启动后自动推一条测试笔画然后退出，用来验证 DComp 通路（不碰真实输入）。</summary>
     public static bool SelfTest { get; private set; }
 
-    /// <summary>--input=wpf|raw|pointer|combo：启动时用哪个输入源（默认 wpf，保持原行为）。</summary>
-    internal static InkInputMode StartupInput { get; private set; } = InkInputMode.Wpf;
+    /// <summary>--input=wpf|raw|pointer|combo：启动时用哪个输入源（默认 RawHid：原始触摸自解析 + 鼠标 RAWMOUSE 预解析）。</summary>
+    internal static InkInputMode StartupInput { get; private set; } = InkInputMode.RawHid;
 
     /// <summary>--inputprobe：只测 RawInput 注册与收帧（不算绘制），5 秒后打印直方图并退出。</summary>
     public static bool InputProbe { get; private set; }

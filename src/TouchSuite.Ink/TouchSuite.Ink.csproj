@@ -15,4 +15,8 @@
     <Product>TouchSuite 批注</Product>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\TouchSuite.App\TouchSuite.App.csproj" />
+  </ItemGroup>
+
 </Project>
