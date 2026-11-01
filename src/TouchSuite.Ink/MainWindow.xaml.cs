@@ -123,6 +123,13 @@ public partial class MainWindow : Window
 
     /// <summary>触点 id → 它最近一次的落点（只用于「互斥失效」同刻断言，不参与绘制）。</summary>
     private readonly Dictionary<int, Point> _lastPointOf = new();
+    private readonly Dictionary<int, List<InkSample>> _strokeSamples = new();
+    private readonly Dictionary<int, Point> _strokeStart = new();
+    private readonly Dictionary<int, long> _strokeDownTicks = new();
+    private readonly Dictionary<int, long> _strokeFirstMoveTicks = new();
+    private readonly List<Point> _snapEndpoints = new();
+    private const double SnapRadiusPx = 14.0;
+    private const int MaxSnapEndpoints = 256;
 
     /// <summary>同时在场的触笔指针数（>0 时鼠标事件忽略，避免同一根手指画两遍）。</summary>
     private int _stylusActiveCount;
@@ -578,6 +585,7 @@ public partial class MainWindow : Window
         }
         _strokeOfPointer.Clear();
         _lastPointOf.Clear();
+        ClearStrokeTracking();
         _palmPointers.Clear();
 
         _gestureActive = true;
@@ -1344,7 +1352,12 @@ public partial class MainWindow : Window
         int strokeId = ++_strokeSeq;
         _strokeOfPointer[pointerId] = strokeId;
         _lastPointOf[pointerId] = screenPx;
-        _layer.Begin(strokeId, MakeSample(screenPx, pressure, contactWpx, contactHpx));
+        var firstSample = MakeSample(screenPx, pressure, contactWpx, contactHpx);
+        _strokeSamples[pointerId] = new List<InkSample> { firstSample };
+        _strokeStart[pointerId] = screenPx;
+        _strokeDownTicks[pointerId] = Environment.TickCount64;
+        _strokeFirstMoveTicks[pointerId] = 0;
+        _layer.Begin(strokeId, firstSample);
         Log.Write($"[落笔] 触点={pointerId} 来源={SourceName(src)} 笔画={strokeId} "
                 + $"px=({screenPx.X:0.#},{screenPx.Y:0.#}) 压感={pressure:0.##} 宽度={_width:0.#} "
                 + $"接触尺寸={contactWpx:0.#}x{contactHpx:0.#}px 同时在场={_strokeOfPointer.Count}");
@@ -1421,7 +1434,9 @@ public partial class MainWindow : Window
             _layer.Erase((float)screenPx.X, (float)screenPx.Y, radius);
             return;
         }
-        _layer.Extend(strokeId, MakeSample(screenPx, pressure, contactWpx, contactHpx));
+        var moveSample = MakeSample(screenPx, pressure, contactWpx, contactHpx);
+        _layer.Extend(strokeId, moveSample);
+        TrackStrokeSample(pointerId, moveSample, screenPx);
     }
 
     private void PointerUp(int pointerId)
@@ -1447,10 +1462,176 @@ public partial class MainWindow : Window
             return;
         if (strokeId != 0)
         {
+            if (TryRecognizeShape(pointerId, strokeId))
+            {
+                CleanupStrokeTracking(pointerId);
+                return;
+            }
             _lastCommittedStrokeId = strokeId;
             _lastCommittedTicks = Environment.TickCount64;
+            RememberRegularEndpoints(pointerId);
+            CleanupStrokeTracking(pointerId);
             _layer.End(strokeId);
         }
+        else
+        {
+            CleanupStrokeTracking(pointerId);
+        }
+    }
+
+    private void TrackStrokeSample(int pointerId, InkSample sample, Point screenPx)
+    {
+        if (!_strokeSamples.TryGetValue(pointerId, out List<InkSample>? list))
+            return;
+        if (list.Count < 20000)
+            list.Add(sample);
+        if (_strokeFirstMoveTicks.TryGetValue(pointerId, out long first) && first == 0
+            && _strokeStart.TryGetValue(pointerId, out Point start)
+            && Math.Abs(screenPx.X - start.X) + Math.Abs(screenPx.Y - start.Y) > 4)
+        {
+            _strokeFirstMoveTicks[pointerId] = Environment.TickCount64;
+        }
+    }
+
+    private void CleanupStrokeTracking(int pointerId)
+    {
+        _strokeSamples.Remove(pointerId);
+        _strokeStart.Remove(pointerId);
+        _strokeDownTicks.Remove(pointerId);
+        _strokeFirstMoveTicks.Remove(pointerId);
+    }
+
+    private void ClearStrokeTracking()
+    {
+        _strokeSamples.Clear();
+        _strokeStart.Clear();
+        _strokeDownTicks.Clear();
+        _strokeFirstMoveTicks.Clear();
+    }
+
+    private bool TryRecognizeShape(int pointerId, int strokeId)
+    {
+        if (_tool != InkToolKind.Pen || _layer is null)
+            return false;
+        if (!_strokeSamples.TryGetValue(pointerId, out List<InkSample>? list) || list.Count < 4)
+            return false;
+
+        long down = _strokeDownTicks.TryGetValue(pointerId, out long d) ? d : 0;
+        long firstMove = _strokeFirstMoveTicks.TryGetValue(pointerId, out long f) ? f : 0;
+        bool holdLine = down > 0 && firstMove > down && firstMove - down >= 450;
+
+        var points = new List<Point>(list.Count);
+        foreach (InkSample sample in list)
+            points.Add(new Point(sample.X, sample.Y));
+
+        InkShapeResult shape = ShapeRecognizer.Recognize(points, holdLine);
+        if (!shape.Recognized)
+            return false;
+
+        _layer.Cancel(strokeId);
+        DrawShape(shape, list[0]);
+        Log.Write($"[几何] 识别为 {shape.Kind}，顶点={shape.Vertices.Length}，闭合={shape.Closed}");
+        return true;
+    }
+
+    private void DrawShape(InkShapeResult shape, InkSample prototype)
+    {
+        if (_layer is null || shape.Vertices.Length < 2)
+            return;
+
+        var path = new List<Point>();
+        if (shape.Kind == InkShapeKind.Line)
+        {
+            path.Add(SnapPoint(shape.Vertices[0]));
+            path.Add(SnapPoint(shape.Vertices[^1]));
+        }
+        else if (shape.Kind is InkShapeKind.Circle or InkShapeKind.Ellipse)
+        {
+            path.AddRange(shape.Vertices);
+        }
+        else
+        {
+            var verts = new List<Point>(shape.Vertices.Length);
+            foreach (Point v in shape.Vertices)
+                verts.Add(SnapPoint(v));
+            for (int i = 0; i < verts.Count; i++)
+                AppendSegment(path, verts[i], verts[(i + 1) % verts.Count], densify: true);
+        }
+
+        if (path.Count < 2)
+            return;
+
+        int id = ++_strokeSeq;
+        var first = prototype with { X = (float)path[0].X, Y = (float)path[0].Y, Ticks = 0 };
+        _layer.Begin(id, first);
+        for (int i = 1; i < path.Count; i++)
+            _layer.Extend(id, first with { X = (float)path[i].X, Y = (float)path[i].Y });
+        _layer.End(id);
+        _lastCommittedStrokeId = id;
+        _lastCommittedTicks = Environment.TickCount64;
+
+        if (shape.Kind == InkShapeKind.Line)
+            RememberSnapPoints(new[] { path[0], path[^1] });
+        else if (shape.Kind is InkShapeKind.Circle or InkShapeKind.Ellipse)
+            RememberSnapPoints(new[] { path[0], path[path.Count / 4], path[path.Count / 2], path[path.Count * 3 / 4] });
+        else
+            RememberSnapPoints(shape.Vertices);
+    }
+
+    private static void AppendSegment(List<Point> output, Point a, Point b, bool densify)
+    {
+        if (output.Count == 0)
+            output.Add(a);
+        double dx = b.X - a.X, dy = b.Y - a.Y;
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        int steps = Math.Max(1, (int)Math.Ceiling(len / 3.0));
+        for (int i = 1; i <= steps; i++)
+        {
+            double t = (double)i / steps;
+            output.Add(new Point(a.X + dx * t, a.Y + dy * t));
+        }
+    }
+
+    private Point SnapPoint(Point p)
+    {
+        Point best = p;
+        double bestDist = SnapRadiusPx * SnapRadiusPx;
+        foreach (Point e in _snapEndpoints)
+        {
+            double dx = e.X - p.X, dy = e.Y - p.Y;
+            double dist = dx * dx + dy * dy;
+            if (dist < bestDist)
+            {
+                bestDist = dist;
+                best = e;
+            }
+        }
+        return best;
+    }
+
+    private void RememberRegularEndpoints(int pointerId)
+    {
+        if (_strokeStart.TryGetValue(pointerId, out Point start))
+            RememberSnapPoints(new[] { start });
+        if (_lastPointOf.TryGetValue(pointerId, out Point end))
+            RememberSnapPoints(new[] { end });
+    }
+
+    private void RememberSnapPoints(IEnumerable<Point> points)
+    {
+        foreach (Point p in points)
+        {
+            bool exists = false;
+            foreach (Point e in _snapEndpoints)
+            {
+                double dx = e.X - p.X, dy = e.Y - p.Y;
+                if (dx * dx + dy * dy < 4.0) { exists = true; break; }
+            }
+            if (!exists)
+                _snapEndpoints.Add(p);
+        }
+        if (_snapEndpoints.Count > MaxSnapEndpoints)
+            _snapEndpoints.RemoveRange(0, _snapEndpoints.Count - MaxSnapEndpoints);
     }
 
     private double EraserRadius => Math.Max(8.0, _width * 2.5);
