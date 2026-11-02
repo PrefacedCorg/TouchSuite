@@ -32,16 +32,33 @@ internal sealed class ContactTracker
     /// <summary>连续多少帧没出现才认为抬手（配合 CountZero 用）。</summary>
     public int HoldFrames { get; set; } = 3;
 
-    /// <summary>抬手的最长容忍时间（ms）：超过就强制抬手，避免通道交替把手指"扣住"不放。</summary>
-    public int TtlMs { get; set; } = 120;
+    /// <summary>抬手的最长容忍时间（ms）：超过就强制抬手，避免轨道永远挂在表里。</summary>
+    public int TtlMs { get; set; } = 500;
 
     /// <summary>
-    /// 轨道"还能被匹配"的最长静默（ms）。超过这个时间没被任何一帧更新过，就<b>不再参与匹配</b>。
-    /// <para>为什么必须这么狠：手指抬起后如果只靠 <see cref="TtlMs"/> 回收，快速连写时下一笔的
-    /// Down 会被最近邻/CID 匹配成上一笔的 Move —— 表现就是"上一笔的抬笔点和下一笔的落笔点连成一条线"。
-    /// 真实手指每隔几毫秒就报一次，静默这么久只可能是抬起来了。</para>
+    /// 轨道"还能被匹配"的最长静默（ms）。超过这个时间没被任何一帧更新过，就<b>不再参与匹配</b>
+    /// （位置几乎没变的除外，见 <see cref="ResumeRadiusPx"/>）。
+    /// <para>为什么必须收紧：手指抬起后如果只靠 <see cref="TtlMs"/> 回收，快速连写时下一笔的
+    /// Down 会被最近邻/CID 匹配成上一笔的 Move —— 表现就是"上一笔的抬笔点和下一笔的落笔点连成一条线"。</para>
+    /// <para>为什么要放宽到 200：这台设备的报点间隔可以超过 60ms（按住不动的停顿更久），
+    /// 60ms 会把同一根手指判成"新手指"，派生出一条幽灵轨道 —— 几何拖动时表现为
+    /// "手指没抬却被固定、再移动变成另一个图形"。</para>
     /// </summary>
-    public int StaleMatchMs { get; set; } = 60;
+    public int StaleMatchMs { get; set; } = 200;
+
+    /// <summary>
+    /// 抬手确认窗口（ms）：设备报"整体抬手"后<b>不立刻结束轨道</b>，而是先挂起 ——
+    /// 窗口内又收到同一位置的触点（设备误报零接触的抖动）就撤销挂起继续原轨道；
+    /// 窗口内再收不到任何报文才真抬手（由宿主定时器 <see cref="FlushPendingLifts"/> 补齐）。
+    /// </summary>
+    public int LiftConfirmMs { get; set; } = 150;
+
+    /// <summary>
+    /// 挂起抬手中 / 长时间静默后，新触点离原位置这么近（px）就认为还是同一根手指。
+    /// <para>手指按住不动时设备可能很久才报一帧，位置几乎没变就一定是同一根 ——
+    /// 不能因为"静默超时"把它当成新的一笔。而真正换了地方落笔会被当成新轨道。</para>
+    /// </summary>
+    public float ResumeRadiusPx { get; set; } = 14f;
 
     private sealed class Track
     {
@@ -55,6 +72,9 @@ internal sealed class ContactTracker
         public int MissingFrames;
         public long LastSeenMs;
         public bool LiftSent;      // 已发过 Move(补位)，避免重复
+        /// <summary>已收到抬手信号、但还没确认（确认窗口内没有任何后续报文才算真抬手）。</summary>
+        public bool PendingLift;
+        public long PendingLiftMs;
     }
 
     private readonly float _autoRadius;
@@ -83,7 +103,8 @@ internal sealed class ContactTracker
     }
 
     public string Describe() =>
-        $"轨道={_byStable.Count} 新分配={_newTracks} 半径={Radius:0}px 保持={HoldFrames}帧/{TtlMs}ms";
+        $"轨道={_byStable.Count} 新分配={_newTracks} 半径={Radius:0}px 保持={HoldFrames}帧/{TtlMs}ms "
+        + $"抬手确认={LiftConfirmMs}ms";
 
     /// <summary>
     /// 处理「一帧」原始触点。countZero = true 表示设备明确报了「接触数 0x0D:0x54 == 0」= 整体抬手。
@@ -128,6 +149,21 @@ internal sealed class ContactTracker
         foreach (TrackIn c in live)
         {
             Track? t = Match(c, matched, dupCids);
+
+            // 挂起抬手后又来的触点：位置几乎没动 = 还是同一根手指（设备误报抬手），继续原轨道；
+            // 明显换了地方 = 这已经是新的一笔，先把旧轨道确认抬手，再重建。
+            if (t is not null && t.PendingLift)
+            {
+                float dx = t.X - c.X, dy = t.Y - c.Y;
+                if (dx * dx + dy * dy > ResumeRadiusPx * ResumeRadiusPx)
+                {
+                    outEvents.Add(Event(t, Kind.Up));
+                    matched.Add(t.StableId);
+                    Remove(t.StableId);
+                    t = null;
+                }
+            }
+
             if (t is null)
             {
                 t = new Track { StableId = NextStableId(), Transport = c.Transport };
@@ -139,6 +175,7 @@ internal sealed class ContactTracker
             }
             else
             {
+                t.PendingLift = false;      // 手指还在：撤销挂起的抬手判定
                 t.Transport = c.Transport;
                 if (!t.HasCid)
                     BindCid(t, c, dupCids);     // 之前没有身份，这次有了：补绑
@@ -151,7 +188,9 @@ internal sealed class ContactTracker
             matched.Add(t.StableId);
         }
 
-        // ② 抬手过渡帧（设备把 TipSwitch 清零但坐标/尺寸还在）：先补一个 Move 把末点画出来，再抬。
+        // ② 抬手过渡帧（设备把 TipSwitch 清零但坐标/尺寸还在）：先补一个 Move 把末点画出来，
+        //    但**不立刻结束轨道** —— 先挂起，等确认窗口里真的没有后续报文再说（这台虚拟设备会
+        //    按住不动时间歇报"零接触"，立刻 Up 会把正在拖的几何图形当场固定）。
         foreach (TrackIn c in lift)
         {
             Track? t = Match(c, matched, dupCids, relaxed: true);
@@ -165,13 +204,12 @@ internal sealed class ContactTracker
                 outEvents.Add(Event(t, Kind.Move));   // 末点补位：画到真实抬手位置
                 t.LiftSent = true;
             }
-            outEvents.Add(Event(t, Kind.Up));
+            t.PendingLift = true;
+            t.PendingLiftMs = now;
             matched.Add(t.StableId);
-            Forget(t);
-            _byStable.Remove(t.StableId);
         }
 
-        // ③ 这一帧没被匹配到的轨道：countZero 或超过保持窗口才真抬手
+        // ③ 这一帧没被匹配到的轨道：先挂起（countZero 抖动）/ 超过容忍窗口才真抬手
         var toRemove = new List<int>();
         foreach (KeyValuePair<int, Track> kv in _byStable)
         {
@@ -180,8 +218,15 @@ internal sealed class ContactTracker
                 continue;
 
             t.MissingFrames++;
-            bool giveUp = countZero ||
-                (t.MissingFrames >= HoldFrames && now - t.LastSeenMs > TtlMs);
+            if (countZero)
+            {
+                // 整帧报「零接触」但这一帧没带抬手触点：同样先挂起，
+                // 素材/几何拖动期间不能因为一帧误报就把笔画结束掉。
+                t.PendingLift = true;
+                t.PendingLiftMs = now;
+                continue;
+            }
+            bool giveUp = t.MissingFrames >= HoldFrames && now - t.LastSeenMs > TtlMs;
             if (!giveUp)
                 continue;
 
@@ -189,11 +234,45 @@ internal sealed class ContactTracker
             toRemove.Add(t.StableId);
         }
         foreach (int id in toRemove)
+            Remove(id);
+    }
+
+    /// <summary>轨道下线：清掉 CID 绑定后从表里移除（避免 CID 被复用到别的轨道上）。</summary>
+    private void Remove(int stableId)
+    {
+        if (_byStable.TryGetValue(stableId, out Track? t))
         {
-            if (_byStable.TryGetValue(id, out Track? t))
-                Forget(t);
-            _byStable.Remove(id);
+            Forget(t);
+            _byStable.Remove(stableId);
         }
+    }
+
+    /// <summary>
+    /// 定时器回调（宿主每 ~30ms 调一次）：把「挂起抬手」且确认窗口内再没有任何报文的轨道真正结束。
+    /// <para>为什么必须靠定时器：真实抬手之后设备就不再发 WM_INPUT 了，
+    /// 没有新帧就不会有 <see cref="Sync"/>，这个 Up 只能由外部补齐。</para>
+    /// </summary>
+    /// <returns>是否产生了事件（宿主据此决定要不要跑 PointerUp 流程）。</returns>
+    public bool FlushPendingLifts(List<ContactEvent> outEvents)
+    {
+        long now = Environment.TickCount64;
+        outEvents.Clear();
+
+        List<int>? done = null;
+        foreach (KeyValuePair<int, Track> kv in _byStable)
+        {
+            Track t = kv.Value;
+            if (!t.PendingLift || now - t.PendingLiftMs < LiftConfirmMs)
+                continue;
+            outEvents.Add(Event(t, Kind.Up));
+            (done ??= new List<int>()).Add(t.StableId);
+        }
+
+        if (done is null)
+            return false;
+        foreach (int id in done)
+            Remove(id);
+        return true;
     }
 
     /// <summary>轨道下线时一并清掉 CID 绑定，避免 CID 被复用到别的轨道上。</summary>
@@ -260,9 +339,21 @@ internal sealed class ContactTracker
 
         // 静默太久的轨道一律不再匹配（它就是"上一笔"，不是这根手指）。
         // 抬手补位（relaxed）例外：那一帧本来就是紧跟最后一次按压的。
+        // 位置几乎没变的也例外：按住不动时设备报点很稀疏（这台虚拟数字化器可超过 60ms、停顿更久），
+        // 不能因为"静默"就把同一根手指判成新手指。
         bool usable(Track t) =>
             !taken.Contains(t.StableId)
-            && (relaxed || now - t.LastSeenMs <= StaleMatchMs);
+            && (relaxed
+                || t.PendingLift
+                || now - t.LastSeenMs <= StaleMatchMs
+                || IsNear(t, c));
+
+        // 位置几乎没变 → 同一根手指（按住不动时报点可能很久才来一帧）。
+        bool IsNear(Track t, TrackIn contact)
+        {
+            float dx = t.X - contact.X, dy = t.Y - contact.Y;
+            return dx * dx + dy * dy <= ResumeRadiusPx * ResumeRadiusPx;
+        }
 
         // 设备报了 CID → 用 CID 做真身份（_byStable 的键是自增 StableId，所以要经 _cidToStable 转一道）
         if (c.HasCid && !dupCids.Contains(c.ContactId)

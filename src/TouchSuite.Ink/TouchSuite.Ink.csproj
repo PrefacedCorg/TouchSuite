@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net6.0-windows</TargetFramework>
+    <TargetFrameworks>net6.0-windows;net10.0-windows</TargetFrameworks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
@@ -18,5 +18,58 @@
   <ItemGroup>
     <ProjectReference Include="..\TouchSuite.App\TouchSuite.App.csproj" />
   </ItemGroup>
+
+  <!-- net10 目标直接依赖 AOT 画布核心（只用于依赖/构建顺序，不引用它的托管输出） -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <ProjectReference Include="..\TouchSuite.Ink.Core\TouchSuite.Ink.Core.csproj">
+      <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
+      <Private>false</Private>
+    </ProjectReference>
+  </ItemGroup>
+
+  <!-- 画布实现在 TouchSuite.Ink.Core（AOT 原生 DLL）里，宿主不再重复编译一份。 -->
+  <ItemGroup>
+    <Compile Remove="Ink\DCompInkLayer.cs" />
+    <Compile Remove="Ink\GdiInkLayer.cs" />
+    <Compile Remove="InkSurfaceWindow.cs" />
+    <Compile Remove="Interop\Graphics.cs" />
+    <Compile Remove="Interop\Vtbl.cs" />
+  </ItemGroup>
+
+  <!--
+    Core 的画布实现由本项目的源文件链接进去（Interop / Ink / Input / Settings / Log / InkSurfaceWindow），
+    所以这些文件也纳入增量判断：任意一处改动都会重新做 AOT 发布。
+  -->
+  <PropertyGroup>
+    <AotCoreProject>$(MSBuildThisFileDirectory)..\TouchSuite.Ink.Core\TouchSuite.Ink.Core.csproj</AotCoreProject>
+    <AotCorePublishDir>$(MSBuildThisFileDirectory)..\TouchSuite.Ink.Core\bin\Release\net10.0-windows\win-x64\publish</AotCorePublishDir>
+    <AotCoreDll>$(AotCorePublishDir)\TouchSuite.Ink.Core.dll</AotCoreDll>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\TouchSuite.Ink.Core\NativeApi.cs" />
+    <InkCoreSource Include="$(AotCoreProject)" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)Ink\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)Interop\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)Input\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)Settings\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)Log.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)InkSurfaceWindow.cs" />
+  </ItemGroup>
+
+  <!-- 源有变化才重新 AOT 发布；未变化时 MSBuild 直接跳过，不浪费编译时间。 -->
+  <Target Name="PublishAotCore" AfterTargets="Build"
+          Condition="'$(TargetFramework)' == 'net10.0-windows'"
+          Inputs="@(InkCoreSource)" Outputs="$(AotCoreDll)">
+    <Message Text="AOT 画布核心的源有更新，重新发布…" Importance="High" />
+    <Exec Command="dotnet publish &quot;$(AotCoreProject)&quot; -c Release -r win-x64 -p:PublishAot=true -p:NativeLib=Shared" />
+  </Target>
+
+  <!-- 每次构建都把已发布的 AOT 产物同步到宿主输出目录，P/Invoke 直接加载同目录那份。 -->
+  <Target Name="CopyAotInkCore" AfterTargets="Build"
+          Condition="Exists('$(AotCoreDll)')">
+    <Copy SourceFiles="$(AotCoreDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Message Text="已复制 AOT 画布核心 → $(OutDir)" Importance="High" />
+  </Target>
 
 </Project>

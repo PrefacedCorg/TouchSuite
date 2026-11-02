@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>TouchSuite.Ink</RootNamespace>
+    <AssemblyName>TouchSuite.Ink.Core</AssemblyName>
+    <!-- 画布核心：不引用 WPF/WinForms，可直接 NativeAOT 发布成原生库 -->
+    <UseWPF>false</UseWPF>
+    <!-- D3D11CreateDevice 等以 [ComImport] 空接口接收对象，NativeAOT 需要开启内建 COM 互操作 -->
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <!-- 画布源码仍留在 WPF 项目里，这里按文件链接编译，避免复制两份实现 -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Version>0.1.0</Version>
+    <Product>TouchSuite 墨迹画布核心</Product>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="NativeApi.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\InkTypes.cs" Link="Ink\InkTypes.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\StrokeModeler.cs" Link="Ink\StrokeModeler.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\GdiInkLayer.cs" Link="Ink\GdiInkLayer.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\DCompInkLayer.cs" Link="Ink\DCompInkLayer.cs" />
+    <Compile Include="..\TouchSuite.Ink\InkSurfaceWindow.cs" Link="InkSurfaceWindow.cs" />
+    <Compile Include="..\TouchSuite.Ink\Log.cs" Link="Log.cs" />
+    <Compile Include="..\TouchSuite.Ink\Settings\InkSettings.cs" Link="Settings\InkSettings.cs" />
+    <Compile Include="..\TouchSuite.Ink\Interop\Graphics.cs" Link="Interop\Graphics.cs" />
+    <Compile Include="..\TouchSuite.Ink\Interop\Vtbl.cs" Link="Interop\Vtbl.cs" />
+    <Compile Include="..\TouchSuite.Ink\Interop\Win32.cs" Link="Interop\Win32.cs" />
+    <Compile Include="..\TouchSuite.Ink\Input\ContactTracker.cs" Link="Input\ContactTracker.cs" />
+    <Compile Include="..\TouchSuite.Ink\Input\RawHidTouch.cs" Link="Input\RawHidTouch.cs" />
+    <Compile Include="..\TouchSuite.Ink\Input\RawMouseInput.cs" Link="Input\RawMouseInput.cs" />
+  </ItemGroup>
+
+</Project>

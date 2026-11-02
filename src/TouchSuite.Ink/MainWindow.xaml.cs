@@ -11,18 +11,21 @@ namespace TouchSuite.Ink;
 /// <summary>
 /// 上层 WPF 窗口：工具栏 + 输入 + 模式切换。
 ///
-/// <para>层次是靠两个窗口的 HWND 顺序实现的（不是同一窗口叠两层）：底层是 <see cref="InkSurfaceWindow"/>
-/// 承载 DComp 墨迹，本窗口置顶并铺满整屏，批注模式下它就是输入目标；鼠标模式给本窗口加上
+/// <para>层次是靠两个窗口的 HWND 顺序实现的（不是同一窗口叠两层）：底层是原生画布核心
+/// （<see cref="NativeSurface"/>，由 AOT DLL 创建的全屏 Win32 窗口）承载 DComp 墨迹，本窗口置顶并铺满整屏，批注模式下它就是输入目标；鼠标模式给本窗口加上
 /// WS_EX_TRANSPARENT，点击就穿到桌面去。</para>
 /// </summary>
 public partial class MainWindow : Window
 {
     private const int HWND_TOPMOST = -1;
+
+    /// <summary>点按判定半径（屏幕物理像素）：所有采样都在这个圆内就算"点一下"，抬手取消不留墨。</summary>
+    private const double TapCancelDistancePx = 5.0;
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_NOACTIVATE = 0x0010;
 
-    private InkSurfaceWindow? _inkWindow;
+    private NativeSurface? _inkWindow;
     private IInkLayer? _layer;
 
     /// <summary>工具栏状态的唯一来源（MVVM）：模式/工具/颜色/粗细/橡皮/双指/手掌擦/几何。</summary>
@@ -49,6 +52,7 @@ public partial class MainWindow : Window
 
     private bool _rawMouseDown;
     private DispatcherTimer? _rawMouseWatch;
+    private DispatcherTimer? _liftWatch;
 
     private IntPtr _hwnd;
     private HwndSource? _hwndSrc;
@@ -57,6 +61,15 @@ public partial class MainWindow : Window
 
     private readonly List<ContactTracker.ContactEvent> _events = new();
     private string _rawInfo = "";
+    private bool _touchRawOk;
+    private bool _mouseRawOk;
+    private int _touchDeviceCount;
+
+    /// <summary>DComp 没能启用时的原因（成功则空），右上角调试浮层显示。</summary>
+    private string _backendReason = "";
+
+    /// <summary>正在用线擦的触点（全部抬起才提交删除）。</summary>
+    private readonly HashSet<int> _lineErasePointers = new();
 
     // ---- 手势阈值 ----
     private const float PalmMinSizePx = 24f;
@@ -173,9 +186,11 @@ public partial class MainWindow : Window
         _layerW = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CXSCREEN));
         _layerH = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
         _tracker = new ContactTracker(_layerW, _layerH);
+        StartLiftWatch();
 
         Log.Write($"[输入] 句柄=0x{_hwnd.ToInt64():X} hook={(_hwndSrc is not null)} "
-                + $"虚拟屏=({_vx},{_vy},{_vw},{_vh}) 墨迹层={_layerW}x{_layerH}");
+                + $"虚拟屏=({_vx},{_vy},{_vw},{_vh}) 墨迹层={_layerW}x{_layerH} "
+                + $"DPI={VisualTreeHelper.GetDpi(this).DpiScaleX:0.##}");
 
         RegisterRawInput();
     }
@@ -190,17 +205,19 @@ public partial class MainWindow : Window
 
         // 后端选择顺序与 Inkeys 一致：DComp（GPU 合成）→ ULW（分层窗口 + GDI+）。
         // 两种后端都是独立的纯 Win32 窗口，WPF 窗口只负责工具栏。
-        _inkWindow = new InkSurfaceWindow();
+        _inkWindow = new NativeSurface();
 
-        DCompInkLayer? dcomp = null;
+        NativeLayer? dcomp = null;
+        _backendReason = "";
         if (!InkSettings.DComp)
         {
+            _backendReason = "设置里关闭";
             Log.Write("设置：DComp 已关闭 → 直接用 ULW 回退后端");
         }
         else if (_inkWindow.Handle != IntPtr.Zero)
         {
-            dcomp = new DCompInkLayer(_inkWindow.Handle, _inkWindow.X, _inkWindow.Y,
-                _inkWindow.Width, _inkWindow.Height);
+            dcomp = new NativeLayer(_inkWindow.Handle, _inkWindow.X, _inkWindow.Y,
+                _inkWindow.Width, _inkWindow.Height, gdi: false);
             Log.Write("准备初始化 DComp 墨迹层……");
             if (dcomp.Initialize())
             {
@@ -209,11 +226,13 @@ public partial class MainWindow : Window
             }
             else
             {
+                _backendReason = dcomp.LastError;
                 Log.Write($"DComp 初始化失败：{dcomp.LastError} → 回退 ULW 层");
             }
         }
         else
         {
+            _backendReason = "画布窗口创建失败（AOT 核心未加载？）";
             Log.Write("底层墨迹窗口创建失败 → 回退 ULW 层");
         }
 
@@ -225,11 +244,11 @@ public partial class MainWindow : Window
             _inkWindow.Dispose();
 
             // ULW 需要 WS_EX_LAYERED 窗口，DComp 窗口不能复用。
-            _inkWindow = new InkSurfaceWindow(layered: true);
+            _inkWindow = new NativeSurface(layered: true);
             if (_inkWindow.Handle != IntPtr.Zero)
             {
-                var gdi = new GdiInkLayer(_inkWindow.Handle, _inkWindow.X, _inkWindow.Y,
-                    _inkWindow.Width, _inkWindow.Height);
+                var gdi = new NativeLayer(_inkWindow.Handle, _inkWindow.X, _inkWindow.Y,
+                    _inkWindow.Width, _inkWindow.Height, gdi: true);
                 Log.Write($"准备初始化 ULW 回退层（原因：{reason}）……");
                 if (gdi.Initialize())
                 {
@@ -374,6 +393,28 @@ public partial class MainWindow : Window
     }
 
     private void StopRawMouseWatch() => _rawMouseWatch?.Stop();
+
+    /// <summary>
+    /// 抬手确认定时器：真实抬手后设备不再发 WM_INPUT，没有新帧就没有 <see cref="ContactTracker.Sync"/>，
+    /// 抬手只能靠这里补齐（见 <see cref="ContactTracker.FlushPendingLifts"/>）。
+    /// </summary>
+    private void StartLiftWatch()
+    {
+        if (_liftWatch is not null)
+            return;
+        _liftWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+        _liftWatch.Tick += (_, _) =>
+        {
+            if (_tracker is null || !_vm.Annotating)
+                return;
+            if (_tracker.FlushPendingLifts(_events))
+            {
+                Log.Write($"[抬手确认] {_events.Count} 个触点结束（确认窗口内无后续报文）");
+                FeedEvents();
+            }
+        };
+        _liftWatch.Start();
+    }
 
     /// <summary>
     /// 触摸 RawInput 一帧：一条 WM_INPUT 里可能带**多份子报文**（等于多份历史采样），
@@ -891,6 +932,9 @@ public partial class MainWindow : Window
     {
         _tracker?.Reset();
         _rawInfo = "";
+        _touchRawOk = false;
+        _mouseRawOk = false;
+        _touchDeviceCount = 0;
         StopRawMouseWatch();
         _rawMouseDown = false;
 
@@ -906,6 +950,8 @@ public partial class MainWindow : Window
         else
         {
             List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
+            _touchRawOk = true;
+            _touchDeviceCount = devices.Count;
             _rawInfo = $"HID 0x0D RIDEV_INPUTSINK 设备 {devices.Count}";
             _probeFrames = _probeSubReports = _probeContacts = 0;
             foreach (RawHidTouch.HidDeviceInfo d in devices)
@@ -925,6 +971,7 @@ public partial class MainWindow : Window
 
             if (RawMouseInput.Register(_hwnd, out int mouseError))
             {
+                _mouseRawOk = true;
                 _rawInfo += " + 鼠标 RAWMOUSE";
                 Log.Write("[输入源] 鼠标 RawInput 预解析注册成功（RAWMOUSE）");
             }
@@ -1006,9 +1053,12 @@ public partial class MainWindow : Window
         {
             if (_shapeAnchors.ContainsKey(pointerId))
                 return;
-            _shapeAnchors[pointerId] = SnapPoint(screenPx);
+            Point anchor = screenPx;
+            _shapeAnchors[pointerId] = anchor;
             _strokeOfPointer[pointerId] = 0;
             _lastPointOf[pointerId] = screenPx;
+            // 同一个触点号可能被复用：先清掉上次残留的预览（如果有）。
+            _layer.ShapePreviewCancel(pointerId);
             return;
         }
 
@@ -1036,6 +1086,8 @@ public partial class MainWindow : Window
         {
             _strokeOfPointer[pointerId] = 0;   // 0 = 只标记"这根在擦"，不建笔画
             _lastPointOf[pointerId] = screenPx;
+            if (_vm.EraserShape == EraserShape.Line)
+                _lineErasePointers.Add(pointerId);
             float radius = EraserRadiusFor(contactWpx, contactHpx);
             EraseAt(screenPx, radius);
             ShowEraserCursor(pointerId, screenPx, radius);
@@ -1096,9 +1148,10 @@ public partial class MainWindow : Window
         if (_layer is null)
             return;
 
-        if (_shapeAnchors.ContainsKey(pointerId))
+        if (_shapeAnchors.TryGetValue(pointerId, out Point shapeAnchor))
         {
             _lastPointOf[pointerId] = screenPx;
+            UpdateShapePreview(pointerId, shapeAnchor, screenPx);
             return;
         }
 
@@ -1161,7 +1214,9 @@ public partial class MainWindow : Window
             Point shapeEnd = _lastPointOf.TryGetValue(pointerId, out Point shapeLast) ? shapeLast : shapeAnchor;
             _strokeOfPointer.Remove(pointerId);
             _lastPointOf.Remove(pointerId);
-            DrawShapeDrag(shapeAnchor, SnapPoint(shapeEnd), _vm.ShapeTool);
+            RemoveShapePreview(pointerId);
+            // 拖动中预览跟随手指原样；吸附只在抬手这一刻生效（"抬手再固定"）。
+            DrawShapeDrag(SnapPoint(shapeAnchor), SnapPoint(shapeEnd), _vm.ShapeTool);
             return;
         }
 
@@ -1170,13 +1225,27 @@ public partial class MainWindow : Window
             return;
         if (strokeId != 0)
         {
-            RememberRegularEndpoints(pointerId);
-            CleanupStrokeTracking(pointerId);
-            _layer.End(strokeId);
+            bool isTap = IsTapStroke(pointerId);
+            if (isTap)
+            {
+                // 点一下（几乎没位移）不留墨迹：取消这一笔，同时把它的撤销记录也拿掉。
+                CleanupStrokeTracking(pointerId);
+                _layer.Cancel(strokeId);
+                Log.Write($"[点按] 触点={pointerId} 笔画={strokeId} 位移<{TapCancelDistancePx:0}px，不落墨");
+            }
+            else
+            {
+                RememberRegularEndpoints(pointerId);
+                CleanupStrokeTracking(pointerId);
+                _layer.End(strokeId);
+            }
         }
         else
         {
             CleanupStrokeTracking(pointerId);
+            // 线擦：所有擦除触点都抬起后才真正删除（拖动期间只显示半透明预览）。
+            if (_lineErasePointers.Remove(pointerId) && _lineErasePointers.Count == 0)
+                _layer.EraseCommit();
         }
     }
 
@@ -1192,6 +1261,27 @@ public partial class MainWindow : Window
         {
             _strokeFirstMoveTicks[pointerId] = Environment.TickCount64;
         }
+    }
+
+    /// <summary>
+    /// 判断这一笔是不是"点一下"：所有采样都挤在以起点为圆心 <see cref="TapCancelDistancePx"/> 的圆里。
+    /// 用手指点按/触摸屏抖动会产生这种笔画，落墨就是一个圆点，所以抬手时直接取消。
+    /// </summary>
+    private bool IsTapStroke(int pointerId)
+    {
+        if (!_strokeSamples.TryGetValue(pointerId, out List<InkSample>? list) || list.Count == 0)
+            return true;
+
+        InkSample first = list[0];
+        double maxSq = 0;
+        foreach (InkSample s in list)
+        {
+            double dx = s.X - first.X, dy = s.Y - first.Y;
+            double d = dx * dx + dy * dy;
+            if (d > maxSq)
+                maxSq = d;
+        }
+        return maxSq < TapCancelDistancePx * TapCancelDistancePx;
     }
 
     private void CleanupStrokeTracking(int pointerId)
@@ -1343,13 +1433,15 @@ public partial class MainWindow : Window
     private float EraserRadiusFor(float contactWpx, float contactHpx)
         => _vm.EraserShape == EraserShape.Line ? (float)EraserRadius : EraserAreaRadius(contactWpx, contactHpx);
 
-    /// <summary>按当前橡皮形状擦一下：矩形擦走矩形裁剪，线擦/圆形擦按圆形。</summary>
+    /// <summary>按当前橡皮形状擦一下：矩形擦走矩形裁剪，线擦只做半透明预览，圆形擦立即按圆形擦除。</summary>
     private void EraseAt(Point screenPx, float radius)
     {
         if (_layer is null)
             return;
         if (_vm.EraserShape == EraserShape.Rect)
             _layer.EraseRect((float)screenPx.X, (float)screenPx.Y, radius, radius);
+        else if (_vm.EraserShape == EraserShape.Line)
+            _layer.ErasePreview((float)screenPx.X, (float)screenPx.Y, radius);
         else
             _layer.Erase((float)screenPx.X, (float)screenPx.Y, radius);
     }
@@ -1394,6 +1486,33 @@ public partial class MainWindow : Window
         EraserCursorCircle.Visibility = Visibility.Collapsed;
         EraserCursorRect.Visibility = Visibility.Collapsed;
     }
+
+    // ================= 几何图形拖动预览 =================
+
+    /// <summary>
+    /// 拖动中把当前形状整条喂给原生墨迹层预览（多指各一个 pointerId，互不干扰）。
+    /// 走的是层自己的画笔/宽度，抬手后生成的矢量笔迹与预览完全一致，不会"细线跳变"。
+    /// </summary>
+    private void UpdateShapePreview(int pointerId, Point anchorPx, Point endPx)
+    {
+        List<Point> pts = BuildShapePoints(_vm.ShapeTool, anchorPx, endPx);
+        if (pts.Count < 2)
+        {
+            _layer?.ShapePreviewCancel(pointerId);
+            return;
+        }
+
+        // 和 DrawShapeDrag 用同一个原型样本：宽度/颜色一致；Ticks=0 表示不参与平滑与收锋。
+        InkSample prototype = MakeSample(pts[0], 1f) with { Ticks = 0 };
+        var samples = new InkSample[pts.Count];
+        for (int i = 0; i < pts.Count; i++)
+            samples[i] = prototype with { X = (float)pts[i].X, Y = (float)pts[i].Y };
+        _layer?.ShapePreview(pointerId, samples);
+    }
+
+    private void RemoveShapePreview(int pointerId) => _layer?.ShapePreviewCancel(pointerId);
+
+    private void ClearShapePreviews() => _layer?.ShapePreviewClear();
 
     private InkSample MakeSample(Point screenPx, float pressure, float contactWpx = 0, float contactHpx = 0)
     {
@@ -1530,7 +1649,11 @@ public partial class MainWindow : Window
 
         _vm.ShapeTool = kind;
         if (kind == InkShapeKind.None)
+        {
+            ClearShapePreviews();
+            _shapeAnchors.Clear();
             return;
+        }
         _vm.Tool = InkToolKind.Pen;
         _vm.Annotating = true;
         UpdateStatus();
@@ -1561,15 +1684,22 @@ public partial class MainWindow : Window
         double l = Math.Min(a.X, b.X), r = Math.Max(a.X, b.X);
         double t = Math.Min(a.Y, b.Y), bt = Math.Max(a.Y, b.Y);
         double w = r - l, h = bt - t;
+
+        // 直线不受"宽高都要≥2"的限制：水平/垂直拖动时 w 或 h 会接近 0，但仍应能画出来。
+        if (kind == InkShapeKind.Line)
+        {
+            if (Math.Abs(b.X - a.X) + Math.Abs(b.Y - a.Y) < 2)
+                return pts;
+            pts.Add(a);
+            pts.Add(b);
+            return pts;
+        }
+
         if (w < 2 || h < 2)
             return pts;
 
         switch (kind)
         {
-            case InkShapeKind.Line:
-                pts.Add(a);
-                pts.Add(b);
-                break;
             case InkShapeKind.Rectangle:
                 pts.Add(new Point(l, t)); pts.Add(new Point(r, t));
                 pts.Add(new Point(r, bt)); pts.Add(new Point(l, bt));
@@ -1669,6 +1799,8 @@ public partial class MainWindow : Window
 
     private void OnUndo(object sender, RoutedEventArgs e) => _layer?.Undo();
 
+    private void OnRedo(object sender, RoutedEventArgs e) => _layer?.Redo();
+
     private void OnClear(object sender, RoutedEventArgs e) => _layer?.Clear();
 
     private void OnSettings(object sender, RoutedEventArgs e)
@@ -1694,9 +1826,33 @@ public partial class MainWindow : Window
     {
         if (StatusText is null)
             return;   // InitializeComponent 期间控件还没赋值
+
         string backend = _layer?.BackendName ?? "尚未初始化";
-        string hint = _vm.Annotating ? "批注模式：可落笔" : "鼠标模式：点击穿透到桌面";
+
+        string dcomp;
+        if (_layer is NativeLayer nl && nl.IsDComp)
+            dcomp = "DComp：启用成功";
+        else
+            dcomp = "DComp：未启用" + (string.IsNullOrEmpty(_backendReason) ? "" : $"（{_backendReason}）");
+
+        string gpu;
+        if (_layer is not NativeLayer gpuLayer)
+            gpu = "GPU：—";
+        else if (!gpuLayer.IsDComp)
+            gpu = "GPU：否（GDI+ CPU 软件绘制）";
+        else if (gpuLayer.IsHardwareGpu)
+            gpu = "GPU：是（纯 GPU：硬件 D3D11 + D2D）";
+        else
+            gpu = "GPU：否（WARP 软件光栅）";
+
+        string touch = _touchRawOk
+            ? $"触摸 RawInput：已启用（HID 设备 {_touchDeviceCount}）"
+            : "触摸 RawInput：未启用";
+        string mouse = _mouseRawOk ? "鼠标 RawInput：已启用（RAWMOUSE）" : "鼠标 RawInput：未启用";
+
+        string hint = _vm.Annotating ? "批注模式（可落笔）" : "鼠标模式（点击穿透）";
         string gestures = $"手掌擦={(_vm.PalmEraseEnabled ? "开" : "关")} 双指={TwoFingerName(_vm.TwoFingerMode)}";
-        _vm.StatusText = $"{backend}　|　输入：RawInput（{_rawInfo}）　|　{hint}　|　{gestures}　|　Ctrl+滚轮/滑块调粗细";
+
+        _vm.StatusText = $"后端：{backend}\n{dcomp}\n{gpu}\n{touch}\n{mouse}\n{hint} · {gestures}";
     }
 }

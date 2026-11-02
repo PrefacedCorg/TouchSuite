@@ -26,7 +26,43 @@ public partial class App : Application
             args.Handled = true;
         };
 
+        CheckWin7Compatibility();
+
         base.OnStartup(e);
+    }
+
+    /// <summary>
+    /// Win7 兼容自检（Win8+ 直接返回）：
+    /// ① manifest 的 PerMonitorV2 在 Win7 上不生效，补一次系统 DPI 感知，否则物理像素坐标会错位；
+    /// ② Win7 关闭 Aero 时 WPF 透明窗口会变成黑底，提示用户但不禁用功能。
+    /// 必须在 StartupUri 创建窗口之前执行。
+    /// </summary>
+    private static void CheckWin7Compatibility()
+    {
+        if (OperatingSystem.IsWindowsVersionAtLeast(6, 2))
+            return;
+
+        if (OperatingSystem.IsWindowsVersionAtLeast(6, 1))
+        {
+            bool ok = Win32.SetProcessDPIAware();
+            Log.Write($"[兼容] Win7 系统 DPI 感知兜底 SetProcessDPIAware={ok}");
+        }
+
+        int hr = Win32.DwmIsCompositionEnabled(out int enabled);
+        if (hr < 0)
+        {
+            Log.Write($"[兼容] DwmIsCompositionEnabled 失败 (0x{hr:X8})，跳过 Aero 检查");
+            return;
+        }
+
+        Log.Write($"[兼容] 桌面组合(Aero)={(enabled != 0 ? "开启" : "关闭")}");
+        if (enabled != 0 || SelfTest || InputProbe)
+            return;
+
+        MessageBox.Show(
+            "Windows Aero（桌面组合）当前未开启，工具栏的透明背景会显示为黑色。\n"
+            + "请在「控制面板 → 个性化」中启用 Aero 主题后重新启动 TouchSuite。",
+            "TouchSuite 批注", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     protected override void OnExit(ExitEventArgs e)

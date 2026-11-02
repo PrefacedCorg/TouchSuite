@@ -75,7 +75,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     private bool _shutdown;
 
     // ---- 以下字段只在渲染线程上访问 ----
-    private ID3D11Device? _d3dDevice;    // 只用来给 ID2D1Factory1::CreateDevice 提供 IDXGIDevice
+    private IntPtr _d3dDevice;      // 只用来给 ID2D1Factory1::CreateDevice 提供 IDXGIDevice
     private IDCompositionDevice? _device;
     private IntPtr _target;
     private IntPtr _visual;
@@ -91,10 +91,17 @@ internal sealed class DCompInkLayer : InkLayerBase
     private readonly List<InkStroke> _strokes = new();
     private int _nextSplitId = 1_000_000;
     private readonly Stack<UndoEntry> _undo = new();
+    private readonly Stack<UndoEntry> _redo = new();
     private readonly Dictionary<int, InkStroke> _active = new();
+
+    /// <summary>几何拖动预览：按触点分开的临时笔画，不参与撤销，抬手时由宿主替换成正式笔画。</summary>
+    private readonly Dictionary<int, InkStroke> _previews = new();
     private RectI _dirty = RectI.Empty;
     private long _frames;
     private bool _loggedFirstFrame;
+
+    /// <summary>D3D11 设备是不是硬件（false = WARP 软件光栅）。初始化完成前为 false。</summary>
+    private volatile bool _hardwareGpu;
 
     // ---- 延迟探针：从"采样时刻"到"墨水提交给 DWM" ----
     // 不包含 DWM 合成相位（0~1 帧），所以它是可优化的那部分，做对比基线用。
@@ -127,6 +134,9 @@ internal sealed class DCompInkLayer : InkLayerBase
     public override string BackendName => "DirectComposition 表面 + D2D（GPU 光栅化，DWM 合成）";
     public override string LastError => _error;
     public bool IsReady => _ready;
+
+    /// <summary>是否拿到了硬件 D3D11 设备（false 表示退到了 WARP 软件光栅）。</summary>
+    public bool IsHardwareGpu => _hardwareGpu;
 
     public override bool Initialize()
     {
@@ -220,8 +230,9 @@ internal sealed class DCompInkLayer : InkLayerBase
     {
         int hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevels, (uint)FeatureLevels.Length,
-            D3D11_SDK_VERSION, out ID3D11Device d3d, out int level, out _);
+            D3D11_SDK_VERSION, out IntPtr d3d, out int level, out _);
         Log.Hr($"D3D11CreateDevice(硬件, FL=0x{level:X})", hr);
+        _hardwareGpu = hr >= 0;
 
         // 硬件设备失败（老显卡/驱动/远程桌面）时退到 WARP（软件光栅化），呈现路径不变。
         if (hr < 0)
@@ -243,7 +254,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             return false;
 
         Guid iidDevice = IID_IDCompositionDevice;
-        hr = DCompositionCreateDevice2(d2dDevice, ref iidDevice, out object deviceObj);
+        hr = DCompositionCreateDevice2(d2dDevice, ref iidDevice, out IntPtr devicePtr);
         Log.Hr("DCompositionCreateDevice2(ID2D1Device)", hr);
         Vtbl.Release(d2dDevice);          // DComp 设备自己会持有渲染设备，这里放掉我们这份引用
         if (hr < 0)
@@ -251,7 +262,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             _error = $"DCompositionCreateDevice2 失败 (0x{hr:X8})";
             return false;
         }
-        _device = (IDCompositionDevice)deviceObj;
+        _device = new IDCompositionDevice(devicePtr);
 
         hr = _device.CreateTargetForHwnd(_hwnd, true, out _target);
         Log.Hr($"CreateTargetForHwnd(topmost=true) ptr=0x{_target.ToInt64():X}", hr);
@@ -308,7 +319,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// D3D11 设备 → IDXGIDevice → ID2D1Factory1::CreateDevice → ID2D1Device。
     /// DComp 设备必须由这个 ID2D1Device 创建，BeginDraw 才愿意给 ID2D1DeviceContext。
     /// </summary>
-    private bool CreateD2DDevice(ID3D11Device d3d, out IntPtr d2dDevice)
+    private bool CreateD2DDevice(IntPtr d3d, out IntPtr d2dDevice)
     {
         d2dDevice = IntPtr.Zero;
 
@@ -361,21 +372,13 @@ internal sealed class DCompInkLayer : InkLayerBase
     }
 
     /// <summary>ID3D11Device 裸指针 QI 出 IDXGIDevice（调用方负责 Release）。</summary>
-    private static IntPtr QueryDxgiDevice(ID3D11Device d3d)
+    private static IntPtr QueryDxgiDevice(IntPtr d3d)
     {
-        IntPtr unknown = Marshal.GetIUnknownForObject(d3d);
-        try
-        {
-            Guid iid = IID_IDXGIDevice;
-            var queryInterface = Vtbl.Slot<Vtbl.QueryInterface>(unknown, 0);
-            int hr = queryInterface(unknown, ref iid, out IntPtr dxgiDevice);
-            Log.Hr("ID3D11Device → IDXGIDevice", hr);
-            return hr < 0 ? IntPtr.Zero : dxgiDevice;
-        }
-        finally
-        {
-            Marshal.Release(unknown);
-        }
+        Guid iid = IID_IDXGIDevice;
+        var queryInterface = Vtbl.Slot<Vtbl.QueryInterface>(d3d, 0);
+        int hr = queryInterface(d3d, ref iid, out IntPtr dxgiDevice);
+        Log.Hr("ID3D11Device → IDXGIDevice", hr);
+        return hr < 0 ? IntPtr.Zero : dxgiDevice;
     }
 
     /// <summary>
@@ -453,7 +456,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                     _strokes.Add(stroke);
                     _active[b.Id] = stroke;
                     _liveStroke = stroke;
-                    _undo.Push(new UndoEntry(new[] { stroke }, Array.Empty<InkStroke>()));
+                    PushUndo(new UndoEntry(new[] { stroke }, Array.Empty<InkStroke>()));
                     MarkDirty(stroke.Bounds);
                     break;
                 }
@@ -539,6 +542,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                     if (_active.Remove(cn.Id, out InkStroke? cancelled))
                     {
                         _strokes.Remove(cancelled);
+                        DropUndoForStroke(cancelled);
                         // 手势开始会连续 Cancel 两指预览；整面重画，避免取消后留下残影。
                         _dirty = new RectI(0, 0, _width, _height);
                     }
@@ -551,7 +555,10 @@ internal sealed class DCompInkLayer : InkLayerBase
                     if (_active.Count > 0)
                     {
                         foreach (InkStroke st in _active.Values)
+                        {
                             _strokes.Remove(st);
+                            DropUndoForStroke(st);
+                        }
                         _active.Clear();
                         _dirty = new RectI(0, 0, _width, _height);
                     }
@@ -605,7 +612,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                         }
                     }
                     if (removed.Count > 0 || added.Count > 0)
-                        _undo.Push(new UndoEntry(added, removed));
+                        PushUndo(new UndoEntry(added, removed));
                     break;
                 }
             case CmdEraseRect er:
@@ -643,7 +650,70 @@ internal sealed class DCompInkLayer : InkLayerBase
                         }
                     }
                     if (removed.Count > 0 || added.Count > 0)
-                        _undo.Push(new UndoEntry(added, removed));
+                        PushUndo(new UndoEntry(added, removed));
+                    break;
+                }
+            case CmdErasePreview ep:
+                {
+                    // 线擦：只是标成"待删除"（渲染时半透明），不切段、不进撤销栈。
+                    RectI box = RectI.Around(ep.X, ep.Y, ep.Radius);
+                    for (int i = _strokes.Count - 1; i >= 0; i--)
+                    {
+                        InkStroke st = _strokes[i];
+                        if (st.PendingErase || !st.Bounds.Intersects(box))
+                            continue;
+                        float cut = ep.Radius + st.Last.Width / 2f;
+                        if (DistanceToPolyline(st, ep.X, ep.Y) > cut)
+                            continue;
+                        st.PendingErase = true;
+                        MarkDirty(st.Bounds);
+                    }
+                    break;
+                }
+            case CmdEraseCommit:
+                {
+                    // 抬手提交：把所有待删除笔画真正拿掉，并压一条撤销记录。
+                    var removed = new List<InkStroke>();
+                    for (int i = _strokes.Count - 1; i >= 0; i--)
+                    {
+                        InkStroke st = _strokes[i];
+                        if (!st.PendingErase)
+                            continue;
+                        st.PendingErase = false;
+                        removed.Add(st);
+                        _strokes.RemoveAt(i);
+                        _active.Remove(st.Id);
+                        MarkDirty(st.Bounds);
+                    }
+                    if (removed.Count > 0)
+                        PushUndo(new UndoEntry(Array.Empty<InkStroke>(), removed));
+                    break;
+                }
+            case CmdShapePreview sp:
+                {
+                    // 整体替换：先把上一次的包围盒标脏，否则旧形状会留在持久表面上。
+                    RemovePreview(sp.PointerId);
+                    if (sp.Points.Length < 2)
+                        break;
+                    var preview = new InkStroke
+                    {
+                        Id = sp.PointerId,
+                        Points = new List<InkSample>(sp.Points),
+                        Modeler = null,
+                    };
+                    preview.Bounds = BoundsOf(preview.Points);
+                    _previews[sp.PointerId] = preview;
+                    MarkDirty(preview.Bounds);
+                    break;
+                }
+            case CmdShapePreviewCancel cp:
+                RemovePreview(cp.PointerId);
+                break;
+            case CmdShapePreviewClear:
+                {
+                    foreach (InkStroke st in _previews.Values)
+                        MarkDirty(st.Bounds);
+                    _previews.Clear();
                     break;
                 }
             case CmdTransform tr:
@@ -685,6 +755,26 @@ internal sealed class DCompInkLayer : InkLayerBase
                         _strokes.Remove(st);
                         MarkDirty(st.Bounds);
                     }
+                    _redo.Push(entry);                          // 可重做
+                    break;
+                }
+            case CmdRedo:
+                {
+                    ClearPrediction();
+                    if (_redo.Count == 0)
+                        break;
+                    UndoEntry entry = _redo.Pop();
+                    foreach (InkStroke st in entry.Added)       // 重做"新增" → 放回来
+                    {
+                        _strokes.Add(st);
+                        MarkDirty(st.Bounds);
+                    }
+                    foreach (InkStroke st in entry.Removed)     // 重做"擦除" → 再拿掉
+                    {
+                        _strokes.Remove(st);
+                        MarkDirty(st.Bounds);
+                    }
+                    _undo.Push(entry);
                     break;
                 }
             case CmdClear:
@@ -697,7 +787,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                         MarkDirty(st.Bounds);
                     _strokes.Clear();
                     _active.Clear();
-                    _undo.Push(new UndoEntry(Array.Empty<InkStroke>(), all));
+                    PushUndo(new UndoEntry(Array.Empty<InkStroke>(), all));
                     break;
                 }
             case CmdResize rs:
@@ -723,6 +813,30 @@ internal sealed class DCompInkLayer : InkLayerBase
     {
         if (!r.IsEmpty)
             _dirty = RectI.Union(_dirty, r);
+    }
+
+    /// <summary>收起某触点的几何预览，并把它的旧包围盒标脏。</summary>
+    private void RemovePreview(int pointerId)
+    {
+        if (_previews.Remove(pointerId, out InkStroke? old))
+            MarkDirty(old.Bounds);
+    }
+
+    /// <summary>新的编辑操作会清空重做栈（标准 undo/redo 语义）。</summary>
+    private void PushUndo(UndoEntry entry)
+    {
+        _redo.Clear();
+        _undo.Push(entry);
+    }
+
+    /// <summary>被取消的笔画不应留在撤销栈里（否则撤销会变成空操作）。</summary>
+    private void DropUndoForStroke(InkStroke st)
+    {
+        if (_undo.Count == 0)
+            return;
+        UndoEntry top = _undo.Peek();
+        if (top.Removed.Count == 0 && top.Added.Count == 1 && ReferenceEquals(top.Added[0], st))
+            _undo.Pop();
     }
 
     /// <summary>笔尖附近若干采样的包围盒（平滑 + 收锋会重画这一段）。</summary>
@@ -1035,7 +1149,15 @@ internal sealed class DCompInkLayer : InkLayerBase
             foreach (InkStroke st in _strokes)
             {
                 if (st.Bounds.Intersects(update))
-                    DrawStroke(renderTarget, st, update, brushes, _strokeStyle);
+                    DrawStroke(renderTarget, st, update, brushes, _strokeStyle, st.PendingErase);
+            }
+
+            // 几何拖动预览：和正式笔画走同一条绘制路径，笔刷/宽度/抗锯齿完全一致，
+            // 所以抬手后从预览换成正式笔画时视觉上不会跳。
+            foreach (InkStroke st in _previews.Values)
+            {
+                if (st.Bounds.Intersects(update))
+                    DrawStroke(renderTarget, st, update, brushes, _strokeStyle, false);
             }
 
             // 预测笔尖画在所有真实笔迹之后（它就是最前面那一小段）。
@@ -1080,20 +1202,22 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// （实测 400 点的笔画让单帧呈现从 2ms 涨到 4ms）。按段的包围盒先筛一遍，长笔画就退化成常数级。</para>
     /// </summary>
     private static void DrawStroke(IntPtr renderTarget, InkStroke st, RectI region, Dictionary<uint, IntPtr> brushes,
-        IntPtr style)
+        IntPtr style, bool pendingErase)
     {
         List<InkSample> pts = st.Points;
         int n = pts.Count;
-        IntPtr brush = GetBrush(renderTarget, pts[0], brushes);
+        // 待删除（线擦正划过）：用降低 alpha 的同色笔刷，抬手提交时才真正消失。
+        InkSample style0 = pendingErase ? pts[0] with { A = (byte)(pts[0].A * 0.35f) } : pts[0];
+        IntPtr brush = GetBrush(renderTarget, style0, brushes);
         if (brush == IntPtr.Zero)
             return;
 
-        var fillEllipse = Vtbl.Slot<Vtbl.FillEllipse>(renderTarget, Gfx.SlotRtFillEllipse);
         var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
 
         if (n == 1)
         {
-            StampDot(fillEllipse, renderTarget, brush, pts[0].X, pts[0].Y, pts[0].Width);
+            // 只有一个采样说明还没真正写出去（点按会被宿主 Cancel）。这里不落墨，
+            // 否则每次按下都会先闪一个满宽圆点，点按结束后还会留下痕迹。
             return;
         }
 
@@ -1280,9 +1404,11 @@ internal sealed class DCompInkLayer : InkLayerBase
     ///
     /// <para>① 用<b>时间</b>定窗口：从末点往回取最后 <see cref="LiveTailSeconds"/> 秒那段，
     /// 于是窗口弧长 = 速度 × 时间窗（写快尾巴长、写慢尾巴短）。
-    /// ② <paramref name="ageSeconds"/> = 抬笔时刻距最后一次输入的时间，停笔越久尾巴越短，
-    /// 超过时间窗就完全不出尾巴（圆头收笔）。
-    /// ③ 尖端比例 = 1 - 0.7 × smoothstep(窗口弧长 / (4 × 笔半径))：短尾巴只轻微收，长尾巴收到 30%。</para>
+    /// ② 时间窗里如果全是原地不动的采样（停笔后再抬），按弧长往前扩到至少一小段收锋距离，
+    /// 保证末端始终收成锥形，不会留下一个满宽的圆头（那就是"抬手大圆点"）。
+    /// ③ <paramref name="ageSeconds"/> = 抬笔时刻距最后一次输入的时间，停笔越久尾巴越短，
+    /// 但不会短于上面那段保底距离。
+    /// ④ 尖端比例 = 1 - 0.7 × smoothstep(窗口弧长 / (4 × 笔半径))：短尾巴只轻微收，长尾巴收到 30%。</para>
     ///
     /// <para>必须在抬笔时一次性改宽度并重画（不能每帧按"距笔尖第几个点"重算，那样离开重画窗口的
     /// 点不会被更新，宽度序列里会留下凹点）。</para>
@@ -1320,12 +1446,32 @@ internal sealed class DCompInkLayer : InkLayerBase
         // 没有时间戳（合成/测试样本）：给一个中性窗口，避免退化成"完全不收锋"
         if (!hasTime)
             windowLength = MathF.Max(pts[n - 1].Width * 4f, 14f);
-        if (windowLength <= 0.5f || refRadius <= 0.1f)
+        if (refRadius <= 0.1f)
             return;
 
-        // ③ 停笔时间吃掉窗口：抬笔那一刻 age≈0 就是完整窗口
+        // ②' 停笔再抬：时间窗里可能全是"原地不动"的采样（弧长≈0），按时间窗根本不收锋。
+        // 那样末端会保留一个满宽的圆头 —— 看起来就是墨迹末尾凭空多出一个大圆点。
+        // 所以再按弧长往前扩窗口，至少保证留出一小段收锋距离。
+        // 收锋距离至少要有 6 倍笔半径：粗笔时如果只留十几像素（原来上限 16），
+        // 尖端比例几乎收不下去，末端就会留下一个明显的圆点。粗笔最多留 64px。
+        float minWindow = Math.Clamp(refRadius * 6f, 6f, 64f);
+        int extend = first;
+        while (extend > 0 && windowLength < minWindow)
+        {
+            extend--;
+            windowLength += Dist(pts[extend], pts[extend + 1]);
+            refRadius = MathF.Max(refRadius, pts[extend].Width * 0.5f);
+            first = extend;
+        }
+        if (windowLength <= 0.5f)
+            return;
+
+        // ③ 停笔时间吃掉窗口：抬笔那一刻 age≈0 就是完整窗口。
+        // 但不能缩到 0 —— 缩到 0 就等于退回"满宽圆头"，仍会留下大圆点；
+        // 保留 minWindow 这段空间收锋，停笔抬起的末端也始终是锥形。
         double age = Math.Clamp(ageSeconds, 0.0, LiveTailSeconds);
         float effective = windowLength * (1f - SmoothStep01((float)(age / LiveTailSeconds)));
+        effective = MathF.Max(effective, MathF.Min(windowLength, minWindow));
         if (effective <= 0.5f)
             return;
 
@@ -1426,15 +1572,6 @@ internal sealed class DCompInkLayer : InkLayerBase
         return brush;
     }
 
-    private static void StampDot(Vtbl.FillEllipse fillEllipse, IntPtr rt, IntPtr brush, float x, float y, float width)
-    {
-        float r = width * 0.5f;
-        if (r < 0.2f)
-            return;
-        var ellipse = new D2D1_ELLIPSE(x, y, r, r);   // 屏幕物理像素；原点与 offset 已经由 transform 处理
-        fillEllipse(rt, ref ellipse, brush);
-    }
-
     // ================= 清理 =================
 
     private void ReleaseAll()
@@ -1448,8 +1585,13 @@ internal sealed class DCompInkLayer : InkLayerBase
         _target = IntPtr.Zero;
         _strokeStyle = IntPtr.Zero;
 
-        if (_device is not null) { try { Marshal.ReleaseComObject(_device); } catch { } _device = null; }
-        if (_d3dDevice is not null) { try { Marshal.ReleaseComObject(_d3dDevice); } catch { } _d3dDevice = null; }
+        if (_device is not null)
+        {
+            Vtbl.Release(_device.Ptr);
+            _device = null;
+        }
+        Vtbl.Release(_d3dDevice);
+        _d3dDevice = IntPtr.Zero;
     }
 
     public override void Dispose()

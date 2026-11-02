@@ -35,7 +35,11 @@ internal sealed class GdiInkLayer : InkLayerBase
 
     private readonly List<GdiStroke> _strokes = new();
     private readonly Dictionary<int, GdiStroke> _active = new();
+
+    /// <summary>几何拖动预览（按触点分开），不参与撤销、不进 _strokes。</summary>
+    private readonly Dictionary<int, GdiStroke> _previews = new();
     private readonly Stack<(IReadOnlyList<GdiStroke> Added, IReadOnlyList<GdiStroke> Removed)> _undo = new();
+    private readonly Stack<(IReadOnlyList<GdiStroke> Added, IReadOnlyList<GdiStroke> Removed)> _redo = new();
     private readonly Dictionary<(uint Argb, int WidthTenth), IntPtr> _pens = new();
     private readonly Dictionary<uint, IntPtr> _brushes = new();
 
@@ -243,40 +247,62 @@ internal sealed class GdiInkLayer : InkLayerBase
     private void DrawAll()
     {
         foreach (GdiStroke st in _strokes)
+            DrawGdiStroke(st);
+
+        // 几何拖动预览画在正式墨迹之上；抬手后由正式笔画接替，样式一致所以看不出切换。
+        foreach (GdiStroke st in _previews.Values)
+            DrawGdiStroke(st);
+    }
+
+    private void DrawGdiStroke(GdiStroke st)
+    {
+        List<InkSample> pts = st.Points;
+        int n = pts.Count;
+        if (n == 0)
+            return;
+
+        if (n == 1)
         {
-            List<InkSample> pts = st.Points;
-            int n = pts.Count;
-            if (n == 0)
-                continue;
+            // 单点 = 还没真正写出去的点按（宿主会 Cancel），不落墨，避免按下时闪一个圆点。
+            return;
+        }
 
-            if (n == 1)
-            {
-                DrawDot(pts[0]);
+        for (int i = 0; i + 1 < n; i++)
+        {
+            InkSample a = pts[i], b = pts[i + 1];
+            float w = MathF.Max(0.5f, (a.Width + b.Width) * 0.5f);
+            uint argb = st.PendingErase ? Fade(Argb(a)) : Argb(a);
+            IntPtr pen = GetPen(argb, w);
+            if (pen == IntPtr.Zero)
                 continue;
-            }
-
-            for (int i = 0; i + 1 < n; i++)
-            {
-                InkSample a = pts[i], b = pts[i + 1];
-                float w = MathF.Max(0.5f, (a.Width + b.Width) * 0.5f);
-                IntPtr pen = GetPen(Argb(a), w);
-                if (pen == IntPtr.Zero)
-                    continue;
-                GdipDrawLine(_graphics, pen, a.X, a.Y, b.X, b.Y);
-            }
+            GdipDrawLine(_graphics, pen, a.X, a.Y, b.X, b.Y);
         }
     }
 
-    private void DrawDot(InkSample p)
+    private void PushUndo((IReadOnlyList<GdiStroke> Added, IReadOnlyList<GdiStroke> Removed) entry)
     {
-        IntPtr brush = GetBrush(Argb(p));
-        if (brush == IntPtr.Zero)
+        _redo.Clear();          // 新编辑作废重做栈
+        _undo.Push(entry);
+    }
+
+    /// <summary>被取消的笔画不应留在撤销栈里（否则撤销会变成空操作）。</summary>
+    private void DropUndoForStroke(GdiStroke st)
+    {
+        if (_undo.Count == 0)
             return;
-        float r = MathF.Max(0.5f, p.Width * 0.5f);
-        GdipFillEllipse(_graphics, brush, p.X - r, p.Y - r, r * 2, r * 2);
+        (IReadOnlyList<GdiStroke> added, IReadOnlyList<GdiStroke> removed) = _undo.Peek();
+        if (removed.Count == 0 && added.Count == 1 && ReferenceEquals(added[0], st))
+            _undo.Pop();
     }
 
     private static uint Argb(InkSample s) => ((uint)s.A << 24) | ((uint)s.R << 16) | ((uint)s.G << 8) | s.B;
+
+    /// <summary>待删除笔画的半透明色（保留 RGB，只压低 alpha）。</summary>
+    private static uint Fade(uint argb)
+    {
+        uint a = (argb >> 24) & 0xFF;
+        return ((a * 35 / 100) << 24) | (argb & 0x00FFFFFF);
+    }
 
     private IntPtr GetPen(uint argb, float width)
     {
@@ -349,7 +375,7 @@ internal sealed class GdiInkLayer : InkLayerBase
                     var created = new GdiStroke(b.Id, new List<InkSample> { b.S });
                     _strokes.Add(created);
                     _active[b.Id] = created;
-                    _undo.Push((new[] { created }, Array.Empty<GdiStroke>()));
+                    PushUndo((new[] { created }, Array.Empty<GdiStroke>()));
                     _dirty = true;
                     break;
                 }
@@ -367,6 +393,7 @@ internal sealed class GdiInkLayer : InkLayerBase
                 if (_active.Remove(cn.Id, out GdiStroke? cancelled))
                 {
                     _strokes.Remove(cancelled);
+                    DropUndoForStroke(cancelled);
                     _dirty = true;
                 }
                 break;
@@ -374,7 +401,10 @@ internal sealed class GdiInkLayer : InkLayerBase
                 if (_active.Count > 0)
                 {
                     foreach (GdiStroke st in _active.Values)
+                    {
                         _strokes.Remove(st);
+                        DropUndoForStroke(st);
+                    }
                     _active.Clear();
                     _dirty = true;
                 }
@@ -398,6 +428,40 @@ internal sealed class GdiInkLayer : InkLayerBase
             case CmdEraseRect er:
                 {
                     RemoveStrokesInRect(er.X, er.Y, er.HalfW, er.HalfH);
+                    break;
+                }
+            case CmdErasePreview ep:
+                {
+                    PreviewEraseCircle(ep.X, ep.Y, ep.Radius);
+                    break;
+                }
+            case CmdEraseCommit:
+                {
+                    CommitPendingErase();
+                    break;
+                }
+            case CmdShapePreview sp:
+                {
+                    if (sp.Points.Length < 2)
+                        _previews.Remove(sp.PointerId);
+                    else
+                        _previews[sp.PointerId] = new GdiStroke(sp.PointerId, new List<InkSample>(sp.Points));
+                    _dirty = true;
+                    break;
+                }
+            case CmdShapePreviewCancel cp:
+                {
+                    if (_previews.Remove(cp.PointerId))
+                        _dirty = true;
+                    break;
+                }
+            case CmdShapePreviewClear:
+                {
+                    if (_previews.Count > 0)
+                    {
+                        _previews.Clear();
+                        _dirty = true;
+                    }
                     break;
                 }
             case CmdTransform tr:
@@ -430,6 +494,20 @@ internal sealed class GdiInkLayer : InkLayerBase
                         _strokes.Add(st);
                     foreach (GdiStroke st in added)
                         _strokes.Remove(st);
+                    _redo.Push((added, removed));
+                    _dirty = true;
+                    break;
+                }
+            case CmdRedo:
+                {
+                    if (_redo.Count == 0)
+                        break;
+                    (IReadOnlyList<GdiStroke> added, IReadOnlyList<GdiStroke> removed) = _redo.Pop();
+                    foreach (GdiStroke st in added)
+                        _strokes.Add(st);
+                    foreach (GdiStroke st in removed)
+                        _strokes.Remove(st);
+                    _undo.Push((added, removed));   // 放回撤销栈，不能清空重做栈
                     _dirty = true;
                     break;
                 }
@@ -440,7 +518,7 @@ internal sealed class GdiInkLayer : InkLayerBase
                     var all = new List<GdiStroke>(_strokes);
                     _strokes.Clear();
                     _active.Clear();
-                    _undo.Push((Array.Empty<GdiStroke>(), all));
+                    PushUndo((Array.Empty<GdiStroke>(), all));
                     _dirty = true;
                     break;
                 }
@@ -482,7 +560,54 @@ internal sealed class GdiInkLayer : InkLayerBase
         }
         if (removed.Count > 0)
         {
-            _undo.Push((Array.Empty<GdiStroke>(), removed));
+            PushUndo((Array.Empty<GdiStroke>(), removed));
+            _dirty = true;
+        }
+    }
+
+    /// <summary>线擦预览：命中的整条笔画只标成待删除（半透明），不切段、不进撤销栈。</summary>
+    private void PreviewEraseCircle(float x, float y, float radius)
+    {
+        for (int i = _strokes.Count - 1; i >= 0; i--)
+        {
+            GdiStroke st = _strokes[i];
+            if (st.PendingErase)
+                continue;
+            bool hit = false;
+            foreach (InkSample p in st.Points)
+            {
+                float dx = p.X - x, dy = p.Y - y;
+                float cut = radius + p.Width * 0.5f;
+                if (dx * dx + dy * dy <= cut * cut)
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit)
+                continue;
+            st.PendingErase = true;
+            _dirty = true;
+        }
+    }
+
+    /// <summary>抬手提交：删除所有待删除笔画（可撤销）。</summary>
+    private void CommitPendingErase()
+    {
+        var removed = new List<GdiStroke>();
+        for (int i = _strokes.Count - 1; i >= 0; i--)
+        {
+            GdiStroke st = _strokes[i];
+            if (!st.PendingErase)
+                continue;
+            st.PendingErase = false;
+            removed.Add(st);
+            _strokes.RemoveAt(i);
+            _active.Remove(st.Id);
+        }
+        if (removed.Count > 0)
+        {
+            PushUndo((Array.Empty<GdiStroke>(), removed));
             _dirty = true;
         }
     }
@@ -512,7 +637,7 @@ internal sealed class GdiInkLayer : InkLayerBase
         }
         if (removed.Count > 0)
         {
-            _undo.Push((Array.Empty<GdiStroke>(), removed));
+            PushUndo((Array.Empty<GdiStroke>(), removed));
             _dirty = true;
         }
     }
@@ -561,6 +686,9 @@ internal sealed class GdiStroke
 
     public int Id { get; }
     public List<InkSample> Points { get; }
+
+    /// <summary>线擦的"待删除"标记：渲染成半透明，抬手提交后才真的删除。</summary>
+    public bool PendingErase { get; set; }
 }
 
 /// <summary>ULW + GDI+ 回退后端用到的 Win32 / GDI / GDI+ 最小集合。</summary>

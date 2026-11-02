@@ -19,7 +19,21 @@ internal static class Log
             {
                 if (_path.Length == 0)
                 {
-                    string dir = Path.Combine(AppContext.BaseDirectory, "logs");
+                    // NativeAOT 共享库被宿主进程加载时，AppContext.BaseDirectory 指向 dotnet 安装目录，
+                    // 不是宿主 exe 目录；宿主会在加载核心前用 TSINK_LOG_DIR 传进来，优先用它。
+                    string baseDir = Environment.GetEnvironmentVariable("TSINK_LOG_DIR") ?? "";
+                    if (string.IsNullOrEmpty(baseDir))
+                        baseDir = AppContext.BaseDirectory;
+                    if (string.IsNullOrEmpty(baseDir))
+                    {
+                        string? processPath = Environment.ProcessPath;
+                        if (!string.IsNullOrEmpty(processPath))
+                            baseDir = Path.GetDirectoryName(processPath) ?? "";
+                    }
+                    if (string.IsNullOrEmpty(baseDir))
+                        baseDir = ".";
+
+                    string dir = Path.Combine(baseDir, "logs");
                     try { Directory.CreateDirectory(dir); } catch { /* 忽略 */ }
                     _path = Path.Combine(dir, $"Ink_{DateTime.Now:yyyyMMdd_HHmmss}.log");
                 }

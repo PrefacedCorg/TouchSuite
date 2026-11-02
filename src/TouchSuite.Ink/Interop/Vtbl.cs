@@ -17,6 +17,10 @@ internal static class Vtbl
 {
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int D0(IntPtr self);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int D1(IntPtr self, IntPtr a);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int D2(IntPtr self, IntPtr a, IntPtr b);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int DTargetForHwnd(IntPtr self, IntPtr hwnd, int topmost, out IntPtr target);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int DOutPtr(IntPtr self, out IntPtr value);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int DCreateSurface(IntPtr self, uint width, uint height, int pixelFormat, int alphaMode, out IntPtr surface);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int DWithGuidRef(IntPtr self, IntPtr updateRect, ref Guid iid, out IntPtr updateObject, out Gfx.POINT offset);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int CreateBrush(IntPtr self, ref Gfx.D2D1_COLOR_F color, IntPtr props, out IntPtr brush);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int FillEllipse(IntPtr self, ref Gfx.D2D1_ELLIPSE ellipse, IntPtr brush);

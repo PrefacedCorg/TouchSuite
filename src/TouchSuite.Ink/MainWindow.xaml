@@ -39,6 +39,8 @@
                  Stroke="#CCFFFFFF" StrokeThickness="1.5" Fill="#1AFFFFFF" />
     </Canvas>
 
+    <!-- 几何拖动预览：由原生墨迹层画临时笔画，样式与抬手后的成品一致 -->
+
 
     <!-- 工具栏（WPF 层，永远在墨迹层之上） -->
     <Border x:Name="ToolbarBorder" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,20,0,0"
@@ -48,8 +50,6 @@
                       IsChecked="{Binding IsMouseMode, Mode=OneWay}" />
         <ToggleButton x:Name="ModeAnnotate" Style="{StaticResource ToolToggle}" Content="批注模式" Click="OnModeAnnotate"
                       IsChecked="{Binding IsAnnotateMode, Mode=OneWay}" />
-        <Border Style="{StaticResource Divider}" />
-        <TextBlock Text="输入：RawInput（触摸自解析 + 鼠标预解析）" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="4,0,8,0" FontSize="13" />
         <Border Style="{StaticResource Divider}" />
         <ToggleButton x:Name="ToolPen" Style="{StaticResource ToolToggle}" Content="笔" Click="OnToolPen"
                       IsChecked="{Binding IsPenTool, Mode=OneWay}" />
@@ -101,14 +101,18 @@
                 VerticalAlignment="Center" ValueChanged="OnWidthChanged" />
         <Border Style="{StaticResource Divider}" />
         <Button Style="{StaticResource ToolButton}" Content="撤销" Click="OnUndo" />
+        <Button Style="{StaticResource ToolButton}" Content="重做" Click="OnRedo" />
         <Button Style="{StaticResource ToolButton}" Content="清空" Click="OnClear" />
         <Button Style="{StaticResource ToolButton}" Content="设置" Click="OnSettings" />
         <Button Style="{StaticResource ToolButton}" Content="退出" Click="OnExit" />
       </StackPanel>
     </Border>
 
-    <TextBlock x:Name="StatusText" Foreground="#B3FFFFFF" FontSize="12"
-               Text="{Binding StatusText, Mode=OneWay}"
-               HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="16,0,0,12" />
+    <!-- 右上角调试信息浮层：后端 / DComp / GPU / RawInput 实际生效情况 -->
+    <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,16,16,0"
+            Background="#CC1B1B20" CornerRadius="10" Padding="12,7" IsHitTestVisible="False">
+      <TextBlock x:Name="StatusText" Foreground="#E6FFFFFF" FontSize="12" FontFamily="Consolas"
+                 Text="{Binding StatusText, Mode=OneWay}" />
+    </Border>
   </Grid>
 </Window>

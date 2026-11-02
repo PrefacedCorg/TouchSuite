@@ -50,6 +50,9 @@ internal sealed class InkStroke
     /// <summary>位置模型（弹簧 + wobble + 固定间隔重采样）。关掉平滑或没有时间戳时为 null，直接用原始点。</summary>
     public StrokeModeler? Modeler { get; init; }
 
+    /// <summary>线擦的"待删除"标记：拖动经过时先半透明显示，抬手才真正删除。</summary>
+    public bool PendingErase { get; set; }
+
     public InkSample Last => Points[^1];
 }
 
@@ -66,8 +69,15 @@ internal sealed record CmdCancelAllActive : InkCommand;
 internal sealed record CmdRemoveStroke(int Id) : InkCommand;
 internal sealed record CmdErase(float X, float Y, float Radius) : InkCommand;
 internal sealed record CmdEraseRect(float X, float Y, float HalfW, float HalfH) : InkCommand;
+internal sealed record CmdErasePreview(float X, float Y, float Radius) : InkCommand;
+internal sealed record CmdEraseCommit : InkCommand;
+/// <summary>几何拖动预览：某触点当前的完整临时折线（整体替换上一次）。</summary>
+internal sealed record CmdShapePreview(int PointerId, InkSample[] Points) : InkCommand;
+internal sealed record CmdShapePreviewCancel(int PointerId) : InkCommand;
+internal sealed record CmdShapePreviewClear : InkCommand;
 internal sealed record CmdTransform(InkMatrix Matrix) : InkCommand;
 internal sealed record CmdUndo : InkCommand;
+internal sealed record CmdRedo : InkCommand;
 internal sealed record CmdClear : InkCommand;
 internal sealed record CmdResize(int Width, int Height) : InkCommand;
 internal sealed record CmdShutdown : InkCommand;
@@ -94,9 +104,21 @@ internal interface IInkLayer : IDisposable
     void Erase(float x, float y, float radius);
     /// <summary>矩形擦：以 (x,y) 为中心、半宽半高各 halfW/halfH 的轴对齐矩形，只切掉框内的笔迹。</summary>
     void EraseRect(float x, float y, float halfW, float halfH);
+    /// <summary>线擦预览：命中整条笔画只标记为半透明（待删除），不真的删。</summary>
+    void ErasePreview(float x, float y, float radius);
+    /// <summary>线擦提交：删除所有被预览标记的笔画（可撤销）。</summary>
+    void EraseCommit();
+    /// <summary>几何拖动预览：某触点当前的完整临时折线（同一后端画笔风格，不进撤销栈）。</summary>
+    void ShapePreview(int pointerId, IReadOnlyList<InkSample> points);
+    /// <summary>收起某触点的几何预览（抬手或取消拖动时用）。</summary>
+    void ShapePreviewCancel(int pointerId);
+    /// <summary>收起全部几何预览（退出几何工具时用）。</summary>
+    void ShapePreviewClear();
     /// <summary>把当前所有笔画按矩阵整体变换（双指平移/缩放/旋转）。</summary>
     void Transform(InkMatrix matrix);
     void Undo();
+    /// <summary>重做：把上一次撤销的操作放回来。</summary>
+    void Redo();
     void Clear();
     void Resize(int width, int height);
 }
@@ -121,8 +143,14 @@ internal abstract class InkLayerBase : IInkLayer
     public void RemoveStroke(int id) => Post(new CmdRemoveStroke(id));
     public void Erase(float x, float y, float radius) => Post(new CmdErase(x, y, radius));
     public void EraseRect(float x, float y, float halfW, float halfH) => Post(new CmdEraseRect(x, y, halfW, halfH));
+    public void ErasePreview(float x, float y, float radius) => Post(new CmdErasePreview(x, y, radius));
+    public void EraseCommit() => Post(new CmdEraseCommit());
+    public void ShapePreview(int pointerId, IReadOnlyList<InkSample> points) => Post(new CmdShapePreview(pointerId, points.ToArray()));
+    public void ShapePreviewCancel(int pointerId) => Post(new CmdShapePreviewCancel(pointerId));
+    public void ShapePreviewClear() => Post(new CmdShapePreviewClear());
     public void Transform(InkMatrix matrix) => Post(new CmdTransform(matrix));
     public void Undo() => Post(new CmdUndo());
+    public void Redo() => Post(new CmdRedo());
     public void Clear() => Post(new CmdClear());
     public void Resize(int width, int height) => Post(new CmdResize(width, height));
 

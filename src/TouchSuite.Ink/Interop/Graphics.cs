@@ -34,15 +34,7 @@ internal static class Gfx
     public static extern int D3D11CreateDevice(
         IntPtr adapter, int driverType, IntPtr software, uint flags,
         int[]? featureLevels, uint featureLevelCount, uint sdkVersion,
-        out ID3D11Device device, out int featureLevel, out IntPtr deviceContext);
-
-    /// <summary>只用来 QI 出 IDXGIDevice，不调用它的任何方法 → 空接口是安全的。</summary>
-    [ComImport, Guid("db6f6ddb-ac77-4e88-8253-819df9bbf140"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface ID3D11Device { }
-
-    /// <summary>同上，只作为 DCompositionCreateDevice / ID2D1Factory1::CreateDevice 的入参。</summary>
-    [ComImport, Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IDXGIDevice { }
+        out IntPtr device, out int featureLevel, out IntPtr deviceContext);
 
     /// <summary>dxgi.h：IID_IDXGIDevice。裸指针 QI 时用。</summary>
     public static readonly Guid IID_IDXGIDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
@@ -207,7 +199,7 @@ internal static class Gfx
     /// </summary>
     [DllImport("dcomp.dll", PreserveSig = true)]
     public static extern int DCompositionCreateDevice2(IntPtr renderingDevice, ref Guid iid,
-        [MarshalAs(UnmanagedType.IUnknown)] out object device);
+        out IntPtr device);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
@@ -223,18 +215,30 @@ internal static class Gfx
     }
 
     /// <summary>
-    /// IDCompositionDevice：只声明到 CreateSurface 为止（Commit=1 … CreateSurface=6）。
-    /// Create* 的 out 参数故意声明成 IntPtr，后续用槽位调用，避开那三个接口的 IID 问题。
+    /// IDCompositionDevice 的裸指针包装：只声明到 CreateSurface 为止。
+    /// 槽位按 SDK 的 dcomp.h 逐行数：
+    /// 0/1/2 = IUnknown，3 = Commit，4 = WaitForCommitCompletion，5 = GetFrameStatistics，
+    /// 6 = CreateTargetForHwnd，7 = CreateVisual，8 = CreateSurface。
+    /// 不用 <c>[ComImport]</c>，因为 NativeAOT 不支持基于 RCW 的 COM 互操作（会抛
+    /// "COM Interop requires ComWrapper instance registered for marshalling"）。
     /// </summary>
-    [ComImport, Guid("c37ea93a-e7aa-450d-b16f-9746cb0407f3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    public interface IDCompositionDevice
+    public sealed class IDCompositionDevice
     {
-        [PreserveSig] int Commit();                                                              // 1
-        [PreserveSig] int WaitForCommitCompletion();                                             // 2
-        [PreserveSig] int _GetFrameStatistics(IntPtr statistics);                                // 3
-        [PreserveSig] int CreateTargetForHwnd(IntPtr hwnd, [MarshalAs(UnmanagedType.Bool)] bool topmost, out IntPtr target); // 4
-        [PreserveSig] int CreateVisual(out IntPtr visual);                                       // 5
-        [PreserveSig] int CreateSurface(uint width, uint height, int pixelFormat, int alphaMode, out IntPtr surface); // 6
+        public IntPtr Ptr { get; }
+
+        public IDCompositionDevice(IntPtr ptr) => Ptr = ptr;
+
+        public int Commit() => Vtbl.Slot<Vtbl.D0>(Ptr, 3)(Ptr);
+
+        public int CreateTargetForHwnd(IntPtr hwnd, bool topmost, out IntPtr target)
+            => Vtbl.Slot<Vtbl.DTargetForHwnd>(Ptr, 6)(Ptr, hwnd, topmost ? 1 : 0, out target);
+
+        public int CreateVisual(out IntPtr visual)
+            => Vtbl.Slot<Vtbl.DOutPtr>(Ptr, 7)(Ptr, out visual);
+
+        public int CreateSurface(uint width, uint height, int pixelFormat, int alphaMode,
+            out IntPtr surface)
+            => Vtbl.Slot<Vtbl.DCreateSurface>(Ptr, 8)(Ptr, width, height, pixelFormat, alphaMode, out surface);
     }
 
     // DComp 侧槽位（0/1/2 = IUnknown）：

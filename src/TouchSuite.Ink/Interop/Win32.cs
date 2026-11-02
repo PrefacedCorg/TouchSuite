@@ -78,4 +78,16 @@ internal static class Win32
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandleW(string? moduleName);
+
+    /// <summary>
+    /// Win7 兜底：manifest 里的 <c>dpiAware=true/pm</c> 只有 Win8.1+ 认，Win7 会当成未声明，
+    /// 进程一旦是"DPI 不感知"，GetSystemMetrics 拿到虚拟化尺寸、RawInput 给物理像素，墨迹层就会错位。
+    /// 必须在任何窗口创建之前调用；已经是感知状态时调用无效（不影响 Win10+ 的 PerMonitorV2）。
+    /// </summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool SetProcessDPIAware();
+
+    /// <summary>桌面组合（Aero）是否开启。Win8 起恒为开启；Win7 关掉 Aero 时 WPF 透明窗会变黑底。</summary>
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmIsCompositionEnabled(out int enabled);
 }
