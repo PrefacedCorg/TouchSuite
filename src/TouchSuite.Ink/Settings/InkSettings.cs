@@ -1,5 +1,6 @@
+using System.Globalization;
 using System.IO;
-using System.Text.Json;
+using System.Text;
 
 namespace TouchSuite.Ink;
 
@@ -91,14 +92,28 @@ internal static class InkSettings
         set => _data.EraserMode = Math.Clamp(value, 0, 2);
     }
 
+    /// <summary>
+    /// 读配置。这里刻意不用 <c>System.Text.Json</c> 的反射序列化：Core 是 NativeAOT 发布的，
+    /// 反射路径在 AOT 下会直接失效（编译期还会报 IL2026 / IL3050）。字段就这么几个，手写扫描足够。
+    /// </summary>
     public static void Load()
     {
         try
         {
             if (!File.Exists(FilePath))
                 return;
+
             string json = File.ReadAllText(FilePath);
-            _data = JsonSerializer.Deserialize<InkSettingsData>(json) ?? new InkSettingsData();
+            DComp = ReadBool(json, nameof(InkSettingsData.DComp), DComp);
+            Prediction = ReadBool(json, nameof(InkSettingsData.Prediction), Prediction);
+            Smoothing = ReadBool(json, nameof(InkSettingsData.Smoothing), Smoothing);
+            Taper = ReadBool(json, nameof(InkSettingsData.Taper), Taper);
+            WidthMode = (int)ReadNumber(json, nameof(InkSettingsData.WidthMode), WidthMode);
+            Width = ReadNumber(json, nameof(InkSettingsData.Width), Width);
+            WidthScale = ReadNumber(json, nameof(InkSettingsData.WidthScale), WidthScale);
+            PressureInfluence = ReadNumber(json, nameof(InkSettingsData.PressureInfluence), PressureInfluence);
+            EraserAreaSize = ReadNumber(json, nameof(InkSettingsData.EraserAreaSize), EraserAreaSize);
+            EraserMode = (int)ReadNumber(json, nameof(InkSettingsData.EraserMode), EraserMode);
         }
         catch
         {
@@ -111,12 +126,66 @@ internal static class InkSettings
     {
         try
         {
-            File.WriteAllText(FilePath,
-                JsonSerializer.Serialize(_data, new JsonSerializerOptions { WriteIndented = true }));
+            var sb = new StringBuilder();
+            sb.Append("{\n");
+            sb.Append("  \"DComp\": ").Append(Bool(DComp)).Append(",\n");
+            sb.Append("  \"Prediction\": ").Append(Bool(Prediction)).Append(",\n");
+            sb.Append("  \"Smoothing\": ").Append(Bool(Smoothing)).Append(",\n");
+            sb.Append("  \"Taper\": ").Append(Bool(Taper)).Append(",\n");
+            sb.Append("  \"WidthMode\": ").Append(WidthMode.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"Width\": ").Append(Number(Width)).Append(",\n");
+            sb.Append("  \"WidthScale\": ").Append(Number(WidthScale)).Append(",\n");
+            sb.Append("  \"PressureInfluence\": ").Append(Number(PressureInfluence)).Append(",\n");
+            sb.Append("  \"EraserAreaSize\": ").Append(Number(EraserAreaSize)).Append(",\n");
+            sb.Append("  \"EraserMode\": ").Append(EraserMode.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("}\n");
+            File.WriteAllText(FilePath, sb.ToString());
         }
         catch
         {
             // 无写权限就只在本次运行内生效
         }
+    }
+
+    private static string Bool(bool value) => value ? "true" : "false";
+
+    private static string Number(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
+
+    /// <summary>找到 <c>"Key"</c> 后面的冒号位置（找不到返回 -1）。</summary>
+    private static int ValueStart(string json, string key)
+    {
+        int at = json.IndexOf('"' + key + '"', StringComparison.Ordinal);
+        if (at < 0)
+            return -1;
+        int colon = json.IndexOf(':', at + key.Length + 2);
+        return colon < 0 ? -1 : colon + 1;
+    }
+
+    private static bool ReadBool(string json, string key, bool fallback)
+    {
+        int start = ValueStart(json, key);
+        if (start < 0)
+            return fallback;
+        ReadOnlySpan<char> rest = json.AsSpan(start).TrimStart();
+        if (rest.StartsWith("true", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (rest.StartsWith("false", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return fallback;
+    }
+
+    private static double ReadNumber(string json, string key, double fallback)
+    {
+        int start = ValueStart(json, key);
+        if (start < 0)
+            return fallback;
+        ReadOnlySpan<char> rest = json.AsSpan(start).TrimStart();
+        int end = 0;
+        while (end < rest.Length &&
+               ((rest[end] >= '0' && rest[end] <= '9') || rest[end] is '.' or '-' or '+' or 'e' or 'E'))
+            end++;
+        return double.TryParse(rest[..end], NumberStyles.Float, CultureInfo.InvariantCulture, out double value)
+            ? value
+            : fallback;
     }
 }

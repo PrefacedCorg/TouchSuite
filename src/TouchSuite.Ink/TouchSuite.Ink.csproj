@@ -13,6 +13,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Version>0.1.0</Version>
     <Product>TouchSuite 批注</Product>
+    <!-- net6.0-windows 是为兼容老机器特意保留的目标，EOL 提示只会刷屏，这里关掉 -->
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
   </PropertyGroup>
 
   <ItemGroup>
@@ -44,6 +46,8 @@
     <AotCoreProject>$(MSBuildThisFileDirectory)..\TouchSuite.Ink.Core\TouchSuite.Ink.Core.csproj</AotCoreProject>
     <AotCorePublishDir>$(MSBuildThisFileDirectory)..\TouchSuite.Ink.Core\bin\Release\net10.0-windows\win-x64\publish</AotCorePublishDir>
     <AotCoreDll>$(AotCorePublishDir)\TouchSuite.Ink.Core.dll</AotCoreDll>
+    <!-- 设为 false 可跳过 AOT（没装 MSVC 链接器时用），此时宿主仍能启动但没有画布 -->
+    <PublishInkAotCore Condition="'$(PublishInkAotCore)' == ''">true</PublishInkAotCore>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
@@ -59,10 +63,17 @@
 
   <!-- 源有变化才重新 AOT 发布；未变化时 MSBuild 直接跳过，不浪费编译时间。 -->
   <Target Name="PublishAotCore" AfterTargets="Build"
-          Condition="'$(TargetFramework)' == 'net10.0-windows'"
+          Condition="'$(TargetFramework)' == 'net10.0-windows' and '$(PublishInkAotCore)' == 'true'"
           Inputs="@(InkCoreSource)" Outputs="$(AotCoreDll)">
     <Message Text="AOT 画布核心的源有更新，重新发布…" Importance="High" />
-    <Exec Command="dotnet publish &quot;$(AotCoreProject)&quot; -c Release -r win-x64 -p:PublishAot=true -p:NativeLib=Shared" />
+    <!--
+      NativeAOT 需要一个 MSVC 链接器（VS 的「使用 C++ 的桌面开发」工作负载）。
+      没装时这里只警告、不中断构建：本地照样能编译调试宿主，CI 会在后面显式校验产物。
+    -->
+    <Exec Command="dotnet publish &quot;$(AotCoreProject)&quot; -c Release -r win-x64 -p:PublishAot=true -p:NativeLib=Shared"
+          ContinueOnError="WarnAndContinue" />
+    <Warning Condition="!Exists('$(AotCoreDll)')"
+             Text="AOT 画布核心没能发布（多半是缺少 MSVC 链接器）：请安装 Visual Studio 的「使用 C++ 的桌面开发」工作负载，或用 -p:PublishInkAotCore=false 跳过。宿主仍可启动，但墨迹画布不可用。" />
   </Target>
 
   <!-- 每次构建都把已发布的 AOT 产物同步到宿主输出目录，P/Invoke 直接加载同目录那份。 -->
@@ -70,6 +81,13 @@
           Condition="Exists('$(AotCoreDll)')">
     <Copy SourceFiles="$(AotCoreDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
     <Message Text="已复制 AOT 画布核心 → $(OutDir)" Importance="High" />
+  </Target>
+
+  <!-- publish 走的是 PublishDir（不是 OutDir），这里再补一份，单文件发布时也带得走。 -->
+  <Target Name="CopyAotInkCoreToPublish" AfterTargets="Publish"
+          Condition="Exists('$(AotCoreDll)') and '$(PublishDir)' != ''">
+    <Copy SourceFiles="$(AotCoreDll)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Message Text="已复制 AOT 画布核心 → $(PublishDir)" Importance="High" />
   </Target>
 
 </Project>
