@@ -12,7 +12,7 @@ namespace TouchSuite.Ink;
 ///
 /// <para>这个窗口永不接收输入：WS_EX_TRANSPARENT + WM_NCHITTEST 返回 HTTRANSPARENT。</para>
 /// </summary>
-internal sealed class InkSurfaceWindow : IDisposable
+internal sealed class InkSurfaceWindow : IInkSurface
 {
     private const string ClassName = "TouchSuiteInkSurface";
 

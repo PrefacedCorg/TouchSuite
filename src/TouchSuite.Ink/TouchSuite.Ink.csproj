@@ -29,14 +29,11 @@
     </ProjectReference>
   </ItemGroup>
 
-  <!-- 画布实现在 TouchSuite.Ink.Core（AOT 原生 DLL）里，宿主不再重复编译一份。 -->
-  <ItemGroup>
-    <Compile Remove="Ink\DCompInkLayer.cs" />
-    <Compile Remove="Ink\GdiInkLayer.cs" />
-    <Compile Remove="InkSurfaceWindow.cs" />
-    <Compile Remove="Interop\Graphics.cs" />
-    <Compile Remove="Interop\Vtbl.cs" />
-  </ItemGroup>
+  <!--
+    画布实现（Ink\DCompInkLayer.cs、Ink\GdiInkLayer.cs、InkSurfaceWindow.cs、Interop 下的 D2D/DComp
+    互操作）默认就编译进宿主：有 AOT 原生核心时走 P/Invoke（快），没有时（本机没装 MSVC 链接器、
+    原生核心没发布）同一份源码在宿主里直接跑，画布照样能画。两份是不同的程序集，不冲突。
+  -->
 
   <!--
     Core 的画布实现由本项目的源文件链接进去（Interop / Ink / Input / Settings / Log / InkSurfaceWindow），
@@ -73,7 +70,7 @@
     <Exec Command="dotnet publish &quot;$(AotCoreProject)&quot; -c Release -r win-x64 -p:PublishAot=true -p:NativeLib=Shared"
           ContinueOnError="WarnAndContinue" />
     <Warning Condition="!Exists('$(AotCoreDll)')"
-             Text="AOT 画布核心没能发布（多半是缺少 MSVC 链接器）：请安装 Visual Studio 的「使用 C++ 的桌面开发」工作负载，或用 -p:PublishInkAotCore=false 跳过。宿主仍可启动，但墨迹画布不可用。" />
+             Text="AOT 画布核心没能发布（多半是缺少 MSVC 链接器）：装上 Visual Studio 的「使用 C++ 的桌面开发」工作负载即可，或用 -p:PublishInkAotCore=false 显式跳过。宿主会自动回退到托管画布，功能不受影响，只是少了 AOT 的启动/内存优势。" />
   </Target>
 
   <!-- 每次构建都把已发布的 AOT 产物同步到宿主输出目录，P/Invoke 直接加载同目录那份。 -->

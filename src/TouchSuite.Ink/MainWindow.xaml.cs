@@ -25,7 +25,7 @@ public partial class MainWindow : Window
     private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_NOACTIVATE = 0x0010;
 
-    private NativeSurface? _inkWindow;
+    private IInkSurface? _inkWindow;
     private IInkLayer? _layer;
 
     /// <summary>工具栏状态的唯一来源（MVVM）：模式/工具/颜色/粗细/橡皮/双指/手掌擦/几何。</summary>
@@ -205,9 +205,9 @@ public partial class MainWindow : Window
 
         // 后端选择顺序与 Inkeys 一致：DComp（GPU 合成）→ ULW（分层窗口 + GDI+）。
         // 两种后端都是独立的纯 Win32 窗口，WPF 窗口只负责工具栏。
-        _inkWindow = new NativeSurface();
+        _inkWindow = CreateSurface(layered: false);
 
-        NativeLayer? dcomp = null;
+        IInkLayer? dcomp = null;
         _backendReason = "";
         if (!InkSettings.DComp)
         {
@@ -216,8 +216,7 @@ public partial class MainWindow : Window
         }
         else if (_inkWindow.Handle != IntPtr.Zero)
         {
-            dcomp = new NativeLayer(_inkWindow.Handle, _inkWindow.X, _inkWindow.Y,
-                _inkWindow.Width, _inkWindow.Height, gdi: false);
+            dcomp = CreateLayer(_inkWindow, gdi: false);
             Log.Write("准备初始化 DComp 墨迹层……");
             if (dcomp.Initialize())
             {
@@ -244,11 +243,10 @@ public partial class MainWindow : Window
             _inkWindow.Dispose();
 
             // ULW 需要 WS_EX_LAYERED 窗口，DComp 窗口不能复用。
-            _inkWindow = new NativeSurface(layered: true);
+            _inkWindow = CreateSurface(layered: true);
             if (_inkWindow.Handle != IntPtr.Zero)
             {
-                var gdi = new NativeLayer(_inkWindow.Handle, _inkWindow.X, _inkWindow.Y,
-                    _inkWindow.Width, _inkWindow.Height, gdi: true);
+                IInkLayer? gdi = CreateLayer(_inkWindow, gdi: true);
                 Log.Write($"准备初始化 ULW 回退层（原因：{reason}）……");
                 if (gdi.Initialize())
                 {
@@ -279,6 +277,32 @@ public partial class MainWindow : Window
         if (App.SelfTest)
             RunSelfTest();
     }
+
+    /// <summary>
+    /// 画布窗口：有 AOT 原生核心就用它；没有（本机没装 MSVC 链接器、原生核心压根没发布）
+    /// 就用宿主内的托管实现 —— 两者是同一份源码，行为一致，画布照常能画。
+    /// </summary>
+    private static IInkSurface CreateSurface(bool layered) =>
+        NativeCanvas.Available ? new NativeSurface(layered) : new InkSurfaceWindow(layered);
+
+    /// <summary>墨迹层：原生核心可用时走 P/Invoke，否则直接在宿主里 new 托管后端。</summary>
+    private static IInkLayer CreateLayer(IInkSurface surface, bool gdi)
+    {
+        int x = surface.X, y = surface.Y, w = surface.Width, h = surface.Height;
+        if (NativeCanvas.Available)
+            return new NativeLayer(surface.Handle, x, y, w, h, gdi);
+        if (gdi)
+            return new GdiInkLayer(surface.Handle, x, y, w, h);
+        return new DCompInkLayer(surface.Handle, x, y, w, h);
+    }
+
+    /// <summary>当前墨迹层是不是 DComp 后端（原生 P/Invoke 版与宿主托管版都算）。</summary>
+    private bool IsDCompLayer => _layer switch
+    {
+        NativeLayer layer => layer.IsDComp,
+        DCompInkLayer => true,
+        _ => false,
+    };
 
     /// <summary>自检：推一条正弦测试笔画，2.5 秒后自动退出（用于验证 DComp 画没画出来）。</summary>
     private void RunSelfTest()
@@ -1829,21 +1853,20 @@ public partial class MainWindow : Window
 
         string backend = _layer?.BackendName ?? "尚未初始化";
 
-        string dcomp;
-        if (_layer is NativeLayer nl && nl.IsDComp)
-            dcomp = "DComp：启用成功";
-        else
-            dcomp = "DComp：未启用" + (string.IsNullOrEmpty(_backendReason) ? "" : $"（{_backendReason}）");
+        string dcomp = IsDCompLayer
+            ? "DComp：启用成功"
+            : "DComp：未启用" + (string.IsNullOrEmpty(_backendReason) ? "" : $"（{_backendReason}）");
 
-        string gpu;
-        if (_layer is not NativeLayer gpuLayer)
-            gpu = "GPU：—";
-        else if (!gpuLayer.IsDComp)
-            gpu = "GPU：否（GDI+ CPU 软件绘制）";
-        else if (gpuLayer.IsHardwareGpu)
-            gpu = "GPU：是（纯 GPU：硬件 D3D11 + D2D）";
-        else
-            gpu = "GPU：否（WARP 软件光栅）";
+        string gpu = _layer switch
+        {
+            NativeLayer { IsDComp: false } => "GPU：否（GDI+ CPU 软件绘制）",
+            NativeLayer { IsHardwareGpu: true } => "GPU：是（纯 GPU：硬件 D3D11 + D2D）",
+            NativeLayer => "GPU：否（WARP 软件光栅）",
+            GdiInkLayer => "GPU：否（GDI+ CPU 软件绘制）",
+            DCompInkLayer { IsHardwareGpu: true } => "GPU：是（纯 GPU：硬件 D3D11 + D2D）",
+            DCompInkLayer => "GPU：否（WARP 软件光栅）",
+            _ => "GPU：—",
+        };
 
         string touch = _touchRawOk
             ? $"触摸 RawInput：已启用（HID 设备 {_touchDeviceCount}）"

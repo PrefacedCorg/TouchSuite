@@ -53,6 +53,25 @@ internal sealed class InkStroke
     /// <summary>线擦的"待删除"标记：拖动经过时先半透明显示，抬手才真正删除。</summary>
     public bool PendingErase { get; set; }
 
+    /// <summary>
+    /// 实时收锋的最后一帧有效笔宽（渲染线程写，抬笔固化用），只覆盖点数组的尾部窗口。
+    /// <para>null = 这一帧没有收锋（或者这笔画已经固化完）。有了它，抬笔时只需要把这批宽度写回
+    /// <see cref="Points"/>，形状和屏幕上最后一帧完全一致 —— 不会再"抬起后尾巴闪一下"。</para>
+    /// </summary>
+    public float[]? LiveWidths { get; set; }
+
+    /// <summary><see cref="LiveWidths"/> 对应的起始点索引；-1 = 没有缓存。</summary>
+    public int LiveFrom { get; set; } = -1;
+
+    /// <summary>
+    /// 上一帧的收锋长度（Inkeys 3 的防抖：同一个输入间期内收锋长度只能缩短不能变长）。
+    /// 否则渲染节拍和采样节拍不同步，笔尖会每帧"呼吸"。
+    /// </summary>
+    public float LiveEffective { get; set; }
+
+    /// <summary><see cref="LiveEffective"/> 对应的是哪一次输入（末点时间戳），换输入才允许重新变长。</summary>
+    public long LiveInputTicks { get; set; }
+
     public InkSample Last => Points[^1];
 }
 
@@ -121,6 +140,21 @@ internal interface IInkLayer : IDisposable
     void Redo();
     void Clear();
     void Resize(int width, int height);
+}
+
+/// <summary>
+/// 墨迹承载窗口的抽象：一个永不接收输入的纯 Win32 全屏窗口，DComp / ULW 的输出挂在它上面。
+/// <para>两种实现用的是同一份源码：原生核心（AOT）里的 NativeSurface，以及宿主内托管的
+/// <see cref="InkSurfaceWindow"/>（没有原生核心时用它，画布照常能画）。</para>
+/// </summary>
+internal interface IInkSurface : IDisposable
+{
+    IntPtr Handle { get; }
+    int X { get; }
+    int Y { get; }
+    int Width { get; }
+    int Height { get; }
+    void SetVisible(bool visible);
 }
 
 /// <summary>把命令排队交给渲染线程的公共底座。</summary>

@@ -281,7 +281,7 @@ internal static class NativeCanvas
 }
 
 /// <summary>原生全屏墨迹表面（纯 Win32 窗口，承载 DComp/ULW 输出）。</summary>
-internal sealed class NativeSurface : IDisposable
+internal sealed class NativeSurface : IInkSurface
 {
     private IntPtr _surface;
 
