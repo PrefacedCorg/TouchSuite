@@ -363,15 +363,28 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # 先单独发布 AOT 画布核心（宿主只加载它，不参与 AOT）
+      - name: Publish AOT canvas core
+        run: >
+          dotnet publish src/TouchSuite.Ink.Core/TouchSuite.Ink.Core.csproj -c Release -r win-x64
+          -p:PublishAot=true -p:NativeLib=Shared
+
       - name: Publish（自包含单文件 win-x64）
         run: >
-          dotnet publish src/TouchSuite.Ink/TouchSuite.Ink.csproj -c Release -r win-x64
+          dotnet publish src/TouchSuite.Ink/TouchSuite.Ink.csproj -c Release -f net10.0-windows -r win-x64
           --self-contained true
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:PublishInkAotCore=false
           -p:DebugType=none
           -p:Version=${{ needs.prepare.outputs.version }}
           -o publish/ink
+
+      - name: 校验 AOT 画布核心已随包发布
+        shell: pwsh
+        run: |
+          $dll = 'publish/ink/TouchSuite.Ink.Core.dll'
+          if (-not (Test-Path $dll)) { throw "发布包里缺少 AOT 画布核心：$dll" }
 
       - name: Zip
         shell: pwsh

@@ -10,6 +10,7 @@ on:
       - 'src/TouchSuite.HidDump/**'
       - 'src/TouchSuite.HidTouchBridge/**'
       - 'src/TouchSuite.Ink/**'
+      - 'src/TouchSuite.Ink.Core/**'
       - 'android/**'
       - '.github/workflows/build.yml'
   pull_request:
@@ -21,6 +22,7 @@ on:
       - 'src/TouchSuite.HidDump/**'
       - 'src/TouchSuite.HidTouchBridge/**'
       - 'src/TouchSuite.Ink/**'
+      - 'src/TouchSuite.Ink.Core/**'
       - 'android/**'
       - '.github/workflows/build.yml'
 
@@ -62,6 +64,7 @@ jobs:
               - 'src/TouchSuite.HidTouchBridge/**'
             ink:
               - 'src/TouchSuite.Ink/**'
+              - 'src/TouchSuite.Ink.Core/**'
             android:
               - 'android/**'
 
@@ -209,10 +212,27 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # AOT 画布核心先发布（不要在 MSBuild 里嵌套 dotnet publish，容易和外面的构建抢 obj 锁）。
+      # windows-latest 自带 VS 的 C++ 工具链，NativeAOT 可以直接链接。
+      - name: Publish AOT canvas core
+        run: >
+          dotnet publish src/TouchSuite.Ink.Core/TouchSuite.Ink.Core.csproj -c Release -r win-x64
+          -p:PublishAot=true -p:NativeLib=Shared
+
+      # 宿主构建时 csproj 会把上面那份原生核心复制到输出目录（构建后不再重复 AOT）
       - name: Restore & Build
         run: |
           dotnet restore src/TouchSuite.Ink/TouchSuite.Ink.csproj
-          dotnet build src/TouchSuite.Ink/TouchSuite.Ink.csproj -c Release --no-restore
+          dotnet build src/TouchSuite.Ink/TouchSuite.Ink.csproj -c Release --no-restore -p:PublishInkAotCore=false
+
+      - name: 校验 AOT 画布核心
+        shell: pwsh
+        run: |
+          $dll = 'src/TouchSuite.Ink.Core/bin/Release/net10.0-windows/win-x64/publish/TouchSuite.Ink.Core.dll'
+          if (-not (Test-Path $dll)) { throw "AOT 画布核心未生成：$dll" }
+          # 宿主加载的是 exe 同目录那份，构建后由 csproj 复制过去
+          $hostDll = 'src/TouchSuite.Ink/bin/Release/net10.0-windows/TouchSuite.Ink.Core.dll'
+          if (-not (Test-Path $hostDll)) { throw "AOT 画布核心未复制到宿主输出：$hostDll" }
 
       - name: Upload build output
         uses: actions/upload-artifact@v4
