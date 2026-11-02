@@ -122,6 +122,9 @@ internal sealed class DCompInkLayer : InkLayerBase
     private readonly List<InkSample> _pendingPts = new();
     private RectI _predictBounds = RectI.Empty;
 
+    /// <summary>预测段的实时收锋宽度（与 <see cref="_predictPts"/> 对齐；null = 用预测点自带的宽度）。</summary>
+    private float[]? _predictWidths;
+
     public DCompInkLayer(IntPtr hwnd, int originX, int originY, int width, int height)
     {
         _hwnd = hwnd;
@@ -526,8 +529,10 @@ internal sealed class DCompInkLayer : InkLayerBase
                         }
                     }
 
-                    // 收锋：抬笔时一次性改末段宽度（书写过程中宽度恒定，不会出现凹点）
-                    ApplyTaper(done, liftAge);
+                    // 收锋：优先用最后一帧渲染出来的有效宽度（形状与屏幕上看到的一模一样，
+                    // 不会因为"抬笔时刻重算"而跳一下）；没有缓存才退回抬笔一次性收锋。
+                    if (!SolidifyLiveTaper(done))
+                        ApplyTaper(done, liftAge);
 
                     // 抬笔这一帧把**整条笔画**重画一遍：末端补齐 + 收锋 + 撤掉预测尾巴之后的最终形态
                     // 必须一次提交完。只标尾部的话，收锋那几像素要等下一次有脏区时才被重画，
@@ -945,6 +950,7 @@ internal sealed class DCompInkLayer : InkLayerBase
         _predictActive = false;
         _predictBounds = RectI.Empty;
         _predictPts.Clear();
+        _predictWidths = null;
     }
 
     private static float DistanceToPolyline(InkStroke st, float x, float y)
@@ -977,6 +983,10 @@ internal sealed class DCompInkLayer : InkLayerBase
 
     private void Present()
     {
+        // 湿墨每帧都要重算笔尖：收锋会随新输入前移、随停手收缩，不重算的话
+        // 屏幕上看到的是"写时满宽、抬手才收细"，形状对不上。
+        UpdateLiveTaper();
+
         if (_dirty.IsEmpty || _surface == IntPtr.Zero || _device is null)
             return;
 
@@ -1168,11 +1178,16 @@ internal sealed class DCompInkLayer : InkLayerBase
                 if (predictBrush != IntPtr.Zero)
                 {
                     var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
+                    var fillEllipse = Vtbl.Slot<Vtbl.FillEllipse>(renderTarget, Gfx.SlotRtFillEllipse);
+                    float[]? pw = _predictWidths;
                     for (int i = 0; i + 1 < _predictPts.Count; i++)
                     {
                         InkSample p0 = _predictPts[i], p1 = _predictPts[i + 1];
-                        StrokeSegment(drawLine, renderTarget, predictBrush,
-                            p0.X, p0.Y, p1.X, p1.Y, p0.Width, p1.Width, update, _strokeStyle);
+                        // 预测段接在湿墨末端，用同一套实时收锋的宽度才不会有细→粗的喇叭口。
+                        float w0 = pw is not null && i < pw.Length ? pw[i] : p0.Width;
+                        float w1 = pw is not null && i + 1 < pw.Length ? pw[i + 1] : p1.Width;
+                        StrokeSegment(drawLine, fillEllipse, renderTarget, predictBrush,
+                            p0.X, p0.Y, p1.X, p1.Y, w0, w1, update, _strokeStyle);
                     }
                 }
             }
@@ -1213,6 +1228,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             return;
 
         var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
+        var fillEllipse = Vtbl.Slot<Vtbl.FillEllipse>(renderTarget, Gfx.SlotRtFillEllipse);
 
         if (n == 1)
         {
@@ -1221,18 +1237,27 @@ internal sealed class DCompInkLayer : InkLayerBase
             return;
         }
 
+        // 湿墨末端走实时收锋：用这一帧算出来的有效宽度，而不是点上的原始宽度。
+        float[]? live = st.LiveWidths;
+        int liveFrom = st.LiveFrom;
+
         // 采样点本身已经是平滑的（模型输出间隔 240Hz，约 2~3px 一段），直接连折线即可：
         // 圆头圆角的 style 保证段与段之间不会有缺口。
         for (int i = 0; i < n - 1; i++)
         {
-            StrokeSegment(drawLine, renderTarget, brush,
+            StrokeSegment(drawLine, fillEllipse, renderTarget, brush,
                 pts[i].X, pts[i].Y, pts[i + 1].X, pts[i + 1].Y,
-                WidthAt(pts, i), WidthAt(pts, i + 1), region, style);
+                WidthAt(pts, live, liveFrom, i), WidthAt(pts, live, liveFrom, i + 1), region, style);
         }
     }
 
-    /// <summary>第 i 个采样实际使用的笔宽。</summary>
-    private static float WidthAt(List<InkSample> pts, int i) => pts[i].Width;
+    /// <summary>第 i 个采样实际使用的笔宽（实时收锋值优先，否则用点上固化的宽度）。</summary>
+    private static float WidthAt(List<InkSample> pts, float[]? live, int from, int i)
+    {
+        if (live is not null && from >= 0 && i >= from && i - from < live.Length)
+            return live[i - from];
+        return pts[i].Width;
+    }
 
     /// <summary>
     /// 把一笔按圆外连续段切开。圆内的采样点以及跨圆边界的插值点被丢掉，
@@ -1399,16 +1424,192 @@ internal sealed class DCompInkLayer : InkLayerBase
         return MathF.Sqrt(dx * dx + dy * dy);
     }
 
+    // ================= 实时收锋（湿墨笔尖） =================
+
+    /// <summary>
+    /// 每帧给"还在写的笔画"算一遍末段有效笔宽（照抄 Inkeys 3 的 <c>ApplyLiveTipTaper</c>）。
+    ///
+    /// <para><b>为什么必须实时</b>：只在抬笔时收锋的话，书写中末端是个满宽圆头，抬手那一帧才变成
+    /// 锥形 —— 屏幕上看到的和最后留下的对不上，就是"抬完墨尾巴闪几下"。实时收锋让书写中的形状
+    /// 就是最终形状，抬笔只把这一帧的宽度固化成点数据（零跳变）。</para>
+    ///
+    /// <para><b>预测段一起算</b>：预测点用真实末点的原始笔宽做基准，收锋系数沿同一条弧长曲线连续
+    /// 施加，所以"真实段 → 预测段"不会出现细→粗的喇叭口。预测段自带那套 taper
+    /// （<see cref="StrokeModeler.BuildPrediction"/> 里，GDI 回退后端还在用）在这里被统一覆盖。</para>
+    /// </summary>
+    private void UpdateLiveTaper()
+    {
+        _predictWidths = null;
+        foreach (InkStroke st in _active.Values)
+        {
+            List<InkSample>? predict = ReferenceEquals(_liveStroke, st) && _predictActive && _predictPts.Count >= 2
+                ? _predictPts
+                : null;
+
+            int oldFrom = st.LiveFrom;
+            int first = ComputeLiveTaper(st, predict, out float[]? widths, out float[]? predWidths);
+
+            // 新窗口 ∪ 旧窗口一起标脏：旧窗口里被收细的点离开窗口后必须恢复满宽，
+            // 否则会在笔迹中段永远留着一个细腰。
+            int markFrom = oldFrom >= 0 && first >= 0 ? Math.Min(oldFrom, first) : Math.Max(oldFrom, first);
+            if (markFrom >= 0)
+                MarkDirty(BoundsFrom(st, markFrom));
+
+            st.LiveWidths = widths;
+            st.LiveFrom = first;
+            if (ReferenceEquals(_liveStroke, st))
+                _predictWidths = predWidths;
+        }
+    }
+
+    /// <summary>
+    /// 算一次实时收锋。返回窗口起点（点数组里的索引），-1 = 这一帧不收锋。
+    /// <para>窗口按<b>时间</b>取（末点往回 <see cref="LiveTailSeconds"/> 秒），所以窗口弧长 = 速度 × 时间，
+    /// 快写尾巴长、慢写尾巴短；停手后窗口按 age 衰减，超过时间窗就退回圆头。</para>
+    /// </summary>
+    private static int ComputeLiveTaper(InkStroke st, List<InkSample>? predict,
+        out float[]? widths, out float[]? predictWidths)
+    {
+        widths = null;
+        predictWidths = null;
+
+        List<InkSample> pts = st.Points;
+        int n = pts.Count;
+        // 合成/几何样本（Ticks=0）没有速度信息，收锋会变成一条乱锥，直接跳过。
+        if (n < 2 || pts[0].Ticks == 0 || !InkSettings.Taper)
+            return -1;
+
+        // ① 时间窗：从末点往回 LiveTailSeconds
+        double endT = Seconds(pts[n - 1].Ticks);
+        double startT = endT - LiveTailSeconds;
+        int first = n - 1;
+        while (first > 0 && Seconds(pts[first - 1].Ticks) >= startT)
+            first--;
+
+        // ② 窗口弧长 + 参考半径（含预测段）
+        float windowLength = 0f;
+        float refRadius = pts[first].Width * 0.5f;
+        for (int i = first + 1; i < n; i++)
+        {
+            windowLength += Dist(pts[i - 1], pts[i]);
+            refRadius = MathF.Max(refRadius, pts[i].Width * 0.5f);
+        }
+
+        float baseWidth = pts[n - 1].Width;
+        float lx = pts[n - 1].X, ly = pts[n - 1].Y;
+        if (predict is not null)
+        {
+            refRadius = MathF.Max(refRadius, baseWidth * 0.5f);
+            foreach (InkSample p in predict)
+            {
+                windowLength += Distance(lx, ly, p.X, p.Y);
+                lx = p.X;
+                ly = p.Y;
+            }
+        }
+        if (windowLength <= 0.5f || refRadius <= 0.1f)
+            return -1;
+
+        // ③ 停手时间吃掉窗口：抬笔瞬间 age≈0 就是完整窗口，超过时间窗就完全不出尾巴
+        double age = SecondsSince(pts[n - 1].Ticks);
+        float effective = windowLength * (1f - SmoothStep01((float)(age / LiveTailSeconds)));
+
+        // Inkeys 3 的防抖：同一个输入间期内收锋长度只能缩短不能变长。
+        // 渲染节拍(8ms)和采样节拍(8.3ms)不同步，不锁的话笔尖每帧伸缩，肉眼就是"呼吸"。
+        long lastTicks = pts[n - 1].Ticks;
+        if (st.LiveInputTicks == lastTicks && st.LiveEffective > 0f && effective > st.LiveEffective)
+            effective = st.LiveEffective;
+        st.LiveInputTicks = lastTicks;
+        st.LiveEffective = effective;
+
+        if (effective <= 0.5f)
+            return -1;
+
+        float tipScale = 1f - 0.7f * SmoothStep01(effective / (4f * refRadius));
+        float taperStart = windowLength - effective;
+
+        // ④ 沿弧长施加：收锋区之前不动，真实点之后无缝接到预测点
+        int count = n - first;
+        float[] w = new float[count];
+        float arc = 0f;
+        for (int i = first + 1; i < n; i++)
+        {
+            arc += Dist(pts[i - 1], pts[i]);
+            w[i - first] = pts[i].Width * TaperFactor(arc, taperStart, effective, tipScale);
+        }
+        w[0] = pts[first].Width;      // 窗口起点保持满宽，和窗口外的点衔接
+        widths = w;
+
+        if (predict is not null)
+        {
+            float[] pw = new float[predict.Count];
+            lx = pts[n - 1].X;
+            ly = pts[n - 1].Y;
+            for (int j = 0; j < predict.Count; j++)
+            {
+                arc += Distance(lx, ly, predict[j].X, predict[j].Y);
+                pw[j] = baseWidth * TaperFactor(arc, taperStart, effective, tipScale);
+                lx = predict[j].X;
+                ly = predict[j].Y;
+            }
+            predictWidths = pw;
+        }
+
+        return first;
+    }
+
+    /// <summary>某个弧长位置的收锋系数（1 = 原始笔宽，<see cref="TaperTipScaleMax"/> = 最细的笔尖）。</summary>
+    private static float TaperFactor(float arc, float taperStart, float effective, float tipScale)
+    {
+        if (arc <= taperStart)
+            return 1f;
+        float progress = Math.Clamp((arc - taperStart) / effective, 0f, 1f);
+        return 1f + (tipScale - 1f) * SmoothStep01(progress);
+    }
+
+    /// <summary>从某个采样到末尾的包围盒（实时收锋窗口的重画范围）。</summary>
+    private static RectI BoundsFrom(InkStroke st, int from)
+    {
+        List<InkSample> pts = st.Points;
+        RectI r = RectI.Empty;
+        for (int i = Math.Max(0, from); i < pts.Count; i++)
+            r = RectI.Union(r, pts[i].BoundsAt());
+        return r;
+    }
+
+    /// <summary>
+    /// 抬笔固化：把最后一帧渲染用的有效笔宽写回点数据，形状原样留下，不再按抬笔时刻重算收锋。
+    /// <para>返回 false = 没有缓存（刚按下就抬起、或合成样本），调用方退回 <see cref="ApplyTaper"/>。</para>
+    /// </summary>
+    private static bool SolidifyLiveTaper(InkStroke st)
+    {
+        if (st.LiveWidths is not { Length: > 0 } live || st.LiveFrom < 0)
+            return false;
+
+        List<InkSample> pts = st.Points;
+        int from = st.LiveFrom;
+        for (int i = from; i < pts.Count; i++)
+        {
+            // 缓存之后又追加的点（弹簧追平）沿用末端宽度，保持笔尖形状。
+            float w = i - from < live.Length ? live[i - from] : live[^1];
+            pts[i] = pts[i] with { Width = w };
+        }
+
+        st.LiveWidths = null;
+        st.LiveFrom = -1;
+        st.LiveEffective = 0f;
+        st.LiveInputTicks = 0;
+        return true;
+    }
+
     /// <summary>
     /// 抬笔收锋：照抄 Inkeys 3 的 <c>ApplyLiveTipTaper</c>。
     ///
     /// <para>① 用<b>时间</b>定窗口：从末点往回取最后 <see cref="LiveTailSeconds"/> 秒那段，
     /// 于是窗口弧长 = 速度 × 时间窗（写快尾巴长、写慢尾巴短）。
-    /// ② 时间窗里如果全是原地不动的采样（停笔后再抬），按弧长往前扩到至少一小段收锋距离，
-    /// 保证末端始终收成锥形，不会留下一个满宽的圆头（那就是"抬手大圆点"）。
-    /// ③ <paramref name="ageSeconds"/> = 抬笔时刻距最后一次输入的时间，停笔越久尾巴越短，
-    /// 但不会短于上面那段保底距离。
-    /// ④ 尖端比例 = 1 - 0.7 × smoothstep(窗口弧长 / (4 × 笔半径))：短尾巴只轻微收，长尾巴收到 30%。</para>
+    /// ② <paramref name="ageSeconds"/> = 抬笔时刻距最后一次输入的时间，停笔越久尾巴越短，
+    /// 超过时间窗就完全不出尾巴（圆头收笔，Inkeys 3 就是这样）。
+    /// ③ 尖端比例 = 1 - 0.7 × smoothstep(窗口弧长 / (4 × 笔半径))：短尾巴只轻微收，长尾巴收到 30%。</para>
     ///
     /// <para>必须在抬笔时一次性改宽度并重画（不能每帧按"距笔尖第几个点"重算，那样离开重画窗口的
     /// 点不会被更新，宽度序列里会留下凹点）。</para>
@@ -1446,38 +1647,18 @@ internal sealed class DCompInkLayer : InkLayerBase
         // 没有时间戳（合成/测试样本）：给一个中性窗口，避免退化成"完全不收锋"
         if (!hasTime)
             windowLength = MathF.Max(pts[n - 1].Width * 4f, 14f);
-        if (refRadius <= 0.1f)
+        if (windowLength <= 0.5f || refRadius <= 0.1f)
             return;
 
-        // ②' 停笔再抬：时间窗里可能全是"原地不动"的采样（弧长≈0），按时间窗根本不收锋。
-        // 那样末端会保留一个满宽的圆头 —— 看起来就是墨迹末尾凭空多出一个大圆点。
-        // 所以再按弧长往前扩窗口，至少保证留出一小段收锋距离。
-        // 收锋距离至少要有 6 倍笔半径：粗笔时如果只留十几像素（原来上限 16），
-        // 尖端比例几乎收不下去，末端就会留下一个明显的圆点。粗笔最多留 64px。
-        float minWindow = Math.Clamp(refRadius * 6f, 6f, 64f);
-        int extend = first;
-        while (extend > 0 && windowLength < minWindow)
-        {
-            extend--;
-            windowLength += Dist(pts[extend], pts[extend + 1]);
-            refRadius = MathF.Max(refRadius, pts[extend].Width * 0.5f);
-            first = extend;
-        }
-        if (windowLength <= 0.5f)
-            return;
-
-        // ③ 停笔时间吃掉窗口：抬笔那一刻 age≈0 就是完整窗口。
-        // 但不能缩到 0 —— 缩到 0 就等于退回"满宽圆头"，仍会留下大圆点；
-        // 保留 minWindow 这段空间收锋，停笔抬起的末端也始终是锥形。
+        // ② 停笔时间吃掉窗口：抬笔那一刻 age≈0 就是完整窗口
         double age = Math.Clamp(ageSeconds, 0.0, LiveTailSeconds);
         float effective = windowLength * (1f - SmoothStep01((float)(age / LiveTailSeconds)));
-        effective = MathF.Max(effective, MathF.Min(windowLength, minWindow));
         if (effective <= 0.5f)
             return;
 
         float tipScale = 1f - 0.7f * SmoothStep01(effective / (4f * refRadius));
 
-        // ④ 沿弧长施加：收锋区之前不动
+        // ③ 沿弧长施加：收锋区之前不动
         float taperStart = windowLength - effective;
         float arc = 0f;
         for (int i = first + 1; i < n; i++)
@@ -1519,16 +1700,30 @@ internal sealed class DCompInkLayer : InkLayerBase
     }
 
     /// <summary>
-    /// 画一段直线（两端笔宽 wa/wb）。宽度按段内插值，每 ≈0.6px 的宽度变化拆一条 ——
-    /// 等宽时（手指书写）整段只发一条 DrawLine。
+    /// 画一段直线（两端笔宽 wa/wb）。
+    ///
+    /// <para>等宽段：一条圆头线即可（相邻段的圆头互相补位，拐角不缺口）。</para>
+    ///
+    /// <para>变宽段（收锋尾巴、接触尺寸模式）不能再用圆头：每条子线宽度恒定，宽子线的圆头端
+    /// 会盖住窄子线，台阶全是半圆弧 —— 一条收锋尾巴看起来就是"一堆圆堆出来的"。
+    /// 改用<b>平头</b>子线拼成连续楔形：子线共享端点，宽度阶差 ≤0.6px，
+    /// 楔形的两条边在抗锯齿下就是平滑渐变；末端补一个半径 = 末端半宽的小圆 ——
+    /// 笔画中间它恰好被下一段的圆头盖掉（同半径），笔画末尾它就是圆笔尖。</para>
     /// </summary>
-    private static void StrokeSegment(Vtbl.DrawLine drawLine, IntPtr rt, IntPtr brush,
+    private static void StrokeSegment(Vtbl.DrawLine drawLine, Vtbl.FillEllipse fillEllipse, IntPtr rt, IntPtr brush,
         float ax, float ay, float bx, float by, float wa, float wb, RectI region, IntPtr style)
     {
         if (!BoxTouches(ax, ay, bx, by, MathF.Max(wa, wb), region))
             return;
 
-        int steps = Math.Clamp((int)MathF.Ceiling(MathF.Abs(wb - wa) / 0.6f), 1, 8);
+        if (MathF.Abs(wb - wa) <= 0.6f)
+        {
+            drawLine(rt, Vtbl.PackPoint(ax, ay), Vtbl.PackPoint(bx, by), brush,
+                MathF.Max(0.35f, (wa + wb) * 0.5f), style);
+            return;
+        }
+
+        int steps = Math.Clamp((int)MathF.Ceiling(MathF.Abs(wb - wa) / 0.6f), 2, 24);
         float px = ax, py = ay, pw = wa;
         for (int k = 1; k <= steps; k++)
         {
@@ -1537,10 +1732,17 @@ internal sealed class DCompInkLayer : InkLayerBase
             float ny = ay + (by - ay) * u;
             float nw = wa + (wb - wa) * u;
             drawLine(rt, Vtbl.PackPoint(px, py), Vtbl.PackPoint(nx, ny), brush,
-                MathF.Max(0.35f, (pw + nw) * 0.5f), style);
+                MathF.Max(0.35f, (pw + nw) * 0.5f), IntPtr.Zero);
             px = nx;
             py = ny;
             pw = nw;
+        }
+
+        float r = wb * 0.5f;
+        if (r >= 0.2f)
+        {
+            var tip = new Gfx.D2D1_ELLIPSE(bx, by, r, r);
+            fillEllipse(rt, ref tip, brush);
         }
     }
 
