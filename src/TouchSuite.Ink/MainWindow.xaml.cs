@@ -156,10 +156,22 @@ public partial class MainWindow : Window
     private const int MaxSnapEndpoints = 256;
 
     /// <summary>几何网格间距（屏幕物理像素）：拖动生成图形时，靠近交点的起止点会被吸过去。</summary>
-    private const double ShapeGridStepPx = 48.0;
+    private const double ShapeGridStepPx = 24.0;
 
     /// <summary>网格磁吸半径：只有离交点这么近才对齐，其余位置保留手指原样，画起来才不顺拐。</summary>
-    private const double ShapeSnapRadiusPx = 14.0;
+    private const double ShapeSnapRadiusPx = 8.0;
+
+    /// <summary>要连续停手这么久，才认为用户是在"定点"，此时才允许吸附。</summary>
+    private const long ShapeSnapHoldMs = 300;
+
+    /// <summary>这 300ms 内的移动范围（包围盒边长）不超过这么多像素才算停手。</summary>
+    private const double ShapeSnapHoldRangePx = 8.0;
+
+    /// <summary>几何拖动轨迹（每根手指一份），用来判断"最近 300ms 是不是基本没动"。</summary>
+    private readonly Dictionary<int, List<(long Ticks, Point P)>> _shapeMoves = new();
+
+    /// <summary>边长标签的复用池（拖动时每帧更新文字与位置，不反复创建控件）。</summary>
+    private readonly List<Border> _shapeLabelPool = new();
 
     public MainWindow()
     {
@@ -1100,6 +1112,7 @@ public partial class MainWindow : Window
             _shapeAnchors[pointerId] = anchor;
             _strokeOfPointer[pointerId] = 0;
             _lastPointOf[pointerId] = screenPx;
+            _shapeMoves[pointerId] = new List<(long, Point)> { (Stopwatch.GetTimestamp(), screenPx) };
             // 同一个触点号可能被复用：先清掉上次残留的预览（如果有）。
             _layer.ShapePreviewCancel(pointerId);
             return;
@@ -1194,6 +1207,7 @@ public partial class MainWindow : Window
         if (_shapeAnchors.TryGetValue(pointerId, out Point shapeAnchor))
         {
             _lastPointOf[pointerId] = screenPx;
+            TrackShapeMove(pointerId, screenPx);
             UpdateShapePreview(pointerId, shapeAnchor, screenPx);
             return;
         }
@@ -1257,9 +1271,14 @@ public partial class MainWindow : Window
             Point shapeEnd = _lastPointOf.TryGetValue(pointerId, out Point shapeLast) ? shapeLast : shapeAnchor;
             _strokeOfPointer.Remove(pointerId);
             _lastPointOf.Remove(pointerId);
+            // 只有停手够久才吸附（和拖动中的预览保持同一套判定），甩手划过去不会被格子拽走。
+            bool snap = ShapeEndpointStill(pointerId);
+            Point a = snap ? SnapPoint(shapeAnchor) : shapeAnchor;
+            Point b = snap ? SnapPoint(shapeEnd) : shapeEnd;
+            _shapeMoves.Remove(pointerId);
+            HideShapeLabels();
             // 先提交正式笔迹、再撤预览：反过来会有一帧既没有预览也没有笔迹，看起来就是"闪一下"。
-            // 拖动中预览跟随手指原样；吸附只在抬手这一刻生效（"抬手再固定"）。
-            DrawShapeDrag(SnapPoint(shapeAnchor), SnapPoint(shapeEnd), _vm.ShapeTool);
+            DrawShapeDrag(a, b, _vm.ShapeTool);
             RemoveShapePreview(pointerId);
             return;
         }
@@ -1581,8 +1600,12 @@ public partial class MainWindow : Window
     /// </summary>
     private void UpdateShapePreview(int pointerId, Point anchorPx, Point endPx)
     {
-        // 预览就按吸附后的点画：拖动过程中能直接看到"对齐到网格"的最终形状。
-        List<ShapePath> paths = ShapeBuilder.Build(_vm.ShapeTool, SnapPoint(anchorPx), SnapPoint(endPx));
+        // 停手 300ms 才吸附；拖动过程中按手指原样，避免"每挪一下都被格子拽走"。
+        bool snap = ShapeEndpointStill(pointerId);
+        Point a = snap ? SnapPoint(anchorPx) : anchorPx;
+        Point b = snap ? SnapPoint(endPx) : endPx;
+        List<ShapePath> paths = ShapeBuilder.Build(_vm.ShapeTool, a, b);
+        UpdateShapeLabels(paths);
         if (paths.Count == 0)
         {
             _layer?.ShapePreviewCancel(pointerId);
@@ -1599,6 +1622,141 @@ public partial class MainWindow : Window
             return;
         }
         _layer?.ShapePreview(pointerId, samples);
+    }
+
+    /// <summary>记一笔拖动轨迹并清掉 300ms 以前的部分。</summary>
+    private void TrackShapeMove(int pointerId, Point p)
+    {
+        if (!_shapeMoves.TryGetValue(pointerId, out List<(long Ticks, Point P)>? trail))
+            _shapeMoves[pointerId] = trail = new List<(long, Point)>();
+
+        long now = Stopwatch.GetTimestamp();
+        trail.Add((now, p));
+        long cutoff = now - MsToTicks(ShapeSnapHoldMs);
+        int drop = 0;
+        while (drop < trail.Count - 1 && trail[drop].Ticks < cutoff)
+            drop++;
+        if (drop > 0)
+            trail.RemoveRange(0, drop);
+    }
+
+    /// <summary>
+    /// 最近 300ms 基本没动才算"停手"：停手期间才允许吸附到网格交点。
+    /// 停手后没有新的 PointerMove，轨迹会停在旧时间点上，所以按"距最后一次移动的时间"判定。
+    /// </summary>
+    private bool ShapeEndpointStill(int pointerId)
+    {
+        if (!_shapeMoves.TryGetValue(pointerId, out List<(long Ticks, Point P)>? trail) || trail.Count == 0)
+            return false;
+
+        long now = Stopwatch.GetTimestamp();
+        if (now - trail[^1].Ticks >= MsToTicks(ShapeSnapHoldMs))
+            return true;
+
+        double minX = double.MaxValue, minY = double.MaxValue;
+        double maxX = double.MinValue, maxY = double.MinValue;
+        foreach ((long _, Point pt) in trail)
+        {
+            minX = Math.Min(minX, pt.X); maxX = Math.Max(maxX, pt.X);
+            minY = Math.Min(minY, pt.Y); maxY = Math.Max(maxY, pt.Y);
+        }
+        return Math.Max(maxX - minX, maxY - minY) <= ShapeSnapHoldRangePx;
+    }
+
+    private static long MsToTicks(double ms) => (long)(ms * Stopwatch.Frequency / 1000.0);
+
+    /// <summary>直角直线图形才有"每边长度"可言；曲线和立体图形不标。</summary>
+    private static bool HasEdgeLabels(ShapeToolKind kind) => kind is
+        ShapeToolKind.Line or ShapeToolKind.DashedLine or ShapeToolKind.DashDotLine or ShapeToolKind.Arrow or
+        ShapeToolKind.Rectangle or ShapeToolKind.Square or ShapeToolKind.Parallelogram or ShapeToolKind.Triangle;
+
+    /// <summary>把每条边的格子数画在边中点外侧；单位是网格边长。</summary>
+    private void UpdateShapeLabels(List<ShapePath> paths)
+    {
+        if (!HasEdgeLabels(_vm.ShapeTool) || paths.Count == 0)
+        {
+            HideShapeLabels();
+            return;
+        }
+
+        int used = 0;
+        foreach (ShapePath path in paths)
+        {
+            List<Point> pts = path.Points;
+            int sides = path.Closed ? pts.Count : pts.Count - 1;
+            if (sides < 1)
+                continue;
+
+            // 闭合图形的外法线用整条路径的中心点算。
+            double ccx = 0, ccy = 0;
+            foreach (Point q in pts) { ccx += q.X; ccy += q.Y; }
+            ccx /= pts.Count;
+            ccy /= pts.Count;
+
+            for (int i = 0; i < sides; i++)
+            {
+                Point p0 = pts[i], p1 = pts[(i + 1) % pts.Count];
+                double len = Math.Sqrt((p1.X - p0.X) * (p1.X - p0.X) + (p1.Y - p0.Y) * (p1.Y - p0.Y));
+                if (len < ShapeGridStepPx)
+                    continue;
+
+                double mx = (p0.X + p1.X) / 2, my = (p0.Y + p1.Y) / 2;
+                double nx = mx - ccx, ny = my - ccy;
+                double nlen = Math.Sqrt(nx * nx + ny * ny);
+                if (nlen > 0.5)
+                {
+                    mx += nx / nlen * 14.0;
+                    my += ny / nlen * 14.0;
+                }
+                else
+                {
+                    my -= 14.0;
+                }
+
+                string text = (len / ShapeGridStepPx).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+                PlaceShapeLabel(used++, mx, my, text);
+            }
+        }
+
+        for (int i = used; i < _shapeLabelPool.Count; i++)
+            _shapeLabelPool[i].Visibility = Visibility.Collapsed;
+        ShapeLabels.Visibility = used > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void PlaceShapeLabel(int index, double x, double y, string text)
+    {
+        while (_shapeLabelPool.Count <= index)
+        {
+            var chip = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(0xCC, 0x1B, 0x1B, 0x20)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(0x44, 0xFF, 0xFF, 0xFF)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(4),
+                Padding = new Thickness(4, 1, 4, 1),
+                Child = new TextBlock
+                {
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(Color.FromArgb(0xE6, 0xE6, 0xE8, 0xEE)),
+                },
+            };
+            ShapeLabels.Children.Add(chip);
+            _shapeLabelPool.Add(chip);
+        }
+
+        Border label = _shapeLabelPool[index];
+        ((TextBlock)label.Child).Text = text;
+        label.Visibility = Visibility.Visible;
+        label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Canvas.SetLeft(label, x - label.DesiredSize.Width / 2);
+        Canvas.SetTop(label, y - label.DesiredSize.Height / 2);
+    }
+
+    private void HideShapeLabels()
+    {
+        foreach (Border label in _shapeLabelPool)
+            label.Visibility = Visibility.Collapsed;
+        ShapeLabels.Visibility = Visibility.Collapsed;
     }
 
     private void RemoveShapePreview(int pointerId) => _layer?.ShapePreviewCancel(pointerId);
@@ -1788,6 +1946,8 @@ public partial class MainWindow : Window
 
         _vm.ShapeTool = kind;
         SetShapeGrid(kind != ShapeToolKind.None);
+        HideShapeLabels();
+        _shapeMoves.Clear();
         if (kind == ShapeToolKind.None)
         {
             ClearShapePreviews();
@@ -1805,7 +1965,7 @@ public partial class MainWindow : Window
         if (_layer is null)
             return;
 
-        List<ShapePath> paths = ShapeBuilder.Build(kind, SnapPoint(a), SnapPoint(b));
+        List<ShapePath> paths = ShapeBuilder.Build(kind, a, b);
         if (paths.Count == 0)
             return;
 
