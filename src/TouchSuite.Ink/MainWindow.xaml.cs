@@ -159,16 +159,13 @@ public partial class MainWindow : Window
     private const double ShapeGridStepPx = 24.0;
 
     /// <summary>网格磁吸半径：只有离交点这么近才对齐，其余位置保留手指原样，画起来才不顺拐。</summary>
-    private const double ShapeSnapRadiusPx = 8.0;
+    private const double ShapeSnapRadiusPx = 12.0;
 
-    /// <summary>要连续停手这么久，才认为用户是在"定点"，此时才允许吸附。</summary>
-    private const long ShapeSnapHoldMs = 300;
+    /// <summary>松手/停手超过这么久，才认为用户是在"定点"，此时才允许吸附。</summary>
+    private const long ShapeSnapHoldMs = 180;
 
-    /// <summary>这 300ms 内的移动范围（包围盒边长）不超过这么多像素才算停手。</summary>
-    private const double ShapeSnapHoldRangePx = 8.0;
-
-    /// <summary>几何拖动轨迹（每根手指一份），用来判断"最近 300ms 是不是基本没动"。</summary>
-    private readonly Dictionary<int, List<(long Ticks, Point P)>> _shapeMoves = new();
+    /// <summary>几何拖动每根手指最后一次移动的时刻：只要还在动就绝不吸附。</summary>
+    private readonly Dictionary<int, long> _shapeMoveTicks = new();
 
     /// <summary>边长标签的复用池（拖动时每帧更新文字与位置，不反复创建控件）。</summary>
     private readonly List<Border> _shapeLabelPool = new();
@@ -1112,7 +1109,7 @@ public partial class MainWindow : Window
             _shapeAnchors[pointerId] = anchor;
             _strokeOfPointer[pointerId] = 0;
             _lastPointOf[pointerId] = screenPx;
-            _shapeMoves[pointerId] = new List<(long, Point)> { (Stopwatch.GetTimestamp(), screenPx) };
+            TrackShapeMove(pointerId);
             // 同一个触点号可能被复用：先清掉上次残留的预览（如果有）。
             _layer.ShapePreviewCancel(pointerId);
             return;
@@ -1207,7 +1204,7 @@ public partial class MainWindow : Window
         if (_shapeAnchors.TryGetValue(pointerId, out Point shapeAnchor))
         {
             _lastPointOf[pointerId] = screenPx;
-            TrackShapeMove(pointerId, screenPx);
+            TrackShapeMove(pointerId);
             UpdateShapePreview(pointerId, shapeAnchor, screenPx);
             return;
         }
@@ -1275,7 +1272,7 @@ public partial class MainWindow : Window
             bool snap = ShapeEndpointStill(pointerId);
             Point a = snap ? SnapPoint(shapeAnchor) : shapeAnchor;
             Point b = snap ? SnapPoint(shapeEnd) : shapeEnd;
-            _shapeMoves.Remove(pointerId);
+            _shapeMoveTicks.Remove(pointerId);
             HideShapeLabels();
             // 先提交正式笔迹、再撤预览：反过来会有一帧既没有预览也没有笔迹，看起来就是"闪一下"。
             DrawShapeDrag(a, b, _vm.ShapeTool);
@@ -1624,43 +1621,18 @@ public partial class MainWindow : Window
         _layer?.ShapePreview(pointerId, samples);
     }
 
-    /// <summary>记一笔拖动轨迹并清掉 300ms 以前的部分。</summary>
-    private void TrackShapeMove(int pointerId, Point p)
-    {
-        if (!_shapeMoves.TryGetValue(pointerId, out List<(long Ticks, Point P)>? trail))
-            _shapeMoves[pointerId] = trail = new List<(long, Point)>();
-
-        long now = Stopwatch.GetTimestamp();
-        trail.Add((now, p));
-        long cutoff = now - MsToTicks(ShapeSnapHoldMs);
-        int drop = 0;
-        while (drop < trail.Count - 1 && trail[drop].Ticks < cutoff)
-            drop++;
-        if (drop > 0)
-            trail.RemoveRange(0, drop);
-    }
+    /// <summary>记下这根手指最后一次移动的时刻；只要还在移动，就不允许吸附。</summary>
+    private void TrackShapeMove(int pointerId) => _shapeMoveTicks[pointerId] = Stopwatch.GetTimestamp();
 
     /// <summary>
-    /// 最近 300ms 基本没动才算"停手"：停手期间才允许吸附到网格交点。
-    /// 停手后没有新的 PointerMove，轨迹会停在旧时间点上，所以按"距最后一次移动的时间"判定。
+    /// 停手超过 <see cref="ShapeSnapHoldMs"/> 才算"定点"，此时才允许吸附到网格交点。
+    /// 拖动过程中每来一个 PointerMove 都会刷新时刻，所以连续拖动（哪怕很慢）永远不会被吸走。
     /// </summary>
     private bool ShapeEndpointStill(int pointerId)
     {
-        if (!_shapeMoves.TryGetValue(pointerId, out List<(long Ticks, Point P)>? trail) || trail.Count == 0)
+        if (!_shapeMoveTicks.TryGetValue(pointerId, out long last))
             return false;
-
-        long now = Stopwatch.GetTimestamp();
-        if (now - trail[^1].Ticks >= MsToTicks(ShapeSnapHoldMs))
-            return true;
-
-        double minX = double.MaxValue, minY = double.MaxValue;
-        double maxX = double.MinValue, maxY = double.MinValue;
-        foreach ((long _, Point pt) in trail)
-        {
-            minX = Math.Min(minX, pt.X); maxX = Math.Max(maxX, pt.X);
-            minY = Math.Min(minY, pt.Y); maxY = Math.Max(maxY, pt.Y);
-        }
-        return Math.Max(maxX - minX, maxY - minY) <= ShapeSnapHoldRangePx;
+        return Stopwatch.GetTimestamp() - last >= MsToTicks(ShapeSnapHoldMs);
     }
 
     private static long MsToTicks(double ms) => (long)(ms * Stopwatch.Frequency / 1000.0);
@@ -1947,7 +1919,7 @@ public partial class MainWindow : Window
         _vm.ShapeTool = kind;
         SetShapeGrid(kind != ShapeToolKind.None);
         HideShapeLabels();
-        _shapeMoves.Clear();
+        _shapeMoveTicks.Clear();
         if (kind == ShapeToolKind.None)
         {
             ClearShapePreviews();
