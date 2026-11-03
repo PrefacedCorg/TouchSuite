@@ -31,6 +31,9 @@
          工具栏本身是不透明像素，所以仍然点得动。 -->
     <Border x:Name="InputSurface" Background="#01000000" />
 
+    <!-- 几何网格：只在几何工具下显示，纯视觉参考，不参与命中测试 -->
+    <Canvas x:Name="ShapeGrid" Visibility="Collapsed" IsHitTestVisible="False" />
+
     <!-- 橡皮光标：形状/尺寸跟着当前橡皮模式走；不参与命中测试 -->
     <Canvas x:Name="EraserCursorLayer" IsHitTestVisible="False">
       <Ellipse x:Name="EraserCursorCircle" Visibility="Collapsed"

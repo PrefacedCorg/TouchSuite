@@ -35,6 +35,9 @@ public partial class MainWindow : Window
     private double _widthScale = 2.5;
     private double _pressureInfluence;
 
+    /// <summary>XAML 加载完成前不算用户改粗细：初始化时滑块被 Minimum 强制改值会误写 settings.json。</summary>
+    private bool _uiReady;
+
     private int _eraserCursorPointer = -1;
 
     private readonly Dictionary<int, Point> _shapeAnchors = new();
@@ -152,6 +155,12 @@ public partial class MainWindow : Window
     private const double SnapRadiusPx = 14.0;
     private const int MaxSnapEndpoints = 256;
 
+    /// <summary>几何网格间距（屏幕物理像素）：拖动生成图形时，靠近交点的起止点会被吸过去。</summary>
+    private const double ShapeGridStepPx = 48.0;
+
+    /// <summary>网格磁吸半径：只有离交点这么近才对齐，其余位置保留手指原样，画起来才不顺拐。</summary>
+    private const double ShapeSnapRadiusPx = 14.0;
+
     public MainWindow()
     {
         InkSettings.Load();
@@ -161,6 +170,11 @@ public partial class MainWindow : Window
         _pressureInfluence = InkSettings.PressureInfluence;
         InitializeComponent();
         DataContext = _vm;
+        // 滑块加载时 Minimum=2 会把默认 Value=0 强制成 2 并触发 ValueChanged，
+        // 必须先关掉持久化，再按 settings.json 里的值复位，否则每次启动都会把粗细写回 2。
+        _uiReady = true;
+        _vm.StrokeWidth = InkSettings.Width;
+        WidthSlider.Value = _vm.StrokeWidth;
         _eraserAreaSize = InkSettings.EraserAreaSize;
         Loaded += OnLoaded;
         Closed += OnClosed;
@@ -685,7 +699,7 @@ public partial class MainWindow : Window
     /// </summary>
     private bool TryHandleSecondFinger(int id, Point p)
     {
-        if (_vm.ShapeTool != InkShapeKind.None || !_vm.GestureEnabled || _gestureCandidate)
+        if (_vm.ShapeTool != ShapeToolKind.None || !_vm.GestureEnabled || _gestureCandidate)
             return false;
         // 自动模式：只有恰好两指在场时才可能是手势；已经三指及以上就按多指书写。
         if (_vm.StrictGesture && _tracker is not null && _tracker.ActiveCount > 2)
@@ -1053,6 +1067,11 @@ public partial class MainWindow : Window
         _vm.Annotating = on;   // 两个 Toggle 由绑定跟着刷新
         InputSurface.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         _inkWindow?.SetVisible(on);
+        // 网格只在几何工具 + 批注模式下显示：切到鼠标模式时一起收起。
+        if (ShapeGrid is not null)
+            ShapeGrid.Visibility = on && _vm.ShapeTool != ShapeToolKind.None
+                ? Visibility.Visible
+                : Visibility.Collapsed;
 
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
         if (hwnd != IntPtr.Zero)
@@ -1073,7 +1092,7 @@ public partial class MainWindow : Window
         if (_layer is null || _strokeOfPointer.ContainsKey(pointerId))
             return;
 
-        if (_vm.ShapeTool != InkShapeKind.None)
+        if (_vm.ShapeTool != ShapeToolKind.None)
         {
             if (_shapeAnchors.ContainsKey(pointerId))
                 return;
@@ -1238,9 +1257,10 @@ public partial class MainWindow : Window
             Point shapeEnd = _lastPointOf.TryGetValue(pointerId, out Point shapeLast) ? shapeLast : shapeAnchor;
             _strokeOfPointer.Remove(pointerId);
             _lastPointOf.Remove(pointerId);
-            RemoveShapePreview(pointerId);
+            // 先提交正式笔迹、再撤预览：反过来会有一帧既没有预览也没有笔迹，看起来就是"闪一下"。
             // 拖动中预览跟随手指原样；吸附只在抬手这一刻生效（"抬手再固定"）。
             DrawShapeDrag(SnapPoint(shapeAnchor), SnapPoint(shapeEnd), _vm.ShapeTool);
+            RemoveShapePreview(pointerId);
             return;
         }
 
@@ -1407,6 +1427,18 @@ public partial class MainWindow : Window
 
     private Point SnapPoint(Point p)
     {
+        // 几何模式下只在靠近网格交点时才吸附：强制对齐会让每一笔都"顿一下"，手感很卡。
+        if (_vm.ShapeTool != ShapeToolKind.None)
+        {
+            Point grid = new(
+                Math.Round(p.X / ShapeGridStepPx) * ShapeGridStepPx,
+                Math.Round(p.Y / ShapeGridStepPx) * ShapeGridStepPx);
+            double dx = grid.X - p.X, dy = grid.Y - p.Y;
+            if (dx * dx + dy * dy <= ShapeSnapRadiusPx * ShapeSnapRadiusPx)
+                return grid;
+            return p;
+        }
+
         Point best = p;
         double bestDist = SnapRadiusPx * SnapRadiusPx;
         foreach (Point e in _snapEndpoints)
@@ -1420,6 +1452,36 @@ public partial class MainWindow : Window
             }
         }
         return best;
+    }
+
+    /// <summary>显示/隐藏几何网格（退出几何工具时收起）。</summary>
+    private void SetShapeGrid(bool visible)
+    {
+        if (ShapeGrid is null)
+            return;
+
+        if (!visible)
+        {
+            ShapeGrid.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (ShapeGrid.Children.Count == 0)
+        {
+            // 中性灰：浅色桌面和深色批注背景上都看得见。
+            var stroke = new SolidColorBrush(Color.FromArgb(0x30, 0x80, 0x80, 0x80));
+            for (double x = 0; x <= _layerW; x += ShapeGridStepPx)
+                ShapeGrid.Children.Add(new System.Windows.Shapes.Line
+                {
+                    X1 = x, Y1 = 0, X2 = x, Y2 = _layerH, Stroke = stroke, StrokeThickness = 1,
+                });
+            for (double y = 0; y <= _layerH; y += ShapeGridStepPx)
+                ShapeGrid.Children.Add(new System.Windows.Shapes.Line
+                {
+                    X1 = 0, Y1 = y, X2 = _layerW, Y2 = y, Stroke = stroke, StrokeThickness = 1,
+                });
+        }
+        ShapeGrid.Visibility = Visibility.Visible;
     }
 
     private void RememberRegularEndpoints(int pointerId)
@@ -1519,22 +1581,38 @@ public partial class MainWindow : Window
     /// </summary>
     private void UpdateShapePreview(int pointerId, Point anchorPx, Point endPx)
     {
-        List<Point> pts = BuildShapePoints(_vm.ShapeTool, anchorPx, endPx);
-        if (pts.Count < 2)
+        // 预览就按吸附后的点画：拖动过程中能直接看到"对齐到网格"的最终形状。
+        List<ShapePath> paths = ShapeBuilder.Build(_vm.ShapeTool, SnapPoint(anchorPx), SnapPoint(endPx));
+        if (paths.Count == 0)
         {
             _layer?.ShapePreviewCancel(pointerId);
             return;
         }
 
         // 和 DrawShapeDrag 用同一个原型样本：宽度/颜色一致；Ticks=0 表示不参与平滑与收锋。
-        InkSample prototype = MakeSample(pts[0], 1f) with { Ticks = 0 };
-        var samples = new InkSample[pts.Count];
-        for (int i = 0; i < pts.Count; i++)
-            samples[i] = prototype with { X = (float)pts[i].X, Y = (float)pts[i].Y };
+        InkSample prototype = MakeShapeSample(anchorPx);
+        var samples = new List<InkSample>();
+        ShapeBuilder.Flatten(paths, prototype, samples);
+        if (samples.Count < 2)
+        {
+            _layer?.ShapePreviewCancel(pointerId);
+            return;
+        }
         _layer?.ShapePreview(pointerId, samples);
     }
 
     private void RemoveShapePreview(int pointerId) => _layer?.ShapePreviewCancel(pointerId);
+
+    /// <summary>
+    /// 几何图形的原型样本：固定用设置里的笔宽，不跟接触尺寸（几何拖动的触点尺寸没有意义，
+    /// 跟随接触尺寸模式会把图形画成 0.5px 的细线）。Ticks=0 → 不参与平滑与收锋。
+    /// </summary>
+    private InkSample MakeShapeSample(Point p)
+    {
+        float w = (float)Math.Clamp(_vm.StrokeWidth, 0.5, 64.0);
+        return new InkSample((float)p.X, (float)p.Y, w,
+            _vm.PenColor.R, _vm.PenColor.G, _vm.PenColor.B, _vm.PenColor.A, 0);
+    }
 
     private void ClearShapePreviews() => _layer?.ShapePreviewClear();
 
@@ -1620,6 +1698,8 @@ public partial class MainWindow : Window
     private void OnWidthChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {
         _vm.StrokeWidth = e.NewValue;
+        if (!_uiReady)
+            return;
         InkSettings.Width = _vm.StrokeWidth;
         InkSettings.Save();
         UpdateStatus();
@@ -1638,27 +1718,62 @@ public partial class MainWindow : Window
             if (ReferenceEquals(_shapeMenu, menu))
                 _shapeMenu = null;
         };
-        AddShapeMenuItem(menu, "直线", InkShapeKind.Line);
-        AddShapeMenuItem(menu, "矩形", InkShapeKind.Rectangle);
-        AddShapeMenuItem(menu, "正方形", InkShapeKind.Square);
-        AddShapeMenuItem(menu, "等边三角形", InkShapeKind.TriangleEquilateral);
-        AddShapeMenuItem(menu, "等腰三角形", InkShapeKind.TriangleIsosceles);
-        AddShapeMenuItem(menu, "直角三角形", InkShapeKind.TriangleRight);
-        AddShapeMenuItem(menu, "圆", InkShapeKind.Circle);
-        AddShapeMenuItem(menu, "椭圆", InkShapeKind.Ellipse);
+
+        // 一级是类别、二级是具体图形：立体图形那一堆棱柱/棱锥/棱台不再平铺成一条长菜单。
+        foreach (var entry in ShapeBuilder.Catalog)
+        {
+            var parent = new MenuItem { Header = entry.Title };
+            foreach (ShapeToolKind kind in entry.Items)
+            {
+                var item = new MenuItem { Header = ShapeBuilder.Label(kind), Icon = CreateShapeIcon(kind) };
+                item.Click += (_, _) => SelectShapeTool(kind);
+                parent.Items.Add(item);
+            }
+            menu.Items.Add(parent);
+        }
+
         menu.Items.Add(new Separator());
-        AddShapeMenuItem(menu, "退出几何", InkShapeKind.None);
+        AddShapeMenuItem(menu, "退出几何", ShapeToolKind.None);
         menu.IsOpen = true;
     }
 
-    private void AddShapeMenuItem(ContextMenu menu, string label, InkShapeKind kind)
+    private void AddShapeMenuItem(ContextMenu menu, string label, ShapeToolKind kind)
     {
         var item = new MenuItem { Header = label };
         item.Click += (_, _) => SelectShapeTool(kind);
         menu.Items.Add(item);
     }
 
-    private void SelectShapeTool(InkShapeKind kind)
+    /// <summary>
+    /// 菜单图标：用同一个图形生成器在 20×20 的画布里画一遍缩略图 —— 纯矢量，
+    /// 和实际画出来的形状永远一致，不用为每种图形单独维护一份 SVG。
+    /// </summary>
+    private static FrameworkElement CreateShapeIcon(ShapeToolKind kind)
+    {
+        var canvas = new Canvas { Width = 20, Height = 20, ClipToBounds = true };
+        List<ShapePath> paths = ShapeBuilder.Build(kind, new Point(2, 18), new Point(18, 4));
+        var solid = new SolidColorBrush(Color.FromArgb(0xD0, 0xE6, 0xE8, 0xEE));
+        var faint = new SolidColorBrush(Color.FromArgb(0x80, 0xE6, 0xE8, 0xEE));
+
+        foreach (ShapePath path in paths)
+        {
+            var pts = new PointCollection();
+            foreach (Point p in path.Points)
+                pts.Add(p);
+            if (path.Closed && path.Points.Count > 0)
+                pts.Add(path.Points[0]);
+
+            canvas.Children.Add(new System.Windows.Shapes.Polyline
+            {
+                Points = pts,
+                Stroke = path.Style == ShapeLineStyle.Solid ? solid : faint,
+                StrokeThickness = path.WidthScale < 0.6f ? 0.7 : 1.1,
+            });
+        }
+        return canvas;
+    }
+
+    private void SelectShapeTool(ShapeToolKind kind)
     {
         _shapeMenu?.IsOpen = false;
         _shapeMenu = null;
@@ -1672,7 +1787,8 @@ public partial class MainWindow : Window
         RawMouseInput.ResetButtons();
 
         _vm.ShapeTool = kind;
-        if (kind == InkShapeKind.None)
+        SetShapeGrid(kind != ShapeToolKind.None);
+        if (kind == ShapeToolKind.None)
         {
             ClearShapePreviews();
             _shapeAnchors.Clear();
@@ -1684,115 +1800,32 @@ public partial class MainWindow : Window
     }
 
     /// <summary>几何菜单：按住起点拖到终点，松手直接生成对应图形（不做手写识别）。</summary>
-    private void DrawShapeDrag(Point a, Point b, InkShapeKind kind)
+    private void DrawShapeDrag(Point a, Point b, ShapeToolKind kind)
     {
         if (_layer is null)
             return;
-        List<Point> points = BuildShapePoints(kind, a, b);
-        if (points.Count < 2)
+
+        List<ShapePath> paths = ShapeBuilder.Build(kind, SnapPoint(a), SnapPoint(b));
+        if (paths.Count == 0)
+            return;
+
+        InkSample prototype = MakeShapeSample(a);
+        var samples = new List<InkSample>();
+        ShapeBuilder.Flatten(paths, prototype, samples);
+        if (samples.Count < 2)
             return;
 
         int id = ++_strokeSeq;
-        InkSample prototype = MakeSample(points[0], 1f) with { Ticks = 0 };
-        _layer.Begin(id, prototype);
-        for (int i = 1; i < points.Count; i++)
-            _layer.Extend(id, prototype with { X = (float)points[i].X, Y = (float)points[i].Y });
+        _layer.Begin(id, samples[0]);
+        for (int i = 1; i < samples.Count; i++)
+            _layer.Extend(id, samples[i]);
         _layer.End(id);
-        RememberSnapPoints(points);
-        Log.Write($"[几何] 菜单绘制 {kind}，点数={points.Count}");
-    }
 
-    private static List<Point> BuildShapePoints(InkShapeKind kind, Point a, Point b)
-    {
-        var pts = new List<Point>();
-        double l = Math.Min(a.X, b.X), r = Math.Max(a.X, b.X);
-        double t = Math.Min(a.Y, b.Y), bt = Math.Max(a.Y, b.Y);
-        double w = r - l, h = bt - t;
+        // 端点吸附库：只收真实顶点，不要把零宽断笔点也算进去。
+        foreach (ShapePath path in paths)
+            RememberSnapPoints(new[] { path.Points[0], path.Points[^1] });
 
-        // 直线不受"宽高都要≥2"的限制：水平/垂直拖动时 w 或 h 会接近 0，但仍应能画出来。
-        if (kind == InkShapeKind.Line)
-        {
-            if (Math.Abs(b.X - a.X) + Math.Abs(b.Y - a.Y) < 2)
-                return pts;
-            pts.Add(a);
-            pts.Add(b);
-            return pts;
-        }
-
-        if (w < 2 || h < 2)
-            return pts;
-
-        switch (kind)
-        {
-            case InkShapeKind.Rectangle:
-                pts.Add(new Point(l, t)); pts.Add(new Point(r, t));
-                pts.Add(new Point(r, bt)); pts.Add(new Point(l, bt));
-                pts.Add(new Point(l, t));
-                break;
-            case InkShapeKind.Square:
-                {
-                    double side = Math.Min(w, h);
-                    double x2 = a.X + Math.Sign(b.X - a.X) * side;
-                    double y2 = a.Y + Math.Sign(b.Y - a.Y) * side;
-                    double sl = Math.Min(a.X, x2), sr = Math.Max(a.X, x2);
-                    double st = Math.Min(a.Y, y2), sb = Math.Max(a.Y, y2);
-                    pts.Add(new Point(sl, st)); pts.Add(new Point(sr, st));
-                    pts.Add(new Point(sr, sb)); pts.Add(new Point(sl, sb));
-                    pts.Add(new Point(sl, st));
-                    break;
-                }
-            case InkShapeKind.TriangleEquilateral:
-                {
-                    double side = w;
-                    double height = Math.Sqrt(3) / 2 * side;
-                    if (height > h)
-                    {
-                        height = h;
-                        side = 2 * height / Math.Sqrt(3);
-                    }
-                    double cx = (l + r) / 2;
-                    pts.Add(new Point(cx - side / 2, bt));
-                    pts.Add(new Point(cx + side / 2, bt));
-                    pts.Add(new Point(cx, bt - height));
-                    pts.Add(new Point(cx - side / 2, bt));
-                    break;
-                }
-            case InkShapeKind.TriangleIsosceles:
-                pts.Add(new Point(l, bt));
-                pts.Add(new Point(r, bt));
-                pts.Add(new Point((l + r) / 2, t));
-                pts.Add(new Point(l, bt));
-                break;
-            case InkShapeKind.TriangleRight:
-                pts.Add(new Point(l, bt));
-                pts.Add(new Point(r, bt));
-                pts.Add(new Point(l, t));
-                pts.Add(new Point(l, bt));
-                break;
-            case InkShapeKind.Circle:
-                {
-                    double cx = (l + r) / 2, cy = (t + bt) / 2;
-                    double radius = Math.Min(w, h) / 2;
-                    for (int i = 0; i <= 72; i++)
-                    {
-                        double ang = Math.PI * 2 * i / 72;
-                        pts.Add(new Point(cx + radius * Math.Cos(ang), cy + radius * Math.Sin(ang)));
-                    }
-                    break;
-                }
-            case InkShapeKind.Ellipse:
-                {
-                    double cx = (l + r) / 2, cy = (t + bt) / 2;
-                    double rx = w / 2, ry = h / 2;
-                    for (int i = 0; i <= 72; i++)
-                    {
-                        double ang = Math.PI * 2 * i / 72;
-                        pts.Add(new Point(cx + rx * Math.Cos(ang), cy + ry * Math.Sin(ang)));
-                    }
-                    break;
-                }
-        }
-        return pts;
+        Log.Write($"[几何] 菜单绘制 {kind}，子路径={paths.Count}，采样={samples.Count}");
     }
 
     private void OnEraserModeChanged(object sender, SelectionChangedEventArgs e)

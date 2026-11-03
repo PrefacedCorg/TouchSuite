@@ -505,6 +505,24 @@ internal sealed class DCompInkLayer : InkLayerBase
                 }
             case CmdEnd end:
                 {
+                    // 抬手前先把预测段抄下来：屏幕上已经画出来的那一段不能在抬手瞬间消失，
+                    // 否则快速划过的末尾会空一下、等弹簧追平后再"闪现"出来（所画非所得）。
+                    List<InkSample>? trail = null;
+                    if (_active.TryGetValue(end.Id, out InkStroke? ending)
+                        && _predictActive && ReferenceEquals(_liveStroke, ending)
+                        && _predictPts.Count >= 2)
+                    {
+                        float[]? pw = _predictWidths;
+                        trail = new List<InkSample>(_predictPts.Count);
+                        for (int i = 0; i < _predictPts.Count; i++)
+                        {
+                            InkSample p = _predictPts[i];
+                            if (pw is not null && i < pw.Length)
+                                p = p with { Width = pw[i] };
+                            trail.Add(p);
+                        }
+                    }
+
                     ClearPrediction();
                     _liveStroke = null;
                     if (!_active.Remove(end.Id, out InkStroke? done))
@@ -515,8 +533,9 @@ internal sealed class DCompInkLayer : InkLayerBase
                     // 抬笔时"距最后一次输入"过了多久：收锋长度按它衰减（停住再抬就没有尾巴）
                     double liftAge = SecondsSince(done.Last.Ticks);
 
-                    // 弹簧笔尖会略微落后于真实抬笔点：抬笔时让它追到最后一个输入位置
-                    if (modeler is not null)
+                    // 有预测段接着就跳过弹簧追平：预测段已经从旧笔尖一直延伸到手指出发点之外，
+                    // 再 Finish 会让路径往回折到 raw 点。
+                    if (trail is null && modeler is not null)
                     {
                         _modeled.Clear();
                         if (modeler.Finish(done.Last, _modeled) > 0)
@@ -533,6 +552,16 @@ internal sealed class DCompInkLayer : InkLayerBase
                     // 不会因为"抬笔时刻重算"而跳一下）；没有缓存才退回抬笔一次性收锋。
                     if (!SolidifyLiveTaper(done))
                         ApplyTaper(done, liftAge);
+
+                    // 预测段的宽度已经带实时收锋，直接接在末尾；它同时替代了弹簧追平。
+                    if (trail is not null)
+                    {
+                        foreach (InkSample p in trail)
+                        {
+                            done.Points.Add(p);
+                            done.Bounds = RectI.Union(done.Bounds, p.BoundsAt());
+                        }
+                    }
 
                     // 抬笔这一帧把**整条笔画**重画一遍：末端补齐 + 收锋 + 撤掉预测尾巴之后的最终形态
                     // 必须一次提交完。只标尾部的话，收锋那几像素要等下一次有脏区时才被重画，
@@ -1713,6 +1742,11 @@ internal sealed class DCompInkLayer : InkLayerBase
     private static void StrokeSegment(Vtbl.DrawLine drawLine, Vtbl.FillEllipse fillEllipse, IntPtr rt, IntPtr brush,
         float ax, float ay, float bx, float by, float wa, float wb, RectI region, IntPtr style)
     {
+        // 宽度 0 的采样是"断笔"标记：图形由多条不相连的子路径组成（坐标轴、虚线、立方体的隐藏边），
+        // 展开成一条折线时用零宽点分隔。这里跳过跨过它的那一段，等于在这两个子路径之间抬笔。
+        if (wa <= 0.01f || wb <= 0.01f)
+            return;
+
         if (!BoxTouches(ax, ay, bx, by, MathF.Max(wa, wb), region))
             return;
 

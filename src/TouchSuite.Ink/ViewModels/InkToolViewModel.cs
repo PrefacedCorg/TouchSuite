@@ -37,7 +37,7 @@ internal sealed class InkToolViewModel : INotifyPropertyChanged
     private int _eraserModeIndex;
     private int _twoFingerModeIndex;
     private bool _palmEraseEnabled = true;
-    private InkShapeKind _shapeTool = InkShapeKind.None;
+    private ShapeToolKind _shapeTool = ShapeToolKind.None;
     private string _statusText = "";
 
     public InkToolViewModel()
@@ -177,7 +177,7 @@ internal sealed class InkToolViewModel : INotifyPropertyChanged
 
     // ---- 几何工具 ----
 
-    public InkShapeKind ShapeTool
+    public ShapeToolKind ShapeTool
     {
         get => _shapeTool;
         set
@@ -190,18 +190,7 @@ internal sealed class InkToolViewModel : INotifyPropertyChanged
         }
     }
 
-    public string ShapeLabel => _shapeTool switch
-    {
-        InkShapeKind.Line => "直线",
-        InkShapeKind.Rectangle => "矩形",
-        InkShapeKind.Square => "正方形",
-        InkShapeKind.TriangleEquilateral => "等边三角",
-        InkShapeKind.TriangleIsosceles => "等腰三角",
-        InkShapeKind.TriangleRight => "直角三角",
-        InkShapeKind.Circle => "圆",
-        InkShapeKind.Ellipse => "椭圆",
-        _ => "几何",
-    };
+    public string ShapeLabel => ShapeBuilder.Label(_shapeTool);
 
     // ---- 状态栏 ----
 

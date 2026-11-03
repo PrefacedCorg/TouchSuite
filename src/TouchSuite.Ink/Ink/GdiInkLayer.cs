@@ -270,6 +270,9 @@ internal sealed class GdiInkLayer : InkLayerBase
         for (int i = 0; i + 1 < n; i++)
         {
             InkSample a = pts[i], b = pts[i + 1];
+            // 宽度 0 是断笔标记：几何图形由多条互不相连的子路径组成，用零宽点分隔。
+            if (a.Width <= 0.01f || b.Width <= 0.01f)
+                continue;
             float w = MathF.Max(0.5f, (a.Width + b.Width) * 0.5f);
             uint argb = st.PendingErase ? Fade(Argb(a)) : Argb(a);
             IntPtr pen = GetPen(argb, w);
