@@ -73,16 +73,18 @@
              Text="AOT 画布核心没能发布（多半是缺少 MSVC 链接器）：装上 Visual Studio 的「使用 C++ 的桌面开发」工作负载即可，或用 -p:PublishInkAotCore=false 显式跳过。宿主会自动回退到托管画布，功能不受影响，只是少了 AOT 的启动/内存优势。" />
   </Target>
 
-  <!-- 每次构建都把已发布的 AOT 产物同步到宿主输出目录，P/Invoke 直接加载同目录那份。 -->
+  <!-- 每次构建都把已发布的 AOT 产物同步到宿主输出目录，P/Invoke 直接加载同目录那份。
+       条件里必须限死内层 TFM：多目标构建的"外层调度项目"也会跑 AfterTargets=Build，
+       但它的 OutDir 是空的，Copy 会直接报 MSB3023。 -->
   <Target Name="CopyAotInkCore" AfterTargets="Build"
-          Condition="Exists('$(AotCoreDll)')">
+          Condition="'$(TargetFramework)' == 'net10.0-windows' and '$(OutDir)' != '' and Exists('$(AotCoreDll)')">
     <Copy SourceFiles="$(AotCoreDll)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
     <Message Text="已复制 AOT 画布核心 → $(OutDir)" Importance="High" />
   </Target>
 
   <!-- publish 走的是 PublishDir（不是 OutDir），这里再补一份，单文件发布时也带得走。 -->
   <Target Name="CopyAotInkCoreToPublish" AfterTargets="Publish"
-          Condition="Exists('$(AotCoreDll)') and '$(PublishDir)' != ''">
+          Condition="'$(TargetFramework)' == 'net10.0-windows' and '$(PublishDir)' != '' and Exists('$(AotCoreDll)')">
     <Copy SourceFiles="$(AotCoreDll)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
     <Message Text="已复制 AOT 画布核心 → $(PublishDir)" Importance="High" />
   </Target>
