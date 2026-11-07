@@ -43,6 +43,12 @@ internal sealed class GdiInkLayer : InkLayerBase
     private readonly Dictionary<(uint Argb, int WidthTenth), IntPtr> _pens = new();
     private readonly Dictionary<uint, IntPtr> _brushes = new();
 
+    /// <summary>位置模型输出缓冲（只在渲染线程用，复用以免每帧分配）。</summary>
+    private readonly List<InkSample> _modeled = new();
+
+    /// <summary>实时收锋的时间窗，必须与 DCompInkLayer.LiveTailSeconds 保持一致。</summary>
+    private const double LiveTailSeconds = 0.055;
+
     private bool _dirty = true;
     private long _lastPresentStamp;
 
@@ -267,19 +273,190 @@ internal sealed class GdiInkLayer : InkLayerBase
             return;
         }
 
+        float[]? live = st.LiveWidths;
+        int liveFrom = st.LiveFrom;
+
         for (int i = 0; i + 1 < n; i++)
         {
             InkSample a = pts[i], b = pts[i + 1];
+            float wa = WidthAt(pts, live, liveFrom, i);
+            float wb = WidthAt(pts, live, liveFrom, i + 1);
             // 宽度 0 是断笔标记：几何图形由多条互不相连的子路径组成，用零宽点分隔。
-            if (a.Width <= 0.01f || b.Width <= 0.01f)
+            if (wa <= 0.01f || wb <= 0.01f)
                 continue;
-            float w = MathF.Max(0.5f, (a.Width + b.Width) * 0.5f);
+            float w = MathF.Max(0.5f, (wa + wb) * 0.5f);
             uint argb = st.PendingErase ? Fade(Argb(a)) : Argb(a);
             IntPtr pen = GetPen(argb, w);
             if (pen == IntPtr.Zero)
                 continue;
             GdipDrawLine(_graphics, pen, a.X, a.Y, b.X, b.Y);
         }
+    }
+
+    /// <summary>第 i 个采样实际使用的笔宽（实时收锋值优先，否则用点上固化的宽度）。</summary>
+    private static float WidthAt(List<InkSample> pts, float[]? live, int from, int i)
+    {
+        if (live is not null && from >= 0 && i >= from && i - from < live.Length)
+            return live[i - from];
+        return pts[i].Width;
+    }
+
+    // ================= 收锋（与 DCompInkLayer 同一套算法，只是光栅化换成 GDI+） =================
+
+    /// <summary>
+    /// 每来一个采样就按"最后 <see cref="LiveTailSeconds"/> 秒"重算尾部有效笔宽。
+    /// 窗口按时间取，所以快写尾巴长、慢写尾巴短；GDI 每帧整面重画，直接读这份宽度即可。
+    /// </summary>
+    private void UpdateLiveTaper(GdiStroke st)
+    {
+        st.LiveWidths = null;
+        st.LiveFrom = -1;
+
+        List<InkSample> pts = st.Points;
+        int n = pts.Count;
+        if (n < 2 || pts[0].Ticks == 0 || !InkSettings.Taper)
+            return;
+
+        double endT = Seconds(pts[n - 1].Ticks);
+        double startT = endT - LiveTailSeconds;
+        int first = n - 1;
+        while (first > 0 && Seconds(pts[first - 1].Ticks) >= startT)
+            first--;
+
+        float windowLength = 0f;
+        float refRadius = pts[first].Width * 0.5f;
+        for (int i = first + 1; i < n; i++)
+        {
+            windowLength += Dist(pts[i - 1], pts[i]);
+            refRadius = MathF.Max(refRadius, pts[i].Width * 0.5f);
+        }
+        if (windowLength <= 0.5f || refRadius <= 0.1f)
+            return;
+
+        double age = SecondsSince(pts[n - 1].Ticks);
+        float effective = windowLength * (1f - SmoothStep01((float)(age / LiveTailSeconds)));
+
+        // 同一个输入间期内收锋长度只能缩短不能变长，否则笔尖每帧"呼吸"。
+        long lastTicks = pts[n - 1].Ticks;
+        if (st.LiveInputTicks == lastTicks && st.LiveEffective > 0f && effective > st.LiveEffective)
+            effective = st.LiveEffective;
+        st.LiveInputTicks = lastTicks;
+        st.LiveEffective = effective;
+
+        if (effective <= 0.5f)
+            return;
+
+        float tipScale = 1f - 0.7f * SmoothStep01(effective / (4f * refRadius));
+        float taperStart = windowLength - effective;
+        int count = n - first;
+        float[] widths = new float[count];
+        float arc = 0f;
+        for (int i = first + 1; i < n; i++)
+        {
+            arc += Dist(pts[i - 1], pts[i]);
+            widths[i - first] = pts[i].Width * TaperFactor(arc, taperStart, effective, tipScale);
+        }
+        widths[0] = pts[first].Width;
+        st.LiveWidths = widths;
+        st.LiveFrom = first;
+    }
+
+    /// <summary>抬笔固化：把最后一帧屏幕上的有效笔宽写回点数据，形状零跳变。</summary>
+    private static bool SolidifyLiveTaper(GdiStroke st)
+    {
+        if (st.LiveWidths is not { Length: > 0 } live || st.LiveFrom < 0)
+            return false;
+
+        for (int i = st.LiveFrom; i < st.Points.Count; i++)
+        {
+            float w = i - st.LiveFrom < live.Length ? live[i - st.LiveFrom] : live[^1];
+            st.Points[i] = st.Points[i] with { Width = w };
+        }
+
+        st.LiveWidths = null;
+        st.LiveFrom = -1;
+        st.LiveEffective = 0f;
+        st.LiveInputTicks = 0;
+        return true;
+    }
+
+    /// <summary>抬笔一次性收锋：停笔越久尾巴越短，超过时间窗就不出尾巴（与 DCompInkLayer.ApplyTaper 一致）。</summary>
+    private static void ApplyFinalTaper(GdiStroke st, double ageSeconds)
+    {
+        if (st.Points.Count == 0 || st.Points[0].Ticks == 0 || !InkSettings.Taper)
+            return;
+
+        List<InkSample> pts = st.Points;
+        int n = pts.Count;
+        if (n < 2)
+            return;
+
+        double endT = Seconds(pts[n - 1].Ticks);
+        double startT = endT - LiveTailSeconds;
+        int first = n - 1;
+        while (first > 0 && Seconds(pts[first - 1].Ticks) >= startT)
+            first--;
+
+        float windowLength = 0f;
+        float refRadius = pts[first].Width * 0.5f;
+        bool hasTime = false;
+        for (int i = first + 1; i < n; i++)
+        {
+            windowLength += Dist(pts[i - 1], pts[i]);
+            refRadius = MathF.Max(refRadius, pts[i].Width * 0.5f);
+            hasTime |= pts[i].Ticks != pts[i - 1].Ticks;
+        }
+        if (!hasTime)
+            windowLength = MathF.Max(pts[n - 1].Width * 4f, 14f);
+        if (windowLength <= 0.5f || refRadius <= 0.1f)
+            return;
+
+        double age = Math.Clamp(ageSeconds, 0.0, LiveTailSeconds);
+        float effective = windowLength * (1f - SmoothStep01((float)(age / LiveTailSeconds)));
+        if (effective <= 0.5f)
+            return;
+
+        float tipScale = 1f - 0.7f * SmoothStep01(effective / (4f * refRadius));
+        float taperStart = windowLength - effective;
+        float arc = 0f;
+        for (int i = first + 1; i < n; i++)
+        {
+            arc += Dist(pts[i - 1], pts[i]);
+            if (arc <= taperStart)
+                continue;
+            pts[i] = pts[i] with { Width = pts[i].Width * TaperFactor(arc, taperStart, effective, tipScale) };
+        }
+    }
+
+    private static float TaperFactor(float arc, float taperStart, float effective, float tipScale)
+    {
+        if (arc <= taperStart)
+            return 1f;
+        float progress = Math.Clamp((arc - taperStart) / effective, 0f, 1f);
+        return 1f + (tipScale - 1f) * SmoothStep01(progress);
+    }
+
+    private static float SmoothStep01(float t)
+    {
+        t = Math.Clamp(t, 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+
+    private static double Seconds(long ticks) =>
+        ticks <= 0 ? 0 : ticks / (double)Stopwatch.Frequency;
+
+    private static double SecondsSince(long ticks)
+    {
+        if (ticks <= 0)
+            return 0;
+        long now = Stopwatch.GetTimestamp();
+        return now <= ticks ? 0 : (now - ticks) / (double)Stopwatch.Frequency;
+    }
+
+    private static float Dist(InkSample a, InkSample b)
+    {
+        float dx = a.X - b.X, dy = a.Y - b.Y;
+        return MathF.Sqrt(dx * dx + dy * dy);
     }
 
     private void PushUndo((IReadOnlyList<GdiStroke> Added, IReadOnlyList<GdiStroke> Removed) entry)
@@ -375,7 +552,15 @@ internal sealed class GdiInkLayer : InkLayerBase
         {
             case CmdBegin b:
                 {
-                    var created = new GdiStroke(b.Id, new List<InkSample> { b.S });
+                    // 与 DCompInkLayer 同一套：有平滑开关 + 有时间戳才建模，否则直接用原始点。
+                    StrokeModeler? modeler = null;
+                    if (InkSettings.Smoothing && b.S.Ticks != 0)
+                    {
+                        modeler = new StrokeModeler();
+                        modeler.Reset(b.S);
+                    }
+
+                    var created = new GdiStroke(b.Id, new List<InkSample> { b.S }) { Modeler = modeler };
                     _strokes.Add(created);
                     _active[b.Id] = created;
                     PushUndo((new[] { created }, Array.Empty<GdiStroke>()));
@@ -385,13 +570,44 @@ internal sealed class GdiInkLayer : InkLayerBase
             case CmdExtend e:
                 if (_active.TryGetValue(e.Id, out GdiStroke? stroke))
                 {
-                    stroke.Points.Add(e.S);
+                    if (stroke.Modeler is { } modeler)
+                    {
+                        _modeled.Clear();
+                        if (modeler.Update(e.S, _modeled) == 0)
+                            stroke.Points.Add(e.S);          // 时间戳异常等：退回原始点，保证笔画不断
+                        else
+                            stroke.Points.AddRange(_modeled);
+                    }
+                    else
+                    {
+                        stroke.Points.Add(e.S);
+                    }
+
+                    UpdateLiveTaper(stroke);
                     _dirty = true;
                 }
                 break;
             case CmdEnd end:
-                _active.Remove(end.Id);
-                break;
+                {
+                    if (_active.Remove(end.Id, out GdiStroke? done))
+                    {
+                        // 抬笔时距最后一次输入的时间：停住再抬，尾巴就短。
+                        double liftAge = SecondsSince(done.Last.Ticks);
+
+                        if (done.Modeler is { } modeler)
+                        {
+                            _modeled.Clear();
+                            if (modeler.Finish(done.Last, _modeled) > 0)
+                                done.Points.AddRange(_modeled);
+                        }
+
+                        // 优先把最后一帧屏幕上的收锋宽度固化下来；没有缓存才按抬笔时刻重算。
+                        if (!SolidifyLiveTaper(done))
+                            ApplyFinalTaper(done, liftAge);
+                        _dirty = true;
+                    }
+                    break;
+                }
             case CmdCancel cn:
                 if (_active.Remove(cn.Id, out GdiStroke? cancelled))
                 {
@@ -484,6 +700,10 @@ internal sealed class GdiInkLayer : InkLayerBase
                                 Width = p.Width * scale,
                             };
                         }
+                        // 坐标已被整体变换，模型状态与收锋窗口都失效，避免后续按旧状态续算。
+                        st.Modeler = null;
+                        st.LiveWidths = null;
+                        st.LiveFrom = -1;
                     }
                     _dirty = true;
                     break;
@@ -689,6 +909,23 @@ internal sealed class GdiStroke
 
     public int Id { get; }
     public List<InkSample> Points { get; }
+
+    /// <summary>位置模型（弹簧 + wobble + 固定间隔重采样）。关掉平滑或没有时间戳时为 null。</summary>
+    public StrokeModeler? Modeler { get; set; }
+
+    /// <summary>实时收锋的最后一帧有效笔宽，只覆盖点数组的尾部窗口。</summary>
+    public float[]? LiveWidths { get; set; }
+
+    /// <summary><see cref="LiveWidths"/> 对应的起始点索引；-1 = 没有缓存。</summary>
+    public int LiveFrom { get; set; } = -1;
+
+    /// <summary>上一帧的收锋长度（防抖：同一输入间期内只能缩短，不能变长）。</summary>
+    public float LiveEffective { get; set; }
+
+    /// <summary><see cref="LiveEffective"/> 对应的是哪一次输入（末点时间戳）。</summary>
+    public long LiveInputTicks { get; set; }
+
+    public InkSample Last => Points[^1];
 
     /// <summary>线擦的"待删除"标记：渲染成半透明，抬手提交后才真的删除。</summary>
     public bool PendingErase { get; set; }

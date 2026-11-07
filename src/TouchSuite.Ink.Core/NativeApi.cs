@@ -19,6 +19,10 @@ internal static class NativeApi
     [UnmanagedCallersOnly(EntryPoint = "tsink_version")]
     public static int Version() => 1;
 
+    /// <summary>重新读取宿主目录下的 settings.json（平滑/笔锋/预测等开关）。</summary>
+    [UnmanagedCallersOnly(EntryPoint = "tsink_settings_reload")]
+    public static void SettingsReload() => InkSettings.Load();
+
     // ================= 画布表面（纯 Win32 窗口） =================
 
     /// <summary>创建一个全屏墨迹表面，返回不透明句柄（0 表示失败）。layered=1 供 ULW 回退用。</summary>
@@ -138,8 +142,8 @@ internal static class NativeApi
 
     [UnmanagedCallersOnly(EntryPoint = "tsink_layer_begin")]
     public static void LayerBegin(IntPtr layer, int id, float x, float y, float width,
-        int r, int g, int b, int a, long ticks)
-        => Layer(layer).Begin(id, Sample(x, y, width, r, g, b, a, ticks));
+        int r, int g, int b, int a, long ticks, int predict)
+        => Layer(layer).Begin(id, Sample(x, y, width, r, g, b, a, ticks), predict != 0);
 
     [UnmanagedCallersOnly(EntryPoint = "tsink_layer_extend")]
     public static void LayerExtend(IntPtr layer, int id, float x, float y, float width,

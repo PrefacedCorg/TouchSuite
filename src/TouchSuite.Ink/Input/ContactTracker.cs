@@ -51,7 +51,29 @@ internal sealed class ContactTracker
     /// 窗口内又收到同一位置的触点（设备误报零接触的抖动）就撤销挂起继续原轨道；
     /// 窗口内再收不到任何报文才真抬手（由宿主定时器 <see cref="FlushPendingLifts"/> 补齐）。
     /// </summary>
-    public int LiftConfirmMs { get; set; } = 150;
+    public int LiftConfirmMs { get; set; } = 20;
+
+    /// <summary>
+    /// CID 匹配的最大位移速度（px/ms）。4 槽位设备在 5 指快速落抬时会把刚释放的 CID
+    /// 复用给另一根手指；若同一 CID 在一帧内跳到另一根手指的位置，必须按新手指处理，
+    /// 否则笔画会把两根手指连成一条线。
+    /// </summary>
+    public float CidJumpSpeedPxPerMs { get; set; } = 4f;
+
+    /// <summary>CID 跳变判定的位移下限（px），覆盖 30ms 以内的正常报点间隔。</summary>
+    public float CidJumpFloorPx { get; set; } = 40f;
+
+    /// <summary>CID 跳变的绝对上限（px）。静默再久也不允许超过这个位移，避免长静默把阈值放大。</summary>
+    public float CidJumpMaxPx { get; set; } = 200f;
+
+    /// <summary>轨道在最近一次采样里移动小于这个值，就视为“静止轨道”。</summary>
+    public float CidStaticMovePx { get; set; } = 5f;
+
+    /// <summary>静止轨道静默超过这个时间后，再出现同一 CID 的位移上限。</summary>
+    public float CidStaticJumpPx { get; set; } = 20f;
+
+    /// <summary>静止轨道静默超过这个时间（ms）后，才启用上面的严格上限。</summary>
+    public int CidStaticSilenceMs { get; set; } = 50;
 
     /// <summary>
     /// 挂起抬手中 / 长时间静默后，新触点离原位置这么近（px）就认为还是同一根手指。
@@ -67,6 +89,8 @@ internal sealed class ContactTracker
         public int Cid;
         public int Transport = -1;
         public float X, Y, Pressure01;
+        /// <summary>上一次采样位置：用来判断这条轨道最近是不是静止的。</summary>
+        public float PrevX, PrevY;
         public readonly Queue<float> Ws = new();
         public readonly Queue<float> Hs = new();
         public int MissingFrames;
@@ -83,9 +107,14 @@ internal sealed class ContactTracker
     private readonly Dictionary<int, int> _cidToStable = new();
     private int _nextId = 1;
     private int _newTracks;
+    private int _cidReuses;
+
+    /// <summary>诊断跟踪回调（--inputtrace 时由宿主挂上；核心/NativeAOT 侧保持 null）。</summary>
+    public Action<string>? Trace { get; set; }
 
     public int ActiveCount => _byStable.Count;
     public int NewTrackCount => _newTracks;
+    public int CidReuseCount => _cidReuses;
 
     public ContactTracker(int screenW, int screenH)
     {
@@ -103,8 +132,8 @@ internal sealed class ContactTracker
     }
 
     public string Describe() =>
-        $"轨道={_byStable.Count} 新分配={_newTracks} 半径={Radius:0}px 保持={HoldFrames}帧/{TtlMs}ms "
-        + $"抬手确认={LiftConfirmMs}ms";
+        $"轨道={_byStable.Count} 新分配={_newTracks} CID复用={_cidReuses} 半径={Radius:0}px "
+        + $"保持={HoldFrames}帧/{TtlMs}ms 抬手确认={LiftConfirmMs}ms";
 
     /// <summary>
     /// 处理「一帧」原始触点。countZero = true 表示设备明确报了「接触数 0x0D:0x54 == 0」= 整体抬手。
@@ -120,6 +149,8 @@ internal sealed class ContactTracker
         foreach (TrackIn c in contacts)
             (c.Down ? live : lift).Add(c);
 
+        Trace?.Invoke($"sync zero={countZero} in={contacts.Count} live={live.Count} lift={lift.Count}");
+
         // 同一帧里出现重复 CID → 这台设备的 CID 不是真身份（典型：所有槽位恒报 0）。
         // 只对这些 CID 退回最近邻，其余照常用 CID（CID=0 本身完全可以是唯一合法身份）。
         var dupCids = new HashSet<int>();
@@ -133,6 +164,7 @@ internal sealed class ContactTracker
         }
         if (dupCids.Count > 0)
         {
+            Trace?.Invoke($"dupCid cids={string.Join(',', dupCids)}");
             foreach (Track t in _byStable.Values)
             {
                 if (t.HasCid && dupCids.Contains(t.Cid))
@@ -150,11 +182,46 @@ internal sealed class ContactTracker
         {
             Track? t = Match(c, matched, dupCids);
 
+            // CID 位移合理性校验：4 槽位设备在 5 指快速落抬时会把刚释放的 CID 复用给另一根手指。
+            // 同一 CID 一帧内跳到另一根手指的位置（物理上不可能）时，先结束旧轨道，再按新手指重建。
+            if (t is not null && t.HasCid && c.HasCid && t.Cid == c.ContactId)
+            {
+                float dx = t.X - c.X, dy = t.Y - c.Y;
+                float dist = MathF.Sqrt(dx * dx + dy * dy);
+                float silentMs = MathF.Max(0, now - t.LastSeenMs);
+                float maxJump = MathF.Min(CidJumpMaxPx,
+                    MathF.Max(CidJumpFloorPx, silentMs * CidJumpSpeedPxPerMs));
+
+                // 静止轨道静默一段时间后又带着同一 CID 出现，且位置变了：这是设备把 CID
+                // 复用给了另一根手指，不是同一根手指续写。静止轨道不可能在静默后瞬移。
+                float recentMove = MathF.Sqrt((t.X - t.PrevX) * (t.X - t.PrevX)
+                                             + (t.Y - t.PrevY) * (t.Y - t.PrevY));
+                if (recentMove < CidStaticMovePx && silentMs > CidStaticSilenceMs)
+                    maxJump = MathF.Min(maxJump, CidStaticJumpPx);
+
+                if (dist > maxJump)
+                {
+                    _cidReuses++;
+                    Trace?.Invoke($"cidJump sid={t.StableId} cid={c.ContactId} dist={dist:0.0} "
+                                + $"max={maxJump:0.0} silent={silentMs:0}ms recent={recentMove:0.0} "
+                                + $"reuse={_cidReuses}");
+                    outEvents.Add(Event(t, Kind.Up));
+                    matched.Add(t.StableId);
+                    Remove(t.StableId);
+                    t = null;
+                }
+            }
+
+            Trace?.Invoke($"in trans={c.Transport} cid={(c.HasCid ? c.ContactId.ToString() : "-")} "
+                        + $"down={c.Down} at=({c.X:0.0},{c.Y:0.0}) match={(t is null ? "new" : $"sid={t.StableId}")}");
+
             // 挂起抬手后又来的触点：位置几乎没动 = 还是同一根手指（设备误报抬手），继续原轨道；
             // 明显换了地方 = 这已经是新的一笔，先把旧轨道确认抬手，再重建。
             if (t is not null && t.PendingLift)
             {
                 float dx = t.X - c.X, dy = t.Y - c.Y;
+                Trace?.Invoke($"pendingLift sid={t.StableId} dist={MathF.Sqrt(dx * dx + dy * dy):0.0} "
+                            + $"resumeRadius={ResumeRadiusPx:0.0}");
                 if (dx * dx + dy * dy > ResumeRadiusPx * ResumeRadiusPx)
                 {
                     outEvents.Add(Event(t, Kind.Up));
@@ -171,6 +238,8 @@ internal sealed class ContactTracker
                 BindCid(t, c, dupCids);
                 _newTracks++;
                 Seed(t, c);
+                Trace?.Invoke($"new sid={t.StableId} trans={c.Transport} "
+                            + $"cid={(c.HasCid ? c.ContactId.ToString() : "-")} at=({c.X:0.0},{c.Y:0.0})");
                 outEvents.Add(Event(t, Kind.Down));
             }
             else
@@ -194,6 +263,8 @@ internal sealed class ContactTracker
         foreach (TrackIn c in lift)
         {
             Track? t = Match(c, matched, dupCids, relaxed: true);
+            Trace?.Invoke($"liftIn trans={c.Transport} cid={(c.HasCid ? c.ContactId.ToString() : "-")} "
+                        + $"at=({c.X:0.0},{c.Y:0.0}) match={(t is null ? "none" : $"sid={t.StableId}")}");
             if (t is null)
                 continue;
             if (!t.LiftSent && c.X != 0 && c.Y != 0)
@@ -224,9 +295,12 @@ internal sealed class ContactTracker
                 // 素材/几何拖动期间不能因为一帧误报就把笔画结束掉。
                 t.PendingLift = true;
                 t.PendingLiftMs = now;
+                Trace?.Invoke($"unmatched sid={t.StableId} miss={t.MissingFrames} suspend=countZero");
                 continue;
             }
             bool giveUp = t.MissingFrames >= HoldFrames && now - t.LastSeenMs > TtlMs;
+            Trace?.Invoke($"unmatched sid={t.StableId} miss={t.MissingFrames} "
+                        + $"silent={now - t.LastSeenMs}ms giveUp={giveUp} ttl={TtlMs}ms hold={HoldFrames}");
             if (!giveUp)
                 continue;
 
@@ -264,6 +338,7 @@ internal sealed class ContactTracker
             Track t = kv.Value;
             if (!t.PendingLift || now - t.PendingLiftMs < LiftConfirmMs)
                 continue;
+            Trace?.Invoke($"flush sid={t.StableId} pending={now - t.PendingLiftMs}ms confirm={LiftConfirmMs}ms");
             outEvents.Add(Event(t, Kind.Up));
             (done ??= new List<int>()).Add(t.StableId);
         }
@@ -298,6 +373,8 @@ internal sealed class ContactTracker
     {
         t.X = c.X;
         t.Y = c.Y;
+        t.PrevX = c.X;
+        t.PrevY = c.Y;
         t.Pressure01 = c.Pressure01;
         t.Ws.Enqueue(c.W);
         t.Hs.Enqueue(c.H);
@@ -306,6 +383,8 @@ internal sealed class ContactTracker
     /// <summary>位置原样采用（绝不滤波）；宽高进中值窗口。</summary>
     private static void TrackSample(Track t, TrackIn c)
     {
+        t.PrevX = t.X;
+        t.PrevY = t.Y;
         t.X = c.X;
         t.Y = c.Y;
         t.Pressure01 = c.Pressure01;
@@ -362,6 +441,7 @@ internal sealed class ContactTracker
             && byCid.HasCid && byCid.Cid == c.ContactId
             && usable(byCid))
         {
+            Trace?.Invoke($"matchCid cid={c.ContactId} sid={byCid.StableId}");
             return byCid;
         }
 
@@ -387,6 +467,11 @@ internal sealed class ContactTracker
                 best = t;
             }
         }
+
+        if (best is not null)
+            Trace?.Invoke($"matchNear sid={best.StableId} score={bestScore:0.0} trans={c.Transport} radius={radius:0}");
+        else
+            Trace?.Invoke($"matchNone trans={c.Transport} cid={(c.HasCid ? c.ContactId.ToString() : "-")} radius={radius:0}");
         return best;
     }
 }

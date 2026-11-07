@@ -21,7 +21,8 @@ public partial class SettingsWindow : Window
         Host.Content = _page;
 
         ChkDComp.IsChecked = InkSettings.DComp;
-        CmbPrediction.SelectedIndex = InkSettings.Prediction ? 1 : 0;
+        ChkPredictTouch.IsChecked = InkSettings.PredictionTouch;
+        ChkPredictMouse.IsChecked = InkSettings.PredictionMouse;
         ChkSmoothing.IsChecked = InkSettings.Smoothing;
         ChkTaper.IsChecked = InkSettings.Taper;
         CmbWidthMode.SelectedIndex = InkSettings.WidthMode;
@@ -45,13 +46,16 @@ public partial class SettingsWindow : Window
         InkSettings.Smoothing = ChkSmoothing.IsChecked == true;
         InkSettings.Taper = ChkTaper.IsChecked == true;
         InkSettings.Save();
+        _main?.ApplyInkSettings();
     }
 
-    private void OnPredictionChanged(object sender, SelectionChangedEventArgs e)
+    private void OnPredictionChanged(object sender, RoutedEventArgs e)
     {
         if (_initializing) return;
-        InkSettings.Prediction = CmbPrediction.SelectedIndex == 1;
+        InkSettings.PredictionTouch = ChkPredictTouch.IsChecked == true;
+        InkSettings.PredictionMouse = ChkPredictMouse.IsChecked == true;
         InkSettings.Save();
+        _main?.ApplyInkSettings();
     }
 
     private void OnWidthModeChanged(object sender, SelectionChangedEventArgs e)

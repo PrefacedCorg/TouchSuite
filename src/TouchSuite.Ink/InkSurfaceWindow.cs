@@ -25,6 +25,9 @@ internal sealed class InkSurfaceWindow : IInkSurface
     public int Width { get; }
     public int Height { get; }
 
+    /// <summary>画布窗口收到的 WM_INPUT（RawInput）。参数是 WM_INPUT 的 lParam。</summary>
+    public event Action<IntPtr>? RawInputReceived;
+
     /// <param name="layered">
     /// true 时创建 WS_EX_LAYERED 窗口，供 ULW（UpdateLayeredWindow）回退后端使用；
     /// DComp 后端必须用非分层窗口（DComp 管线不能挂在 layered 窗口上）。
@@ -83,6 +86,13 @@ internal sealed class InkSurfaceWindow : IInkSurface
     {
         if (msg == Win32.WM_NCHITTEST)
             return Win32.HTTRANSPARENT;   // 同线程窗口之间的点击穿透（跨进程不起作用，见 SetVisible）
+
+        if (msg == Win32.WM_INPUT)
+        {
+            RawInputReceived?.Invoke(lParam);
+            return IntPtr.Zero;           // RawInput 已消费，不交给 DefWindowProc
+        }
+
         return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 

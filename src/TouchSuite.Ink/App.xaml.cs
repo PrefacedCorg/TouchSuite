@@ -10,14 +10,26 @@ public partial class App : Application
     /// <summary>--inputprobe：只测 RawInput 注册与收帧（不算绘制），10 秒后打印直方图并退出。</summary>
     public static bool InputProbe { get; private set; }
 
+    /// <summary>--inputtrace：把 RawInput 每一步写成独立跟踪日志，供现场复现后分析。</summary>
+    public static bool InputTraceEnabled { get; private set; }
+
     protected override void OnStartup(StartupEventArgs e)
     {
         SelfTest = e.Args.Any(a => string.Equals(a, "--selftest", StringComparison.OrdinalIgnoreCase));
         InputProbe = e.Args.Any(a => string.Equals(a, "--inputprobe", StringComparison.OrdinalIgnoreCase));
+        InputTraceEnabled = e.Args.Any(a => string.Equals(a, "--inputtrace", StringComparison.OrdinalIgnoreCase))
+            || Environment.GetEnvironmentVariable("TSINK_INPUT_TRACE") == "1";
 
         Log.Write($"===== TouchSuite.Ink 启动 {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====");
         Log.Write($"系统: {Environment.OSVersion}  .NET {Environment.Version}  64位={Environment.Is64BitProcess}");
-        Log.Write($"参数: [{string.Join(' ', e.Args)}]  selftest={SelfTest} inputprobe={InputProbe}");
+        Log.Write($"参数: [{string.Join(' ', e.Args)}]  selftest={SelfTest} inputprobe={InputProbe} "
+                + $"inputtrace={InputTraceEnabled}");
+
+        if (InputTraceEnabled)
+        {
+            InputTrace.Start();
+            RawHidTouch.Trace = s => InputTrace.Write("R " + s);
+        }
         Log.Write($"日志文件: {Log.FilePath}");
 
         DispatcherUnhandledException += (_, args) =>
@@ -67,6 +79,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        InputTrace.Stop();
         Log.Write("===== 退出 =====");
         base.OnExit(e);
     }

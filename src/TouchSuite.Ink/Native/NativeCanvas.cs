@@ -44,11 +44,21 @@ internal static class NativeCanvas
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TSINK_LOG_DIR")))
                 Environment.SetEnvironmentVariable("TSINK_LOG_DIR", AppContext.BaseDirectory);
 
+            // 核心里的 InkSettings 也按这个目录找 settings.json，否则它会读 dotnet 目录，
+            // 结果永远是默认值 —— 设置页里的平滑/笔锋/预测在 AOT 层就会"改了没反应"。
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("TSINK_HOST_DIR")))
+                Environment.SetEnvironmentVariable("TSINK_HOST_DIR", AppContext.BaseDirectory);
+
             int version = tsink_version();
             int logLen = tsink_log_path_len();
             string nativeLog = logLen > 0 ? ReadUtf8(logLen, tsink_log_path_copy) : "";
             int probe = tsink_log_probe();
             _available = true;
+
+            // 核心模块有自己的 InkSettings 静态状态，加载后先按宿主目录同步一次。
+            try { tsink_settings_reload(); }
+            catch { /* 旧版核心没有这个导出，忽略 */ }
+
             Log.Write($"[AOT] 画布核心已加载 version={version} log={nativeLog} probe={probe} path={_loadedPath}");
         }
         catch (Exception ex)
@@ -79,40 +89,26 @@ internal static class NativeCanvas
             return fromEnv;
 
         string beside = Path.Combine(AppContext.BaseDirectory, DllName);
-        if (File.Exists(beside))
-            return beside;
-
-        string? root = FindRepositoryRoot();
-        if (root is not null)
-        {
-            foreach (string config in new[] { "Release", "Debug" })
-            {
-                string candidate = Path.Combine(root, "src", "TouchSuite.Ink.Core", "bin", config,
-                    "net10.0-windows", "win-x64", "publish", DllName);
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-        }
-
-        return null;
+        return File.Exists(beside) ? beside : null;
     }
 
-    private static string? FindRepositoryRoot()
+    /// <summary>把宿主 settings.json 重新读进 AOT 核心；没有核心时是空操作。</summary>
+    public static void ReloadSettings()
     {
-        string? dir = AppContext.BaseDirectory;
-        while (dir is not null)
-        {
-            if (File.Exists(Path.Combine(dir, "TouchSuite.sln")))
-                return dir;
-            dir = Directory.GetParent(dir)?.FullName;
-        }
-        return null;
+        if (!Available)
+            return;
+        try { tsink_settings_reload(); }
+        catch { /* 旧版核心没有这个导出，忽略 */ }
     }
 
     // ================= 原生导出 =================
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int tsink_version();
+
+    /// <summary>让核心重新读取 settings.json（平滑/笔锋/预测等开关）。</summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void tsink_settings_reload();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr tsink_surface_create(int layered);
@@ -134,7 +130,7 @@ internal static class NativeCanvas
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_layer_begin(IntPtr layer, int id, float x, float y, float width,
-        int r, int g, int b, int a, long ticks);
+        int r, int g, int b, int a, long ticks, int predict);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_layer_extend(IntPtr layer, int id, float x, float y, float width,
@@ -249,8 +245,8 @@ internal static class NativeCanvas
     internal static IntPtr LayerCreateGdi(IntPtr hwnd, int x, int y, int width, int height)
         => Available ? tsink_layer_create_gdi(hwnd, x, y, width, height) : IntPtr.Zero;
 
-    internal static void LayerBegin(IntPtr layer, int id, InkSample s)
-        => tsink_layer_begin(layer, id, s.X, s.Y, s.Width, s.R, s.G, s.B, s.A, s.Ticks);
+    internal static void LayerBegin(IntPtr layer, int id, InkSample s, bool predict)
+        => tsink_layer_begin(layer, id, s.X, s.Y, s.Width, s.R, s.G, s.B, s.A, s.Ticks, predict ? 1 : 0);
 
     internal static void LayerExtend(IntPtr layer, int id, InkSample s)
         => tsink_layer_extend(layer, id, s.X, s.Y, s.Width, s.R, s.G, s.B, s.A, s.Ticks);
@@ -284,12 +280,15 @@ internal static class NativeCanvas
 internal sealed class NativeSurface : IInkSurface
 {
     private IntPtr _surface;
+    private SurfaceWndProcSubclass? _inputHook;
 
     public IntPtr Handle { get; private set; }
     public int X => 0;
     public int Y => 0;
     public int Width { get; }
     public int Height { get; }
+
+    public event Action<IntPtr>? RawInputReceived;
 
     public NativeSurface(bool layered = false)
     {
@@ -299,6 +298,10 @@ internal sealed class NativeSurface : IInkSurface
         _surface = NativeCanvas.SurfaceCreate(layered);
         if (_surface != IntPtr.Zero)
             Handle = NativeCanvas.SurfaceHwnd(_surface);
+
+        // 窗口由 AOT 核心创建，类过程不可直接改；用子类化把 WM_INPUT 转回宿主。
+        if (Handle != IntPtr.Zero)
+            _inputHook = new SurfaceWndProcSubclass(Handle, lParam => RawInputReceived?.Invoke(lParam));
     }
 
     public void SetVisible(bool visible)
@@ -311,9 +314,56 @@ internal sealed class NativeSurface : IInkSurface
     {
         if (_surface == IntPtr.Zero)
             return;
+
+        // 先摘掉子类化，再让核心销毁窗口，避免窗口过程指向已释放的委托。
+        _inputHook?.Dispose();
+        _inputHook = null;
+
         NativeCanvas.SurfaceDestroy(_surface);
         _surface = IntPtr.Zero;
         Handle = IntPtr.Zero;
+    }
+}
+
+/// <summary>
+/// 给非托管/AOT 创建的画布窗口挂一个托管窗口过程，只截 WM_INPUT，其余转给原过程。
+/// </summary>
+internal sealed class SurfaceWndProcSubclass : IDisposable
+{
+    private readonly IntPtr _hwnd;
+    private readonly Win32.WndProc _hook;   // 必须存字段，否则委托被 GC 后回调悬空
+    private IntPtr _prevProc;
+    private readonly Action<IntPtr> _onRawInput;
+
+    public SurfaceWndProcSubclass(IntPtr hwnd, Action<IntPtr> onRawInput)
+    {
+        _hwnd = hwnd;
+        _onRawInput = onRawInput;
+        _hook = Hook;
+
+        _prevProc = Win32.SetWindowLongPtr(hwnd, Win32.GWLP_WNDPROC,
+            Marshal.GetFunctionPointerForDelegate(_hook));
+        if (_prevProc == IntPtr.Zero)
+            Log.Write($"SurfaceWndProcSubclass: 子类化失败 hwnd=0x{hwnd.ToInt64():X} "
+                    + $"err={Marshal.GetLastWin32Error()}");
+    }
+
+    private IntPtr Hook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
+    {
+        if (msg == Win32.WM_INPUT)
+        {
+            _onRawInput(lParam);
+            return IntPtr.Zero;
+        }
+        return Win32.CallWindowProc(_prevProc, hwnd, msg, wParam, lParam);
+    }
+
+    public void Dispose()
+    {
+        if (_prevProc == IntPtr.Zero)
+            return;
+        Win32.SetWindowLongPtr(_hwnd, Win32.GWLP_WNDPROC, _prevProc);
+        _prevProc = IntPtr.Zero;
     }
 }
 
@@ -363,9 +413,9 @@ internal sealed class NativeLayer : IInkLayer
         return true;
     }
 
-    public void Begin(int id, InkSample sample)
+    public void Begin(int id, InkSample sample, bool predict)
     {
-        if (_layer != IntPtr.Zero) NativeCanvas.LayerBegin(_layer, id, sample);
+        if (_layer != IntPtr.Zero) NativeCanvas.LayerBegin(_layer, id, sample, predict);
     }
 
     public void Extend(int id, InkSample sample)

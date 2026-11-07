@@ -51,8 +51,6 @@ public partial class MainWindow : Window
     private int _strokeSeq;
 
     // ---- 输入：RawInput（触摸 HID 自解析 + 鼠标 RAWMOUSE） ----
-    private const int WM_INPUT = 0x00FF;
-
     private bool _rawMouseDown;
     private DispatcherTimer? _rawMouseWatch;
     private DispatcherTimer? _liftWatch;
@@ -61,6 +59,10 @@ public partial class MainWindow : Window
     private HwndSource? _hwndSrc;
     private HwndSourceHook? _wndProcHook;    // 必须存字段，否则委托被 GC 后回调悬空
     private ContactTracker? _tracker;
+
+    /// <summary>跟踪日志用的消息序号与上一消息时刻（--inputtrace）。</summary>
+    private long _traceSeq;
+    private long _lastTraceTicks;
 
     private readonly List<ContactTracker.ContactEvent> _events = new();
     private string _rawInfo = "";
@@ -209,13 +211,13 @@ public partial class MainWindow : Window
         _layerW = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CXSCREEN));
         _layerH = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
         _tracker = new ContactTracker(_layerW, _layerH);
+        if (InputTrace.Enabled)
+            _tracker.Trace = s => InputTrace.Write("K " + s);
         StartLiftWatch();
 
         Log.Write($"[输入] 句柄=0x{_hwnd.ToInt64():X} hook={(_hwndSrc is not null)} "
                 + $"虚拟屏=({_vx},{_vy},{_vw},{_vh}) 墨迹层={_layerW}x{_layerH} "
                 + $"DPI={VisualTreeHelper.GetDpi(this).DpiScaleX:0.##}");
-
-        RegisterRawInput();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -224,6 +226,18 @@ public partial class MainWindow : Window
         {
             RunInputProbe();
             return;
+        }
+
+        // AOT 核心缺失时不再静默回退：明确告知用户，点确定后再走托管实现。
+        if (!NativeCanvas.Available && !App.SelfTest)
+        {
+            Log.Write("[AOT] 未找到或无法加载 TouchSuite.Ink.Core.dll，等待用户确认后回退托管渲染");
+            MessageBox.Show(
+                "未找到或无法加载 AOT 画布核心 TouchSuite.Ink.Core.dll。\n\n"
+                + "点“确定”后将以托管渲染实现继续启动（DComp 不可用时再回退到 ULW + GDI+）。\n\n"
+                + "如果这台机器应该有原生核心，请确认该 DLL 与 TouchSuite.Ink.exe 位于同一目录。",
+                "TouchSuite 画布核心缺失",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
         // 后端选择顺序与 Inkeys 一致：DComp（GPU 合成）→ ULW（分层窗口 + GDI+）。
@@ -297,6 +311,13 @@ public partial class MainWindow : Window
 
         SetAnnotating(true);
 
+        // RawInput 挂到画布窗口：输入报文不再经过 WPF 的 HwndSource 钩子。
+        if (_inkWindow is not null)
+        {
+            _inkWindow.RawInputReceived += OnSurfaceRawInput;
+            RegisterRawInput(_inkWindow.Handle);
+        }
+
         if (App.SelfTest)
             RunSelfTest();
     }
@@ -334,7 +355,7 @@ public partial class MainWindow : Window
             return;
 
         int id = ++_strokeSeq;
-        _layer.Begin(id, new InkSample(300, 300, 9, 26, 111, 235, 255));
+        _layer.Begin(id, new InkSample(300, 300, 9, 26, 111, 235, 255), false);
         for (int i = 0; i < 60; i++)
         {
             float x = 300 + i * 12f;
@@ -358,6 +379,8 @@ public partial class MainWindow : Window
     {
         RawHidTouch.Unregister();
         RawMouseInput.Unregister();
+        if (_inkWindow is not null)
+            _inkWindow.RawInputReceived -= OnSurfaceRawInput;
         _layer?.Dispose();
         _inkWindow?.Dispose();
         Log.Write("MainWindow 已关闭");
@@ -365,27 +388,50 @@ public partial class MainWindow : Window
 
     // ================= 输入：RawInput（触摸 HID + 鼠标 RAWMOUSE） =================
 
-    /// <summary>WM_INPUT 在这里收（hook 委托已存字段，不会被 GC）。</summary>
+    /// <summary>
+    /// 探针模式还没有画布窗口，WM_INPUT 仍从 WPF 窗口进；正常模式下 RawInput 注册在画布窗口上，
+    /// 这里不会再收到报文（见 <see cref="OnSurfaceRawInput"/>）。
+    /// </summary>
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg != WM_INPUT)
-            return IntPtr.Zero;
+        if (msg == Win32.WM_INPUT)
+            DispatchRawInput(lParam);
+        return IntPtr.Zero;
+    }
+
+    /// <summary>画布窗口转发的 WM_INPUT：输入的主路径，不再经过 WPF 的 HwndSource 钩子。</summary>
+    private void OnSurfaceRawInput(IntPtr lParam) => DispatchRawInput(lParam);
+
+    private void DispatchRawInput(IntPtr lParam)
+    {
+        if (InputTrace.Enabled)
+        {
+            long now = Stopwatch.GetTimestamp();
+            double dt = _lastTraceTicks == 0 ? 0 : (now - _lastTraceTicks) * 1000.0 / Stopwatch.Frequency;
+            _lastTraceTicks = now;
+            InputTrace.Messages++;
+            InputTrace.Write($"M seq={_traceSeq++} dt={dt:0.00}ms annot={(_vm.Annotating ? 1 : 0)} "
+                           + $"lparam=0x{lParam.ToInt64():X}");
+        }
 
         _rawWmInputCount++;
         if (!_vm.Annotating)
-            return IntPtr.Zero;
+            return;
 
         // 鼠标用系统预解析的 RAWMOUSE；不是鼠标再交给触摸 HID 自解析。
         if (RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
             OnRawMouse(mouse);
         else
             OnRawInput(lParam);
-        return IntPtr.Zero;
     }
 
     /// <summary>鼠标 RAWMOUSE：坐标统一用 GetCursorPos 的屏幕像素，按键沿做软件兜底。</summary>
     private void OnRawMouse(RawMouseInput.Event mouse)
     {
+        if (InputTrace.Enabled)
+            InputTrace.Write($"MOUSE x={mouse.X} y={mouse.Y} left={mouse.LeftDown} move={mouse.Move} "
+                           + $"down={mouse.Down} up={mouse.Up}");
+
         if (_shapeMenu is { IsOpen: true })
             return;
 
@@ -449,7 +495,7 @@ public partial class MainWindow : Window
     {
         if (_liftWatch is not null)
             return;
-        _liftWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+        _liftWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(10) };
         _liftWatch.Tick += (_, _) =>
         {
             if (_tracker is null || !_vm.Annotating)
@@ -511,12 +557,40 @@ public partial class MainWindow : Window
                 }
             }
 
+            if (InputTrace.Enabled)
+            {
+                InputTrace.Frames++;
+                InputTrace.Contacts += frame.Contacts.Count;
+                InputTrace.Write($"F sub={frame.SubIndex}/{frame.SubCount} zero={(frame.CountZero ? 1 : 0)} "
+                               + $"n={frame.Contacts.Count} dev={RawHidTouch.LastDeviceName}");
+                for (int i = 0; i < frame.Contacts.Count && i < ins.Count; i++)
+                {
+                    RawHidTouch.RawContact c = frame.Contacts[i];
+                    ContactTracker.TrackIn t = ins[i];
+                    InputTrace.Write($"C link={c.Link} cid={(c.HasCid ? c.ContactId.ToString() : "-")} "
+                                   + $"down={(c.Down ? 1 : 0)} raw=({c.XLogical}/{c.XLogMax},{c.YLogical}/{c.YLogMax}) "
+                                   + $"wh=({c.WLogical}/{c.HLogical}) p={c.Pressure01?.ToString("0.###") ?? "-"} "
+                                   + $"-> px=({t.X:0.0},{t.Y:0.0}) size=({t.W:0.0}x{t.H:0.0})");
+                }
+            }
+
             // 最后一个子帧就是"现在"，更早的按均摊间隔往前推
             _pendingSampleTicks = subCount <= 1
                 ? batchNow
                 : batchNow - (subCount - 1 - f) * span / subCount;
 
             _tracker!.Sync(ins, frame.CountZero, _events);
+
+            if (InputTrace.Enabled)
+            {
+                InputTrace.Events += _events.Count;
+                foreach (ContactTracker.ContactEvent e in _events)
+                {
+                    InputTrace.Write($"E id={e.StableId} kind={e.Kind} pos=({e.X:0.0},{e.Y:0.0}) "
+                                   + $"size=({e.W:0.0}x{e.H:0.0}) p={e.Pressure01:0.###}");
+                }
+            }
+
             FeedEvents();
         }
         _pendingSampleTicks = 0;
@@ -524,6 +598,8 @@ public partial class MainWindow : Window
         if (_probeFrames % 240 == 0)
         {
             _rawInfo = $"HID 0x0D RIDEV_INPUTSINK 消息={_probeFrames} {_tracker!.Describe()}";
+            if (InputTrace.Enabled)
+                InputTrace.Write($"S frames={_probeFrames} {_tracker.Describe()}");
             UpdateStatus();
         }
     }
@@ -571,6 +647,15 @@ public partial class MainWindow : Window
         foreach (ContactTracker.ContactEvent e in _events)
         {
             var p = new Point(e.X, e.Y);
+
+            if (InputTrace.Enabled)
+            {
+                bool palm = _vm.PalmEraseEnabled && e.W >= PalmMinSizePx && e.H >= PalmMinSizePx;
+                InputTrace.Write($"D id={e.StableId} kind={e.Kind} pos=({e.X:0.0},{e.Y:0.0}) "
+                               + $"size=({e.W:0.0}x{e.H:0.0}) p={e.Pressure01:0.###} palm={palm} "
+                               + $"gestActive={_gestureActive} cand={_gestureCandidate} "
+                               + $"stroke={_strokeOfPointer.GetValueOrDefault(e.StableId, -1)} ");
+            }
 
             // 手势余波：pair 已抬起但还有手指按着时，不画也不重新起手，等全部抬起。
             if (_gestureIgnore.Contains(e.StableId))
@@ -879,6 +964,8 @@ public partial class MainWindow : Window
     private void ArmGesture(double midMove, double spanDelta, double angleDelta)
     {
         int a = _gestureCandA, b = _gestureCandB;
+        if (InputTrace.Enabled)
+            InputTrace.Write($"G arm a={a} b={b} mid={midMove:0.0} span={spanDelta:0.0} angle={angleDelta:0.0}");
         Point pa = _gestureCandCurA, pb = _gestureCandCurB;
 
         CancelPointerStroke(a);
@@ -911,6 +998,9 @@ public partial class MainWindow : Window
     /// </summary>
     private void CancelGestureCandidate(int lifter)
     {
+        if (InputTrace.Enabled)
+            InputTrace.Write($"G cancelCand lifter={lifter} a={_gestureCandA} b={_gestureCandB}");
+
         bool writingFinger = lifter == _gestureCandA;
         int other = writingFinger ? _gestureCandB : _gestureCandA;
         // 自动模式下第二指本来就在正常书写，别把它塞进忽略集合 —— 那样它的 Up 会被吞掉，湿墨永远不结束。
@@ -961,6 +1051,8 @@ public partial class MainWindow : Window
     private void FinishGesture(int lifted)
     {
         int remaining = lifted == _gestureA ? _gestureB : _gestureA;
+        if (InputTrace.Enabled)
+            InputTrace.Write($"G finish lifted={lifted} remaining={remaining}");
         _gestureActive = false;
         _gestureCurrent.Clear();
         _gestureLast.Clear();
@@ -973,9 +1065,10 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// 注册 RawInput：触摸 HID（WM_INPUT 自解析）+ 鼠标 RAWMOUSE。
+    /// <paramref name="target"/> 是接收 WM_INPUT 的窗口：正常模式是画布窗口，探针模式是 WPF 窗口。
     /// 注册失败不静默，状态栏会显示实际生效情况；鼠标注册失败时鼠标不能落笔。
     /// </summary>
-    private void RegisterRawInput()
+    private void RegisterRawInput(IntPtr target)
     {
         _tracker?.Reset();
         _rawInfo = "";
@@ -985,11 +1078,11 @@ public partial class MainWindow : Window
         StopRawMouseWatch();
         _rawMouseDown = false;
 
-        if (_hwnd == IntPtr.Zero)
+        if (target == IntPtr.Zero)
         {
-            _rawInfo = "窗口句柄为空";
+            _rawInfo = "画布窗口句柄为空";
         }
-        else if (!RawHidTouch.Register(_hwnd, out int win32Error))
+        else if (!RawHidTouch.Register(target, out int win32Error))
         {
             _rawInfo = $"RawInput 注册失败 err={win32Error}";
             Log.Write($"[输入源] RawInput 注册失败 err={win32Error}");
@@ -1016,7 +1109,7 @@ public partial class MainWindow : Window
             if (!devices.Exists(d => d.HasWidth && d.HasHeight))
                 Log.Write("[输入源] 提示：本机设备未声明接触宽高(0x0D:0x48/0x49)，接触尺寸拿不到");
 
-            if (RawMouseInput.Register(_hwnd, out int mouseError))
+            if (RawMouseInput.Register(target, out int mouseError))
             {
                 _mouseRawOk = true;
                 _rawInfo += " + 鼠标 RAWMOUSE";
@@ -1028,7 +1121,7 @@ public partial class MainWindow : Window
             }
         }
 
-        Log.Write($"[输入源] RawInput：{_rawInfo}");
+        Log.Write($"[输入源] RawInput：{_rawInfo} target=0x{target.ToInt64():X}");
         UpdateStatus();
     }
 
@@ -1039,7 +1132,7 @@ public partial class MainWindow : Window
     {
         Log.Write("[探针] 输入源=RawInput，开始收集 10 秒（请在这 10 秒内触摸屏幕）……");
         SetAnnotating(true);            // hook 里的输入处理受这个门控（探针也要收报文）
-        RegisterRawInput();
+        RegisterRawInput(_hwnd);        // 探针模式没有画布窗口，临时挂回 WPF 窗口
         _probeWatch = Stopwatch.StartNew();
 
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
@@ -1162,10 +1255,16 @@ public partial class MainWindow : Window
         _strokeStart[pointerId] = screenPx;
         _strokeDownTicks[pointerId] = Environment.TickCount64;
         _strokeFirstMoveTicks[pointerId] = 0;
-        _layer.Begin(strokeId, firstSample);
+        // 预测按输入源分开：触摸屏与鼠标各自独立开关。
+        bool predict = src == 0 ? InkSettings.PredictionMouse : InkSettings.PredictionTouch;
+        _layer.Begin(strokeId, firstSample, predict);
         Log.Write($"[落笔] 触点={pointerId} 来源={SourceName(src)} 笔画={strokeId} "
                 + $"px=({screenPx.X:0.#},{screenPx.Y:0.#}) 压感={pressure:0.##} 宽度={_vm.StrokeWidth:0.#} "
                 + $"接触尺寸={contactWpx:0.#}x{contactHpx:0.#}px 同时在场={_strokeOfPointer.Count}");
+        if (InputTrace.Enabled)
+            InputTrace.Write($"SD id={pointerId} stroke={strokeId} src={SourceName(src)} "
+                           + $"pos=({screenPx.X:0.0},{screenPx.Y:0.0}) p={pressure:0.###} "
+                           + $"size=({contactWpx:0.0}x{contactHpx:0.0})");
     }
 
     /// <summary>来源代码：0=鼠标，1=RawInput。用于互斥自检与日志。</summary>
@@ -1246,6 +1345,10 @@ public partial class MainWindow : Window
 
     private void PointerUp(int pointerId)
     {
+        if (InputTrace.Enabled)
+            InputTrace.Write($"SU id={pointerId} stroke={_strokeOfPointer.GetValueOrDefault(pointerId, -1)} "
+                           + $"gest={_gestureActive} palm={_palmPointers.Contains(pointerId)}");
+
         HideEraserCursor(pointerId);
         if (_gestureActive && (pointerId == _gestureA || pointerId == _gestureB))
         {
@@ -1414,7 +1517,7 @@ public partial class MainWindow : Window
 
         int id = ++_strokeSeq;
         var first = prototype with { X = (float)path[0].X, Y = (float)path[0].Y, Ticks = 0 };
-        _layer.Begin(id, first);
+        _layer.Begin(id, first, false);
         for (int i = 1; i < path.Count; i++)
             _layer.Extend(id, first with { X = (float)path[i].X, Y = (float)path[i].Y });
         _layer.End(id);
@@ -1948,7 +2051,7 @@ public partial class MainWindow : Window
             return;
 
         int id = ++_strokeSeq;
-        _layer.Begin(id, samples[0]);
+        _layer.Begin(id, samples[0], false);
         for (int i = 1; i < samples.Count; i++)
             _layer.Extend(id, samples[i]);
         _layer.End(id);
@@ -1983,6 +2086,8 @@ public partial class MainWindow : Window
         _widthScale = InkSettings.WidthScale;
         _pressureInfluence = InkSettings.PressureInfluence;
         _eraserAreaSize = InkSettings.EraserAreaSize;
+        // AOT 核心有自己的一份 InkSettings 静态状态，必须显式让它重读文件。
+        NativeCanvas.ReloadSettings();
         UpdateStatus();
     }
 

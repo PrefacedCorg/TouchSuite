@@ -50,6 +50,11 @@ internal sealed class InkStroke
     /// <summary>位置模型（弹簧 + wobble + 固定间隔重采样）。关掉平滑或没有时间戳时为 null，直接用原始点。</summary>
     public StrokeModeler? Modeler { get; init; }
 
+    /// <summary>
+    /// 这条笔画是否允许实时预测。按输入源区分：触摸屏预测 / 鼠标预测各自独立开关。
+    /// </summary>
+    public bool Predict { get; init; } = true;
+
     /// <summary>线擦的"待删除"标记：拖动经过时先半透明显示，抬手才真正删除。</summary>
     public bool PendingErase { get; set; }
 
@@ -80,7 +85,7 @@ internal sealed record UndoEntry(IReadOnlyList<InkStroke> Added, IReadOnlyList<I
 
 /// <summary>喂给渲染线程的命令（不可变，跨线程传递，所以不会共享可变状态）。</summary>
 internal abstract record InkCommand;
-internal sealed record CmdBegin(int Id, InkSample S) : InkCommand;
+internal sealed record CmdBegin(int Id, InkSample S, bool Predict) : InkCommand;
 internal sealed record CmdExtend(int Id, InkSample S) : InkCommand;
 internal sealed record CmdEnd(int Id) : InkCommand;
 internal sealed record CmdCancel(int Id) : InkCommand;
@@ -112,7 +117,7 @@ internal interface IInkLayer : IDisposable
 
     bool Initialize();
 
-    void Begin(int id, InkSample sample);
+    void Begin(int id, InkSample sample, bool predict);
     void Extend(int id, InkSample sample);
     void End(int id);
     /// <summary>撤销一根尚未抬起的笔画（双指手势起手时取消第一指墨迹）。</summary>
@@ -154,6 +159,13 @@ internal interface IInkSurface : IDisposable
     int Y { get; }
     int Width { get; }
     int Height { get; }
+
+    /// <summary>
+    /// 画布窗口收到的 WM_INPUT（RawInput）报文。参数是 WM_INPUT 的 lParam。
+    /// 输入注册到画布而不是 WPF 窗口后，由画布的窗口过程转发到这里。
+    /// </summary>
+    event Action<IntPtr>? RawInputReceived;
+
     void SetVisible(bool visible);
 }
 
@@ -169,7 +181,7 @@ internal abstract class InkLayerBase : IInkLayer
 
     public int AllocateId() => Interlocked.Increment(ref _nextId);
 
-    public void Begin(int id, InkSample sample) => Post(new CmdBegin(id, sample));
+    public void Begin(int id, InkSample sample, bool predict) => Post(new CmdBegin(id, sample, predict));
     public void Extend(int id, InkSample sample) => Post(new CmdExtend(id, sample));
     public void End(int id) => Post(new CmdEnd(id));
     public void Cancel(int id) => Post(new CmdCancel(id));

@@ -28,6 +28,12 @@ internal static class Win32
     public const int WM_NCHITTEST = 0x0084;
     public static readonly IntPtr HTTRANSPARENT = new(-1);
 
+    /// <summary>RawInput 报文消息：由注册时指定的 hwndTarget 接收。</summary>
+    public const int WM_INPUT = 0x00FF;
+
+    /// <summary>窗口过程指针的索引（64 位取 GWLP_WNDPROC）。</summary>
+    public const int GWLP_WNDPROC = -4;
+
     public delegate IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
     // 注意：必须显式 Unicode —— 结构体里的字符串字段默认按 ANSI 编组，
@@ -69,6 +75,9 @@ internal static class Win32
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
     public static extern IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr value);
+
+    [DllImport("user32.dll", EntryPoint = "CallWindowProcW")]
+    public static extern IntPtr CallWindowProc(IntPtr prevWndProc, IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int index);

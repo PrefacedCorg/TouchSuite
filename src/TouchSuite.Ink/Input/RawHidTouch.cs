@@ -137,6 +137,12 @@ internal static class RawHidTouch
     /// <summary>最近一条解不出来的报文来自哪个设备句柄（IntPtr.Zero = 上一条成功解出）。上层据此重扫。</summary>
     public static IntPtr LastUnknownDevice;
 
+    /// <summary>诊断跟踪回调（--inputtrace 时由宿主挂上；核心/NativeAOT 侧保持 null）。</summary>
+    public static Action<string>? Trace { get; set; }
+
+    /// <summary>最近一条成功解出的设备名，供上层跟踪日志标注来源。</summary>
+    public static string LastDeviceName { get; private set; } = "";
+
     private static IntPtr _loggedUnknown = IntPtr.Zero;
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -428,15 +434,20 @@ internal static class RawHidTouch
                 {
                     _loggedUnknown = hDevice;
                     Log.Write($"[RawInput] 未知设备句柄=0x{hDevice.ToInt64():X}，本条报文丢弃（等重扫把设备补进表）");
+                    Trace?.Invoke($"unknown hwnd=0x{hDevice.ToInt64():X} dropped");
                 }
                 return false;
             }
             LastUnknownDevice = IntPtr.Zero;
+            LastDeviceName = ctx.Name;
 
             uint sizeHid = (uint)Marshal.ReadInt32(buf, (int)header);
             uint reportCount = (uint)Marshal.ReadInt32(buf, (int)header + 4);
             if (sizeHid == 0 || reportCount == 0)
                 return false;
+
+            Trace?.Invoke($"msg dev={ctx.Name} size={sizeHid} reports={reportCount} "
+                        + $"pending={ctx.PendingNeed} links={ctx.Links.Length} tipLinks={ctx.TipSwitchLinks.Count}");
 
             IntPtr dataPtr = buf + (int)header + 8;
             var reports = new List<byte[]>((int)reportCount);
@@ -452,6 +463,8 @@ internal static class RawHidTouch
             long nowMs = Environment.TickCount64;
             if (ctx.PendingNeed > 0 && nowMs - ctx.PendingSinceMs > PendingTimeoutMs)
             {
+                Trace?.Invoke($"pendingTimeout need={ctx.PendingNeed} got={ctx.Pending.Count} "
+                            + $"age={nowMs - ctx.PendingSinceMs}ms");
                 if (ctx.Pending.Count > 0)
                 {
                     frames.Add(new RawFrame(0, 1, false, ctx.Pending.ToArray()));
@@ -476,6 +489,9 @@ internal static class RawHidTouch
                 bool hasCount = TryReadContactCount(ctx, report, out uint count);
                 int total = hasCount ? (int)count : contacts.Count;
 
+                Trace?.Invoke($"report i={i}/{reports.Count} links={contacts.Count} total={total} "
+                            + $"countZero={hasCount && count == 0} pendingNeed={ctx.PendingNeed}");
+
                 // ===== 延迟模式续报（接触数 = 0，但报文里带着按下的触点）=====
                 // 这类报文既不是头帧也不是抬手，只能并进挂着的那一组。
                 if (ctx.PendingNeed > 0)
@@ -489,6 +505,7 @@ internal static class RawHidTouch
 
                     if (ctx.Pending.Count >= ctx.PendingNeed)
                     {
+                        Trace?.Invoke($"delayFlush got={ctx.Pending.Count} need={ctx.PendingNeed}");
                         frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray()));
                         ctx.HadPress = true;
                         ctx.Pending.Clear();
@@ -496,11 +513,15 @@ internal static class RawHidTouch
                         continue;
                     }
                     if (added)
+                    {
+                        Trace?.Invoke($"delayCont got={ctx.Pending.Count} need={ctx.PendingNeed}");
                         continue;                          // 还差几根，继续等续报
+                    }
 
                     // 续报没带来新手指（多半是手指抬走了）→ 这一组到此为止
                     if (ctx.Pending.Count > 0)
                     {
+                        Trace?.Invoke($"delayGiveUp got={ctx.Pending.Count} need={ctx.PendingNeed}");
                         frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray()));
                         ctx.HadPress = true;
                     }
@@ -513,6 +534,7 @@ internal static class RawHidTouch
                 // 只有"手指比槽位多"才会这样（正常情况下悬停的手指也算进接触数，但不会超过槽位数）。
                 if (total > ctx.Links.Length && contacts.Count > 0)
                 {
+                    Trace?.Invoke($"delayHead total={total} slots={ctx.Links.Length} links={contacts.Count}");
                     ctx.Pending.Clear();
                     foreach (RawContact c in contacts)
                         AddUnique(ctx.Pending, c);
@@ -537,6 +559,7 @@ internal static class RawHidTouch
                 // 那些残留绝不能当"新按下"发出去，否则会凭空多出一笔、或者把旧轨道拖住不放。
                 if (countZero)
                 {
+                    Trace?.Invoke($"lift countZero hadPress={ctx.HadPress}");
                     if (!ctx.HadPress)
                         continue;                       // 本来就没按下：这一帧什么都不用做
                     EmitLift(ctx, report, i, reports.Count, frames);
@@ -547,6 +570,7 @@ internal static class RawHidTouch
                 {
                     // 没有接触数可用（有些设备不声明 0x54），或者接触数 > 0 但一根都没真的按下。
                     // 只要上一帧还有按压，这就是抬手。
+                    Trace?.Invoke($"lift noContact hadPress={ctx.HadPress}");
                     if (!ctx.HadPress)
                         continue;
                     EmitLift(ctx, report, i, reports.Count, frames);
@@ -554,6 +578,7 @@ internal static class RawHidTouch
                 }
 
                 // 真的有按下的触点
+                Trace?.Invoke($"frame i={i}/{reports.Count} links={contacts.Count} total={total}");
                 frames.Add(new RawFrame(i, reports.Count, false, contacts));
                 ctx.HadPress = true;
             }

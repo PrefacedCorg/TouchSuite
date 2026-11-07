@@ -8,7 +8,8 @@ namespace TouchSuite.Ink;
 internal sealed class InkSettingsData
 {
     public bool DComp { get; set; } = true;        // 是否用 DComp（GPU）墨迹层；关掉则退回 WPF 层
-    public bool Prediction { get; set; } = true;   // 笔迹预测（外推笔尖）
+    public bool PredictionTouch { get; set; } = true; // 触摸屏笔迹预测（外推笔尖）
+    public bool PredictionMouse { get; set; } = true; // 鼠标笔迹预测（外推笔尖）
     public bool Smoothing { get; set; } = true;    // 二次贝塞尔平滑
     public bool Taper { get; set; } = true;        // 笔锋（收笔渐细）
 
@@ -27,8 +28,21 @@ internal sealed class InkSettingsData
 
 internal static class InkSettings
 {
-    private static readonly string FilePath =
-        Path.Combine(AppContext.BaseDirectory, "settings.json");
+    /// <summary>
+    /// 配置文件路径。
+    /// <para>NativeAOT 模块里的 <c>AppContext.BaseDirectory</c> 指向 dotnet 安装目录，
+    /// 不是宿主 exe 目录；宿主在加载核心前会写入 <c>TSINK_HOST_DIR</c>，这里优先用它，
+    /// 保证宿主和核心读写的是同一个 settings.json。</para>
+    /// </summary>
+    private static string FilePath
+    {
+        get
+        {
+            string? hostDir = Environment.GetEnvironmentVariable("TSINK_HOST_DIR");
+            string dir = string.IsNullOrWhiteSpace(hostDir) ? AppContext.BaseDirectory : hostDir;
+            return Path.Combine(dir, "settings.json");
+        }
+    }
 
     private static InkSettingsData _data = new();
 
@@ -38,10 +52,16 @@ internal static class InkSettings
         set => _data.DComp = value;
     }
 
-    public static bool Prediction
+    public static bool PredictionTouch
     {
-        get => _data.Prediction;
-        set => _data.Prediction = value;
+        get => _data.PredictionTouch;
+        set => _data.PredictionTouch = value;
+    }
+
+    public static bool PredictionMouse
+    {
+        get => _data.PredictionMouse;
+        set => _data.PredictionMouse = value;
     }
 
     public static bool Smoothing
@@ -105,7 +125,10 @@ internal static class InkSettings
 
             string json = File.ReadAllText(FilePath);
             DComp = ReadBool(json, nameof(InkSettingsData.DComp), DComp);
-            Prediction = ReadBool(json, nameof(InkSettingsData.Prediction), Prediction);
+            // 兼容旧版单个 Prediction：没写新键时沿用它。
+            bool legacyPrediction = ReadBool(json, "Prediction", true);
+            PredictionTouch = ReadBool(json, nameof(InkSettingsData.PredictionTouch), legacyPrediction);
+            PredictionMouse = ReadBool(json, nameof(InkSettingsData.PredictionMouse), legacyPrediction);
             Smoothing = ReadBool(json, nameof(InkSettingsData.Smoothing), Smoothing);
             Taper = ReadBool(json, nameof(InkSettingsData.Taper), Taper);
             WidthMode = (int)ReadNumber(json, nameof(InkSettingsData.WidthMode), WidthMode);
@@ -129,7 +152,8 @@ internal static class InkSettings
             var sb = new StringBuilder();
             sb.Append("{\n");
             sb.Append("  \"DComp\": ").Append(Bool(DComp)).Append(",\n");
-            sb.Append("  \"Prediction\": ").Append(Bool(Prediction)).Append(",\n");
+            sb.Append("  \"PredictionTouch\": ").Append(Bool(PredictionTouch)).Append(",\n");
+            sb.Append("  \"PredictionMouse\": ").Append(Bool(PredictionMouse)).Append(",\n");
             sb.Append("  \"Smoothing\": ").Append(Bool(Smoothing)).Append(",\n");
             sb.Append("  \"Taper\": ").Append(Bool(Taper)).Append(",\n");
             sb.Append("  \"WidthMode\": ").Append(WidthMode.ToString(CultureInfo.InvariantCulture)).Append(",\n");

@@ -454,7 +454,13 @@ internal sealed class DCompInkLayer : InkLayerBase
                         modeler = new StrokeModeler();
                         modeler.Reset(b.S);
                     }
-                    var stroke = new InkStroke { Id = b.Id, Points = new List<InkSample> { b.S }, Modeler = modeler };
+                    var stroke = new InkStroke
+                    {
+                        Id = b.Id,
+                        Points = new List<InkSample> { b.S },
+                        Modeler = modeler,
+                        Predict = b.Predict,
+                    };
                     stroke.Bounds = b.S.BoundsAt();
                     _strokes.Add(stroke);
                     _active[b.Id] = stroke;
@@ -905,7 +911,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// </summary>
     private void UpdatePrediction(InkStroke st)
     {
-        if (!InkSettings.Prediction || st.Modeler is not { } modeler)
+        if (!st.Predict || st.Modeler is not { } modeler)
         {
             ClearPrediction();
             return;

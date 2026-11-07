@@ -15,13 +15,11 @@
           <StackPanel Margin="16">
             <TextBlock Text="墨迹层" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,8" />
             <CheckBox x:Name="ChkDComp" Content="DComp 墨迹层（GPU）" Margin="0,0,0,4" Click="OnToggle" />
-            <TextBlock Text="关闭后改用 WPF 层，重启生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
+            <TextBlock Text="关闭后改用 ULW + GDI+ 回退层，重启生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
 
             <TextBlock Text="笔迹预测" Margin="0,0,0,4" FontWeight="SemiBold" />
-            <ComboBox x:Name="CmbPrediction" Margin="0,0,0,4" Width="360" HorizontalAlignment="Left" SelectionChanged="OnPredictionChanged">
-              <ComboBoxItem Content="关闭（无外推，最接近直接跟手）" />
-              <ComboBoxItem Content="开启（当前：外推笔尖）" />
-            </ComboBox>
+            <CheckBox x:Name="ChkPredictTouch" Content="启用触摸屏预测" Margin="0,0,0,4" Click="OnPredictionChanged" />
+            <CheckBox x:Name="ChkPredictMouse" Content="启用鼠标预测" Margin="0,0,0,8" Click="OnPredictionChanged" />
             <TextBlock Text="仅 DComp 墨迹层生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
 
             <CheckBox x:Name="ChkSmoothing" Content="平滑（贝塞尔）" Margin="0,0,0,8" Click="OnToggle" />
