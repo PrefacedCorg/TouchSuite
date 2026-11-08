@@ -45,6 +45,9 @@ internal sealed class InkSurfaceWindow : IInkSurface
     public void SetMouseHost(IMouseHost host) => _mouseRouter = new NativeMouseRouter(host);
     public void SetToolbarHits(IReadOnlyList<ToolbarHit> hits) => _mouseRouter?.SetToolbarHits(hits);
 
+    /// <summary>独立输入线程投递来的鼠标报文：和窗口过程里的 WM_INPUT 走同一套路由。</summary>
+    public void MouseEvent(RawMouseInput.Event e) => _mouseRouter?.TryHandle(e);
+
     /// <param name="layered">
     /// true 时创建 WS_EX_LAYERED 窗口，供 ULW（UpdateLayeredWindow）回退后端使用；
     /// DComp 后端必须用非分层窗口（DComp 管线不能挂在 layered 窗口上）。

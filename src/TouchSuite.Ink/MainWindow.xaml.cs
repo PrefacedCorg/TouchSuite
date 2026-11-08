@@ -473,6 +473,7 @@ public partial class MainWindow : Window, IMouseHost
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        RawMouseInputThread.Stop();
         RawHidTouch.Unregister();
         RawMouseInput.Unregister();
         if (_inkWindow is not null)
@@ -492,6 +493,8 @@ public partial class MainWindow : Window, IMouseHost
     {
         if (msg == Win32.WM_INPUT)
             DispatchRawInput(lParam);
+        else if (msg == RawMouseInputThread.WakeMessage)
+            DrainMouseInput();
         else if (msg == Win32.WM_SETTINGCHANGE)
         {
             // 用户可能在"鼠标指针"设置里换了指针方案，软件光标要跟着换。
@@ -503,6 +506,35 @@ public partial class MainWindow : Window, IMouseHost
 
     /// <summary>画布窗口转发的 WM_INPUT：输入的主路径，不再经过 WPF 的 HwndSource 钩子。</summary>
     private void OnSurfaceRawInput(IntPtr lParam) => DispatchRawInput(lParam);
+
+    /// <summary>独立输入线程投递过来的一批鼠标报文（按键全保留，移动每只鼠标最多 4 条）。</summary>
+    private readonly List<RawMouseInput.Event> _mouseBatch = new();
+
+    /// <summary>UI 线程取走输入线程归并好的鼠标事件，再交给和 WM_INPUT 完全相同的路由。</summary>
+    private void DrainMouseInput()
+    {
+        if (!RawMouseInputThread.Drain(_mouseBatch))
+            return;
+
+        // 每条报文带着输入线程记下的真实时刻：批量处理时如果都用"处理时刻"，
+        // 一批事件会拿到同一个 dt=0，笔迹建模直接失效（退化成原始折线）。
+        try
+        {
+            foreach (RawMouseInput.Event e in _mouseBatch)
+            {
+                _pendingSampleTicks = e.Ticks;
+                if (_inkWindow is not null)
+                    _inkWindow.MouseEvent(e);
+                else
+                    OnRawMouse(e);
+            }
+        }
+        finally
+        {
+            _pendingSampleTicks = 0;
+            _mouseBatch.Clear();
+        }
+    }
 
     private void DispatchRawInput(IntPtr lParam)
     {
@@ -1769,15 +1801,15 @@ public partial class MainWindow : Window, IMouseHost
             if (!devices.Exists(d => d.HasWidth && d.HasHeight))
                 Log.Write("[输入源] 提示：本机设备未声明接触宽高(0x0D:0x48/0x49)，接触尺寸拿不到");
 
-            if (RawMouseInput.Register(target, out int mouseError))
+            if (RawMouseInputThread.Start(_hwnd))
             {
                 _mouseRawOk = true;
-                _rawInfo += " + 鼠标 RAWMOUSE";
-                Log.Write("[输入源] 鼠标 RawInput 预解析注册成功（RAWMOUSE）");
+                _rawInfo += " + 鼠标 RAWMOUSE(独立线程)";
+                Log.Write("[输入源] 鼠标 RawInput 已在独立输入线程注册（RAWMOUSE）");
             }
             else
             {
-                Log.Write($"[输入源] 鼠标 RawInput 注册失败 err={mouseError}，鼠标无法落笔");
+                Log.Write("[输入源] 鼠标输入线程启动失败，鼠标无法落笔");
             }
         }
 

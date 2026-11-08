@@ -212,8 +212,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                 {
                     if (Queue.TryTake(out InkCommand? pended, PredictTickMs))
                         Process(pended!);
-                    else
-                        RefreshPrediction();
+                    // 没等到命令也继续往下走：Present 里会按"距最后输入的时间"把预测尾巴缩回去
                 }
                 else
                 {
@@ -1082,14 +1081,15 @@ internal sealed class DCompInkLayer : InkLayerBase
         foreach (InkStroke st in _strokes)
         {
             if (st.Bounds.Intersects(dirty))
-                AppendD3DStroke(dst, ref written, needed, st.Points, st.LiveWidths, st.LiveFrom, dirty, canvasW, canvasH);
+                AppendD3DStroke(dst, ref written, needed, st.Points, st.LiveWidths, st.LiveFrom, dirty, canvasW, canvasH,
+                    st.PendingErase ? PendingEraseOpacity : 1f);
         }
         if (_predictActive && _predictPts.Count >= 2)
-            AppendD3DStroke(dst, ref written, needed, _predictPts, _predictWidths, 0, dirty, canvasW, canvasH);
+            AppendD3DStroke(dst, ref written, needed, _predictPts, _predictWidths, 0, dirty, canvasW, canvasH, 1f);
         foreach (InkStroke st in _previews.Values)
         {
             if (st.Bounds.Intersects(dirty))
-                AppendD3DStroke(dst, ref written, needed, st.Points, null, -1, dirty, canvasW, canvasH);
+                AppendD3DStroke(dst, ref written, needed, st.Points, null, -1, dirty, canvasW, canvasH, 1f);
         }
 
         var unmap = Vtbl.Slot<Vtbl.ContextUnmap>(ctx, Gfx.SlotContextUnmap);
@@ -1159,7 +1159,8 @@ internal sealed class DCompInkLayer : InkLayerBase
     }
 
     private static unsafe void AppendD3DStroke(float* dst, ref int vertexCount, int maxVertices,
-        List<InkSample> pts, float[]? live, int liveFrom, RectI region, float canvasW, float canvasH)
+        List<InkSample> pts, float[]? live, int liveFrom, RectI region, float canvasW, float canvasH,
+        float opacity)
     {
         for (int i = 0; i + 1 < pts.Count; i++)
         {
@@ -1180,7 +1181,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             float x0 = l * 2f / canvasW - 1f, x1 = r * 2f / canvasW - 1f;
             float y0 = 1f - t * 2f / canvasH, y1 = 1f - bo * 2f / canvasH;
 
-            float alpha = a.A / 255f;
+            float alpha = a.A / 255f * opacity;
             float cr = a.R / 255f * alpha, cg = a.G / 255f * alpha, cb = a.B / 255f * alpha;
 
             float* v = dst + vertexCount * 12;
@@ -1275,10 +1276,11 @@ internal sealed class DCompInkLayer : InkLayerBase
                         stroke.Bounds = RectI.Union(stroke.Bounds, appended);
                     }
 
-                    // 收锋会改动"笔尖附近"那几段，尾部若干采样一起标脏，否则旧笔尖会留成一条细线
-                    MarkDirty(RectI.Union(TailBounds(stroke), appended));
-                    UpdatePrediction(stroke);
-                    break;
+                // 收锋会改动"笔尖附近"那几段，尾部若干采样一起标脏，否则旧笔尖会留成一条细线
+                MarkDirty(RectI.Union(TailBounds(stroke), appended));
+                // 预测只在 Present 里算：它是"呈现时"的视觉尾巴，跟着每条输入重算没有意义，
+                // 800~1000Hz 鼠标时这甚至是渲染线程最大的单样本开销。
+                break;
                 }
             case CmdEnd end:
                 {
@@ -1811,6 +1813,9 @@ internal sealed class DCompInkLayer : InkLayerBase
 
     private void Present()
     {
+        // 预测尾巴按当前时刻现算：还没抬手就保持/收缩，抬手后 _liveStroke 已清空，自然不画。
+        RefreshPrediction();
+
         // 湿墨每帧都要重算笔尖：收锋会随新输入前移、随停手收缩，不重算的话
         // 屏幕上看到的是"写时满宽、抬手才收细"，形状对不上。
         UpdateLiveTaper();

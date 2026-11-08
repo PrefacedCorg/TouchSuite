@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace TouchSuite.Ink;
@@ -25,10 +26,14 @@ internal static class RawMouseInput
     /// <summary>软件合成点击的标记：带这个 ulExtraInformation 的报文不再当成物理输入。</summary>
     public const uint InjectedMarker = 0x54534D31;
 
+    /// <summary>
+    /// 一条已解析的鼠标报文。<c>Ticks</c> 是解析时刻的 QPC：独立输入线程一收到就记，
+    /// UI 线程批量处理时用它还原真实采样间隔，否则一批事件会拿到同一个时刻、建模整个失效。
+    /// </summary>
     public readonly record struct Event(IntPtr Device, int PointerId,
         int X, int Y, bool Down, bool Up, bool Move,
         ushort ButtonFlags, uint Extra, bool LeftDown,
-        ushort Flags = 0, int RawX = 0, int RawY = 0, bool Injected = false);
+        ushort Flags = 0, int RawX = 0, int RawY = 0, bool Injected = false, long Ticks = 0);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICE
@@ -92,8 +97,20 @@ internal static class RawMouseInput
     }
 
     private static readonly Dictionary<IntPtr, DeviceState> _devices = new();
+
+    /// <summary>_devices 跨线程访问（输入线程解析 / UI 线程查询），所有访问都走这把锁。</summary>
+    private static readonly object DeviceGate = new();
     private static int _nextPointerId;
     private static bool _registered;
+
+    /// <summary>
+    /// GetRawInputData 的复用缓冲：高回报率鼠标（800~1000Hz）每秒上千条报文，
+    /// 每条都 AllocHGlobal/FreeHGlobal 会把线程拖慢，这里只增不减。
+    /// <para>鼠标在独立输入线程解析、触摸在 UI 线程解析，两边的窗口过程都会调 TryRead，
+    /// 所以缓冲必须是<b>每线程</b>一份，否则两个线程会写同一块内存。</para>
+    /// </summary>
+    [ThreadStatic] private static IntPtr _buffer;
+    [ThreadStatic] private static int _bufferSize;
 
     public static bool IsLeftButtonDown => (GetAsyncKeyState(0x01) & 0x8000) != 0;
 
@@ -101,27 +118,50 @@ internal static class RawMouseInput
     public static void ResetButtons()
     {
         bool down = IsLeftButtonDown;
-        foreach (DeviceState st in _devices.Values)
-            st.LeftDown = down;
+        lock (DeviceGate)
+        {
+            foreach (DeviceState st in _devices.Values)
+                st.LeftDown = down;
+        }
     }
 
-    public static void ForgetDevice(IntPtr device) => _devices.Remove(device);
+    public static void ForgetDevice(IntPtr device)
+    {
+        lock (DeviceGate)
+            _devices.Remove(device);
+    }
 
     /// <summary>
     /// 系统指针模式：坐标直接取 GetCursorPos（真实指针位置，含系统加速），
     /// 这样单鼠标时墨迹跟随可见的系统光标，而不是裸计数累计出来的虚拟位置。
+    /// <para>输入线程每个报文都会读它，UI 线程改设置，声明成 volatile 避免读到旧值。</para>
     /// </summary>
-    public static bool UseSystemPointerPosition { get; set; } = true;
+    private static volatile bool _useSystemPointerPosition = true;
+    public static bool UseSystemPointerPosition
+    {
+        get => _useSystemPointerPosition;
+        set => _useSystemPointerPosition = value;
+    }
 
     /// <summary>本次运行里见过的物理鼠标数量（首次上报后才计入，只增不减）。</summary>
-    public static int DeviceCount => _devices.Count;
+    public static int DeviceCount
+    {
+        get
+        {
+            lock (DeviceGate)
+                return _devices.Count;
+        }
+    }
 
     /// <summary>所有已见鼠标的虚拟位置快照（切换多鼠标时用来立刻摆出软件光标）。</summary>
     public static List<(int Id, int X, int Y)> SnapshotPositions()
     {
-        var result = new List<(int, int, int)>(_devices.Count);
-        foreach (DeviceState st in _devices.Values)
-            result.Add((st.PointerId, st.X, st.Y));
+        var result = new List<(int, int, int)>(DeviceCount);
+        lock (DeviceGate)
+        {
+            foreach (DeviceState st in _devices.Values)
+                result.Add((st.PointerId, st.X, st.Y));
+        }
         return result;
     }
 
@@ -133,26 +173,32 @@ internal static class RawMouseInput
     {
         if (!GetCursorPos(out POINT p))
             return;
-        int index = 0;
-        foreach (DeviceState st in _devices.Values)
+        lock (DeviceGate)
         {
-            st.X = p.X + index * 48;
-            st.Y = p.Y + index * 48;
-            st.Seeded = true;
-            index++;
+            int index = 0;
+            foreach (DeviceState st in _devices.Values)
+            {
+                st.X = p.X + index * 48;
+                st.Y = p.Y + index * 48;
+                st.Seeded = true;
+                index++;
+            }
         }
     }
 
     /// <summary>某个 pointerId 当前的虚拟光标位置（交还系统光标后用它把软件光标摆回原处）。</summary>
     public static bool TryGetPosition(int pointerId, out int x, out int y)
     {
-        foreach (DeviceState st in _devices.Values)
+        lock (DeviceGate)
         {
-            if (st.PointerId != pointerId)
-                continue;
-            x = st.X;
-            y = st.Y;
-            return true;
+            foreach (DeviceState st in _devices.Values)
+            {
+                if (st.PointerId != pointerId)
+                    continue;
+                x = st.X;
+                y = st.Y;
+                return true;
+            }
         }
         x = 0;
         y = 0;
@@ -205,7 +251,14 @@ internal static class RawMouseInput
         if (size == 0)
             return false;
 
-        IntPtr buf = Marshal.AllocHGlobal((int)size);
+        if (size > _bufferSize)
+        {
+            if (_buffer != IntPtr.Zero)
+                Marshal.FreeHGlobal(_buffer);
+            _buffer = Marshal.AllocHGlobal((int)size);
+            _bufferSize = (int)size;
+        }
+        IntPtr buf = _buffer;
         try
         {
             if (GetRawInputData(lParam, RID_INPUT, buf, ref size, header) != size)
@@ -223,11 +276,12 @@ internal static class RawMouseInput
             var mouse = Marshal.PtrToStructure<RAWMOUSE>(buf + (int)header);
 
             uint extra = mouse.ulExtraInformation;
+            long ticks = Stopwatch.GetTimestamp();
             if (extra == InjectedMarker)
             {
                 // 软件合成点击：标记出来交给路由丢弃；不能返回 false，否则会被当成触摸报文。
                 ev = new Event(headerData.hDevice, 0, 0, 0, false, false, false,
-                    mouse.usButtonFlags, extra, false, mouse.usFlags, mouse.lLastX, mouse.lLastY, true);
+                    mouse.usButtonFlags, extra, false, mouse.usFlags, mouse.lLastX, mouse.lLastY, true, ticks);
                 return true;
             }
             // 触摸提升出来的鼠标报文不要，否则 RawInput 触摸 + 提升鼠标会画两遍。
@@ -251,7 +305,7 @@ internal static class RawMouseInput
 
             ev = new Event(headerData.hDevice, st.PointerId, st.X, st.Y,
                 down, up, !down && !up, mouse.usButtonFlags, extra, st.LeftDown,
-                mouse.usFlags, mouse.lLastX, mouse.lLastY);
+                mouse.usFlags, mouse.lLastX, mouse.lLastY, false, ticks);
             return true;
         }
         catch (Exception ex)
@@ -259,26 +313,25 @@ internal static class RawMouseInput
             error = ex.HResult;
             return false;
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
     }
 
     private static DeviceState GetDevice(IntPtr device)
     {
-        if (_devices.TryGetValue(device, out DeviceState? state))
-            return state;
-
-        state = new DeviceState
+        lock (DeviceGate)
         {
-            PointerId = _nextPointerId == 0 ? 0 : -_nextPointerId,
-            X = GetSystemMetrics(0) / 2,
-            Y = GetSystemMetrics(1) / 2,
-        };
-        _nextPointerId++;
-        _devices[device] = state;
-        return state;
+            if (_devices.TryGetValue(device, out DeviceState? state))
+                return state;
+
+            state = new DeviceState
+            {
+                PointerId = _nextPointerId == 0 ? 0 : -_nextPointerId,
+                X = GetSystemMetrics(0) / 2,
+                Y = GetSystemMetrics(1) / 2,
+            };
+            _nextPointerId++;
+            _devices[device] = state;
+            return state;
+        }
     }
 
     private static void UpdatePosition(DeviceState st, RAWMOUSE mouse)

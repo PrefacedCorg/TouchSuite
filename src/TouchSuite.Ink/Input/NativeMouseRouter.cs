@@ -27,7 +27,13 @@ internal sealed class NativeMouseRouter
     {
         if (!RawMouseInput.TryRead(lParam, out RawMouseInput.Event e, out _))
             return false;
+        TryHandle(e);
+        return true;
+    }
 
+    /// <summary>处理一条已经解析好的鼠标报文（独立输入线程归并后，在 UI 线程调用）。</summary>
+    public bool TryHandle(RawMouseInput.Event e)
+    {
         // 软件合成的事件（工具栏接管时补的按下）不再当物理输入。
         if (e.Injected)
             return true;

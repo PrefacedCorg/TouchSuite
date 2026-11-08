@@ -37,6 +37,12 @@ internal sealed class StrokeModeler
     private const double WobbleSpeedCeiling = 0.08 * ExpectedSpeed;    // 40 px/s：以上不用平滑
     private const int MaxStepsPerInput = 700;           // 单次输入最多拆多少步（防挂起后爆量）
 
+    /// <summary>
+    /// 输入间隔低于它（约 550Hz 以上）就不再走弹簧：这么密的采样本身已经足够平滑，
+    /// 再让弹簧去"追"只会白白增加几十毫秒的滞后（高回报率鼠标绕圈时会明显不跟手）。
+    /// </summary>
+    private const double DirectTrackInterval = 0.0018;
+
     // ---- 预测参数 ----
     private const double MotionWindowSeconds = 0.09;    // 运动学窗口：足够算角速度，又不至于跟丢转弯
     private const int MotionWindowMax = 40;
@@ -74,7 +80,8 @@ internal sealed class StrokeModeler
     private double _inputInterval = 1.0 / 120.0;   // 采样间隔的指数平均（预测提前量按它自适应）
     private double _lastMotionT;                   // 运动学窗口里最后一个采样的时间
     private float _lastWidth;
-    private readonly Queue<float> _widths = new();   // 最近几个原始笔宽（中值滤波用）
+    private readonly float[] _widthWindow = new float[5];   // 最近 5 个原始笔宽（中值滤波用，固定数组避免每次采样都分配）
+    private int _widthCount;
     private double _rawX, _rawY;                     // 最后一个**原始**采样位置（抬笔收尾要追到它）
     private double _lastPredictDir;                  // 上一次预测方向（抑制方向反转时的"甩"）
 
@@ -112,8 +119,8 @@ internal sealed class StrokeModeler
         _lastWidth = s.Width;
         HasVelocity = false;
 
-        _widths.Clear();
-        _widths.Enqueue(s.Width);
+        _widthCount = 1;
+        _widthWindow[0] = s.Width;
 
         _window.Add(new WobbleSample { X = s.X, Y = s.Y, T = _time });
 
@@ -158,6 +165,9 @@ internal sealed class StrokeModeler
         // 直接跟会画成"一会细一会粗"。中值只去尖峰、不改变真正缓慢升降的压感。
         float toW = MedianWidth(s.Width);
         int added = 0;
+        // 高回报率（约 550Hz 以上）：弹簧/阻尼整套跳过，笔尖直接跟最新输入。
+        // 采样这么密时，弹簧只会把笔尖拖后几十毫秒（绕圈时最明显），并不会让线更顺。
+        bool directTrack = _inputInterval < DirectTrackInterval;
 
         for (int i = 1; i <= steps; i++)
         {
@@ -165,13 +175,22 @@ internal sealed class StrokeModeler
             double anchorX = fromX + (ax - fromX) * u;   // 输入点之间线性插值当"锚点"
             double anchorY = fromY + (ay - fromY) * u;
 
-            // 弹簧 + 阻尼积分（半隐式欧拉，与 Chromium 一致）
-            double accX = (anchorX - _tipX) / SpringMass - Drag * _velX;
-            double accY = (anchorY - _tipY) / SpringMass - Drag * _velY;
-            _velX += accX * stepDt;
-            _velY += accY * stepDt;
-            _tipX += _velX * stepDt;
-            _tipY += _velY * stepDt;
+            if (directTrack)
+            {
+                _tipX = anchorX;
+                _tipY = anchorY;
+                _velX = _velY = 0;
+            }
+            else
+            {
+                // 弹簧 + 阻尼积分（半隐式欧拉，与 Chromium 一致）
+                double accX = (anchorX - _tipX) / SpringMass - Drag * _velX;
+                double accY = (anchorY - _tipY) / SpringMass - Drag * _velY;
+                _velX += accX * stepDt;
+                _velY += accY * stepDt;
+                _tipX += _velX * stepDt;
+                _tipY += _velY * stepDt;
+            }
             _time += stepDt;
 
             float w = (float)(fromW + (toW - fromW) * u);
@@ -582,16 +601,36 @@ internal sealed class StrokeModeler
         return steps;
     }
 
-    /// <summary>笔宽中值滤波（窗口 5）：去掉单点尖峰，保留真实的压感升降。</summary>
+    /// <summary>笔宽中值滤波（窗口 5）：去掉单点尖峰，保留真实的压感升降。固定数组 + 插入排序，不分配。</summary>
     private float MedianWidth(float w)
     {
-        _widths.Enqueue(w);
-        while (_widths.Count > 5)
-            _widths.Dequeue();
+        if (_widthCount < 5)
+        {
+            _widthWindow[_widthCount++] = w;
+        }
+        else
+        {
+            for (int i = 0; i < 4; i++)
+                _widthWindow[i] = _widthWindow[i + 1];
+            _widthWindow[4] = w;
+        }
 
-        float[] a = _widths.ToArray();
-        Array.Sort(a);
-        return a[a.Length / 2];
+        Span<float> a = stackalloc float[5];
+        int n = _widthCount;
+        for (int i = 0; i < n; i++)
+            a[i] = _widthWindow[i];
+        for (int i = 1; i < n; i++)
+        {
+            float v = a[i];
+            int j = i - 1;
+            while (j >= 0 && a[j] > v)
+            {
+                a[j + 1] = a[j];
+                j--;
+            }
+            a[j + 1] = v;
+        }
+        return a[n / 2];
     }
 
     private static double NormalizeAngle(double a)

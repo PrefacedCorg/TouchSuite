@@ -337,6 +337,9 @@ internal sealed class NativeSurface : IInkSurface
     }
     public void SetToolbarHits(IReadOnlyList<ToolbarHit> hits) => _mouseRouter?.SetToolbarHits(hits);
 
+    /// <summary>独立输入线程投递来的鼠标报文：和窗口过程里的 WM_INPUT 走同一套路由。</summary>
+    public void MouseEvent(RawMouseInput.Event e) => _mouseRouter?.TryHandle(e);
+
     public NativeSurface(bool layered = false)
     {
         Width = Math.Max(1, Win32.GetSystemMetrics(0));
