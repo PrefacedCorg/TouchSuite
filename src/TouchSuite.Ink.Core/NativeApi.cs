@@ -204,6 +204,12 @@ internal static class NativeApi
     [UnmanagedCallersOnly(EntryPoint = "tsink_layer_shape_clear")]
     public static void LayerShapeClear(IntPtr layer) => Layer(layer).ShapePreviewClear();
 
+    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_hold_prediction")]
+    public static void LayerHoldPrediction(IntPtr layer, int id) => Layer(layer).HoldPrediction(id);
+
+    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_release_prediction")]
+    public static void LayerReleasePrediction(IntPtr layer, int id) => Layer(layer).ReleasePrediction(id);
+
     /// <summary>DComp 层是否跑在硬件 GPU 上：1=是，0=WARP/非 DComp 层。</summary>
     [UnmanagedCallersOnly(EntryPoint = "tsink_layer_hardware_gpu")]
     public static int LayerHardwareGpu(IntPtr layer)
@@ -226,6 +232,24 @@ internal static class NativeApi
     [UnmanagedCallersOnly(EntryPoint = "tsink_layer_resize")]
     public static void LayerResize(IntPtr layer, int width, int height)
         => Layer(layer).Resize(width, height);
+
+    /// <summary>
+    /// 导出当前墨迹为 SVG。AOT 边界上不能传托管字符串，path 是 UTF-8 字节串（不要求结尾 0）。
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_export_svg")]
+    public static unsafe void LayerExportSvg(IntPtr layer, byte* path, int length)
+    {
+        if (layer == IntPtr.Zero || path == null || length <= 0)
+            return;
+        try
+        {
+            Layer(layer).ExportSvg(Encoding.UTF8.GetString(path, length));
+        }
+        catch (Exception ex)
+        {
+            Log.Write($"[导出] SVG 失败：{ex}");
+        }
+    }
 
     [UnmanagedCallersOnly(EntryPoint = "tsink_layer_destroy")]
     public static void LayerDestroy(IntPtr layer)

@@ -18,6 +18,10 @@ internal static class Vtbl
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int D0(IntPtr self);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int D1(IntPtr self, IntPtr a);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int D2(IntPtr self, IntPtr a, IntPtr b);
+
+    /// <summary>IDCompositionVisual::AddVisual(visual, insertAbove, referenceVisual)。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int VisualAddVisual(IntPtr self, IntPtr visual, int insertAbove, IntPtr referenceVisual);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int DTargetForHwnd(IntPtr self, IntPtr hwnd, int topmost, out IntPtr target);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int DOutPtr(IntPtr self, out IntPtr value);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int DCreateSurface(IntPtr self, uint width, uint height, int pixelFormat, int alphaMode, out IntPtr surface);
@@ -45,6 +49,13 @@ internal static class Vtbl
     public delegate int FactoryCreateStrokeStyle(
         IntPtr self, ref Gfx.D2D1_STROKE_STYLE_PROPERTIES props, IntPtr dashes, uint dashesCount,
         out IntPtr strokeStyle);
+
+    /// <summary>
+    /// ID2D1RenderTarget::PushLayer（返回 void）。layer 传 NULL 时由 D2D 自己分配/复用图层资源，
+    /// 不用维护 ID2D1Layer 的生命周期。
+    /// </summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void PushLayer(IntPtr self, ref Gfx.D2D1_LAYER_PARAMETERS layerParameters, IntPtr layer);
 
     /// <summary>ID2D1RenderTarget::SetTransform（返回 void）。</summary>
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void SetTransform(IntPtr self, ref Gfx.D2D1_MATRIX_3X2_F transform);

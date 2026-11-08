@@ -38,7 +38,7 @@ internal static class RawHidTouch
     /// 注意：接触数为 0 但报文里还带着按下的触点，是延迟模式的续报，不算抬手。
     /// </summary>
     public sealed record RawFrame(int SubIndex, int SubCount, bool CountZero,
-        IReadOnlyList<RawContact> Contacts);
+        IReadOnlyList<RawContact> Contacts, uint? ScanTime = null);
 
     /// <summary>被识别为触摸/数字化器的 HID 集合（无分组、无 mm 换算）。</summary>
     public sealed record HidDeviceInfo(string Name, ushort UsagePage, ushort Usage,
@@ -108,6 +108,10 @@ internal static class RawHidTouch
         /// <summary>声明了「笔尖接触 0x0D:0x42」的槽位：只有这些槽位才需要用 TipSwitch 判"真的按下"。</summary>
         public readonly HashSet<ushort> TipSwitchLinks = new();
 
+        /// <summary>运行时见过的最大 CID。描述符写 0..1，真实报文可能报 7/8/9，不能盲信范围。</summary>
+        public int MaxCid = -1;
+        public bool CidReliable => MaxCid is > 1 and < 64;
+
         /// <summary>是否曾经见过某个槽位 TipSwitch=1。一旦见过，就严格按 TipSwitch 判活，
         /// 不再对"整帧都没按下"的帧做兜底（否则抬手帧会被驱动残留的 W/H 重新当成接触）。</summary>
         public bool TipEverSeen;
@@ -120,6 +124,9 @@ internal static class RawHidTouch
 
         /// <summary>接触数量 0x0D:0x54 所在的 LinkCollection（未声明则 null）。抬手信号之一：它掉到 0。</summary>
         public ushort? ContactCountLink;
+
+        /// <summary>厂商时间戳 0x0D:0x80 所在的 LinkCollection（未声明则 null）。</summary>
+        public ushort? ScanTimeLink;
 
         // ---- 延迟模式（手指比槽位多）的跨报文合并缓冲 ----
         // 实测这台屏（6 个槽位）7 指时**交替**发两条、且每条各自一条 WM_INPUT：
@@ -277,6 +284,7 @@ internal static class RawHidTouch
                         if (pixelSpanY > 0 && usagePage == 0x01 && usage == 0x31)
                             cap = cap with { LogMax = pixelSpanY };
                         if (usagePage == 0x0D && usage == 0x54) ctx.ContactCountLink = link;   // 接触数量：抬手信号
+                        if (usagePage == 0x0D && usage == 0x80) ctx.ScanTimeLink = link;        // 厂商时间戳
                         if (usagePage == 0x0D && usage == 0x51) ctx.HasContactId = true;       // 身份识别
                         if (usagePage == 0x0D && usage == 0x48) ctx.Widths.Add(cap);
                         if (usagePage == 0x0D && usage == 0x49) ctx.Heights.Add(cap);
@@ -479,6 +487,13 @@ internal static class RawHidTouch
                 byte[] report = reports[i];
                 bool requireTip = ctx.TipSwitchLinks.Count > 0;
 
+                // 厂商时间戳 0x0D:0x80：每帧递增，用它还原硬件采样时间，而不是消息到达时间。
+                uint? scanTime = null;
+                if (ctx.ScanTimeLink is ushort stLink
+                    && HidP_GetUsageValue(HidP_Input, 0x0D, stLink, 0x80, out uint st,
+                        ctx.Preparsed, report, (uint)report.Length) == HIDP_STATUS_SUCCESS)
+                    scanTime = st;
+
                 // 第一遍：按 TipSwitch 过滤（只认真的按下的槽位，排除残留幽灵槽）；同时记住本帧各槽位取值
                 List<RawContact> contacts = ReadAllLinks(ctx, report, requireTip);
 
@@ -498,7 +513,7 @@ internal static class RawHidTouch
                 {
                     bool added = false;
                     foreach (RawContact c in contacts)
-                        added |= AddUnique(ctx.Pending, c);
+                        added |= AddUnique(ctx.Pending, c, ctx.CidReliable);
                     if (total > ctx.PendingNeed)
                         ctx.PendingNeed = total;          // 组里又多了新手指
                     ctx.PendingSinceMs = nowMs;
@@ -506,7 +521,7 @@ internal static class RawHidTouch
                     if (ctx.Pending.Count >= ctx.PendingNeed)
                     {
                         Trace?.Invoke($"delayFlush got={ctx.Pending.Count} need={ctx.PendingNeed}");
-                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray()));
+                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime));
                         ctx.HadPress = true;
                         ctx.Pending.Clear();
                         ctx.PendingNeed = 0;
@@ -522,7 +537,7 @@ internal static class RawHidTouch
                     if (ctx.Pending.Count > 0)
                     {
                         Trace?.Invoke($"delayGiveUp got={ctx.Pending.Count} need={ctx.PendingNeed}");
-                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray()));
+                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime));
                         ctx.HadPress = true;
                     }
                     ctx.Pending.Clear();
@@ -537,13 +552,13 @@ internal static class RawHidTouch
                     Trace?.Invoke($"delayHead total={total} slots={ctx.Links.Length} links={contacts.Count}");
                     ctx.Pending.Clear();
                     foreach (RawContact c in contacts)
-                        AddUnique(ctx.Pending, c);
+                        AddUnique(ctx.Pending, c, ctx.CidReliable);
                     ctx.PendingNeed = total;
                     ctx.PendingSinceMs = nowMs;
 
                     if (ctx.Pending.Count >= ctx.PendingNeed)
                     {
-                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray()));
+                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime));
                         ctx.HadPress = true;
                         ctx.Pending.Clear();
                         ctx.PendingNeed = 0;
@@ -562,7 +577,7 @@ internal static class RawHidTouch
                     Trace?.Invoke($"lift countZero hadPress={ctx.HadPress}");
                     if (!ctx.HadPress)
                         continue;                       // 本来就没按下：这一帧什么都不用做
-                    EmitLift(ctx, report, i, reports.Count, frames);
+                    EmitLift(ctx, report, i, reports.Count, frames, scanTime);
                     continue;
                 }
 
@@ -573,13 +588,13 @@ internal static class RawHidTouch
                     Trace?.Invoke($"lift noContact hadPress={ctx.HadPress}");
                     if (!ctx.HadPress)
                         continue;
-                    EmitLift(ctx, report, i, reports.Count, frames);
+                    EmitLift(ctx, report, i, reports.Count, frames, scanTime);
                     continue;
                 }
 
                 // 真的有按下的触点
                 Trace?.Invoke($"frame i={i}/{reports.Count} links={contacts.Count} total={total}");
-                frames.Add(new RawFrame(i, reports.Count, false, contacts));
+                frames.Add(new RawFrame(i, reports.Count, false, contacts, scanTime));
                 ctx.HadPress = true;
             }
 
@@ -623,12 +638,14 @@ internal static class RawHidTouch
                == HIDP_STATUS_SUCCESS;
     }
 
-    /// <summary>延迟模式合并用：报了 CID 就按 CID 去重（0 也算有效身份），否则按槽位。</summary>
-    private static bool AddUnique(List<RawContact> list, RawContact c)
+    /// <summary>延迟模式合并用：CID 可信时按 CID 去重，不可信时按槽位，避免把两根手指合成一根。</summary>
+    private static bool AddUnique(List<RawContact> list, RawContact c, bool cidReliable)
     {
         foreach (RawContact e in list)
         {
-            if (c.HasCid && e.HasCid ? e.ContactId == c.ContactId : e.Link == c.Link)
+            if (cidReliable && c.HasCid && e.HasCid
+                ? e.ContactId == c.ContactId
+                : e.Link == c.Link)
                 return false;
         }
         list.Add(c);
@@ -639,10 +656,11 @@ internal static class RawHidTouch
     /// 发一个「整体抬手」帧：用上一帧真的按下过的槽位补出最后一个抬起点（Down=false），
     /// 让上层先画到真实抬手位置再结束笔画，末点不会漏。
     /// </summary>
-    private static void EmitLift(DeviceCtx ctx, byte[] report, int subIndex, int subCount, List<RawFrame> frames)
+    private static void EmitLift(DeviceCtx ctx, byte[] report, int subIndex, int subCount,
+        List<RawFrame> frames, uint? scanTime)
     {
         IReadOnlyList<RawContact> lift = BuildLiftContacts(ctx, report);
-        frames.Add(new RawFrame(subIndex, subCount, true, lift));
+        frames.Add(new RawFrame(subIndex, subCount, true, lift, scanTime));
         ctx.HadPress = false;
         // 补位用过的槽位取值立刻作废：留着会把上一次手势的残留坐标带到下一次抬手，
         // 那会让另一根手指的轨道被拖到一个早已不存在的位置（画出一条凭空连线）。
@@ -664,8 +682,9 @@ internal static class RawHidTouch
 
         foreach (ushort link in ctx.Links)
         {
-            if (!ctx.LastValues.TryGetValue(link, out LinkValues last)
-                || last.WLogical <= 0 || last.HLogical <= 0)
+            if (!ctx.LastValues.TryGetValue(link, out LinkValues last))
+                continue;
+            if ((ctx.HasWidth && last.WLogical <= 0) || (ctx.HasHeight && last.HLogical <= 0))
                 continue;
 
             Cap? xc = ctx.Xs.FirstOrDefault(c => c.Link == link);
@@ -701,7 +720,7 @@ internal static class RawHidTouch
         // 该槽位是否真的按下（只对声明了 TipSwitch 的槽位做这个判断）
         if (requireTip && ctx.TipSwitchLinks.Contains(link))
         {
-            if (!TipPressed(ctx, report, len, link))
+            if (!Pressed(ctx, report, len, link, UsageTipSwitch))
                 return false;
             ctx.TipEverSeen = true;   // 见过真按下 → 之后抬手帧不再走兜底
         }
@@ -715,13 +734,22 @@ internal static class RawHidTouch
         uint w = 0, h = 0, x = 0, y = 0, p = 0;
         bool hasW = wc is not null && Get(0x0D, link, 0x48, out w);
         bool hasH = hc is not null && Get(0x0D, link, 0x49, out h);
-        if (!hasW || !hasH || w == 0 || h == 0)
+        // 声明了宽高就必须读到非 0；没声明宽高的设备（user1）允许 0，否则整台设备会被丢掉。
+        if ((wc is not null && (!hasW || w == 0)) || (hc is not null && (!hasH || h == 0)))
             return false;
 
         bool hasX = xc is not null && Get(0x01, link, 0x30, out x);
         bool hasY = yc is not null && Get(0x01, link, 0x31, out y);
         bool hasP = pc is not null && Get(0x0D, link, 0x30, out p);
         bool hasCid = Get(0x0D, link, 0x51, out uint cid);
+        if (hasCid)
+            ctx.MaxCid = Math.Max(ctx.MaxCid, (int)cid);
+
+        // 逻辑范围不能盲信：报文里 W/H 可能超过声明的 LogMax，先裁到声明的上限。
+        if (wc is not null && wc.LogMax > 0)
+            w = Math.Min(w, (uint)wc.LogMax);
+        if (hc is not null && hc.LogMax > 0)
+            h = Math.Min(h, (uint)hc.LogMax);
 
         v = new LinkValues(link, hasCid, hasCid ? (int)cid : 0,
             (int)x, (int)y, hasX ? xc!.LogMax : 0, hasY ? yc!.LogMax : 0,
@@ -735,15 +763,15 @@ internal static class RawHidTouch
             => HidP_GetUsageValue(HidP_Input, page, lc, usage, out value, ctx.Preparsed, report, len) == HIDP_STATUS_SUCCESS;
     }
 
-    /// <summary>该槽位本帧的「笔尖接触 0x0D:0x42」是否按下（读不到就当未按下）。</summary>
-    private static bool TipPressed(DeviceCtx ctx, byte[] report, uint len, ushort link)
+    /// <summary>该槽位本帧的某个数字化器按钮（TipSwitch / Confidence）是否按下。</summary>
+    private static bool Pressed(DeviceCtx ctx, byte[] report, uint len, ushort link, ushort usage)
     {
         var usages = new ushort[64];
         uint n = (uint)usages.Length;
         if (HidP_GetUsages(HidP_Input, 0x0D, link, usages, ref n, ctx.Preparsed, report, len) != HIDP_STATUS_SUCCESS)
             return false;
         for (uint i = 0; i < n; i++)
-            if (usages[i] == UsageTipSwitch)
+            if (usages[i] == usage)
                 return true;
         return false;
     }

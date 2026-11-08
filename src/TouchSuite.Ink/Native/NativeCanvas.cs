@@ -172,6 +172,12 @@ internal static class NativeCanvas
     private static extern void tsink_layer_shape_clear(IntPtr layer);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void tsink_layer_hold_prediction(IntPtr layer, int id);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void tsink_layer_release_prediction(IntPtr layer, int id);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int tsink_layer_hardware_gpu(IntPtr layer);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -189,6 +195,9 @@ internal static class NativeCanvas
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_layer_resize(IntPtr layer, int width, int height);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void tsink_layer_export_svg(IntPtr layer, IntPtr path, int length);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_layer_destroy(IntPtr layer);
@@ -266,6 +275,8 @@ internal static class NativeCanvas
         => tsink_layer_shape_preview(layer, pointerId, xy, count, width, r, g, b, a);
     internal static void LayerShapeCancel(IntPtr layer, int pointerId) => tsink_layer_shape_cancel(layer, pointerId);
     internal static void LayerShapeClear(IntPtr layer) => tsink_layer_shape_clear(layer);
+    internal static void LayerHoldPrediction(IntPtr layer, int id) => tsink_layer_hold_prediction(layer, id);
+    internal static void LayerReleasePrediction(IntPtr layer, int id) => tsink_layer_release_prediction(layer, id);
     internal static bool LayerHardwareGpu(IntPtr layer) => tsink_layer_hardware_gpu(layer) != 0;
     internal static void LayerTransform(IntPtr layer, InkMatrix m)
         => tsink_layer_transform(layer, m.M11, m.M12, m.M21, m.M22, m.OffsetX, m.OffsetY);
@@ -273,6 +284,27 @@ internal static class NativeCanvas
     internal static void LayerRedo(IntPtr layer) => tsink_layer_redo(layer);
     internal static void LayerClear(IntPtr layer) => tsink_layer_clear(layer);
     internal static void LayerResize(IntPtr layer, int width, int height) => tsink_layer_resize(layer, width, height);
+
+    /// <summary>把路径转成 UTF-8 字节串传给原生层（AOT 边界不能直接传托管字符串）。</summary>
+    internal static void LayerExportSvg(IntPtr layer, string path)
+    {
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(path);
+        IntPtr buf = Marshal.AllocHGlobal(bytes.Length);
+        try
+        {
+            Marshal.Copy(bytes, 0, buf, bytes.Length);
+            tsink_layer_export_svg(layer, buf, bytes.Length);
+        }
+        catch (Exception ex)
+        {
+            // 旧版核心没有这个导出：记日志，别让一次导出把宿主带崩。
+            Log.Write($"[导出] 原生层不可用：{ex.GetType().Name} {ex.Message}");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
     internal static void LayerDestroy(IntPtr layer) => tsink_layer_destroy(layer);
 }
 
@@ -281,6 +313,7 @@ internal sealed class NativeSurface : IInkSurface
 {
     private IntPtr _surface;
     private SurfaceWndProcSubclass? _inputHook;
+    private NativeMouseRouter? _mouseRouter;
 
     public IntPtr Handle { get; private set; }
     public int X => 0;
@@ -289,6 +322,13 @@ internal sealed class NativeSurface : IInkSurface
     public int Height { get; }
 
     public event Action<IntPtr>? RawInputReceived;
+
+    public void SetMouseHost(IMouseHost host)
+    {
+        _mouseRouter = new NativeMouseRouter(host);
+        Log.Write($"[MouseRouter] attached hwnd=0x{Handle.ToInt64():X}");
+    }
+    public void SetToolbarHits(IReadOnlyList<ToolbarHit> hits) => _mouseRouter?.SetToolbarHits(hits);
 
     public NativeSurface(bool layered = false)
     {
@@ -301,7 +341,12 @@ internal sealed class NativeSurface : IInkSurface
 
         // 窗口由 AOT 核心创建，类过程不可直接改；用子类化把 WM_INPUT 转回宿主。
         if (Handle != IntPtr.Zero)
-            _inputHook = new SurfaceWndProcSubclass(Handle, lParam => RawInputReceived?.Invoke(lParam));
+            _inputHook = new SurfaceWndProcSubclass(Handle, lParam =>
+            {
+                bool mouse = _mouseRouter?.TryHandle(lParam) == true;
+                if (!mouse)
+                    RawInputReceived?.Invoke(lParam);
+            });
     }
 
     public void SetVisible(bool visible)
@@ -341,19 +386,29 @@ internal sealed class SurfaceWndProcSubclass : IDisposable
         _onRawInput = onRawInput;
         _hook = Hook;
 
-        _prevProc = Win32.SetWindowLongPtr(hwnd, Win32.GWLP_WNDPROC,
+        IntPtr prev = Win32.SetWindowLongPtr(hwnd, Win32.GWLP_WNDPROC,
             Marshal.GetFunctionPointerForDelegate(_hook));
-        if (_prevProc == IntPtr.Zero)
-            Log.Write($"SurfaceWndProcSubclass: 子类化失败 hwnd=0x{hwnd.ToInt64():X} "
-                    + $"err={Marshal.GetLastWin32Error()}");
+        _prevProc = prev;
+        Log.Write($"[Subclass] hwnd=0x{hwnd.ToInt64():X} prev=0x{prev.ToInt64():X} "
+                + $"visible={Win32.IsWindowVisible(hwnd)} "
+                + $"thread={Win32.GetWindowThreadProcessId(hwnd, IntPtr.Zero)} cur={Environment.CurrentManagedThreadId}");
     }
 
     private IntPtr Hook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
     {
         if (msg == Win32.WM_INPUT)
         {
-            _onRawInput(lParam);
-            return IntPtr.Zero;
+            try
+            {
+                _onRawInput(lParam);
+            }
+            catch (Exception ex)
+            {
+                // 这是从非托管窗口过程进托管代码的边界，异常逃出去会直接终结进程，必须自己吞掉。
+                Log.Write($"[Subclass] 输入回调异常：{ex}");
+            }
+            // 文档要求处理完 WM_INPUT 后仍交给 DefWindowProc 做系统清理。
+            return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
         }
         return Win32.CallWindowProc(_prevProc, hwnd, msg, wParam, lParam);
     }
@@ -495,6 +550,16 @@ internal sealed class NativeLayer : IInkLayer
         if (_layer != IntPtr.Zero) NativeCanvas.LayerShapeClear(_layer);
     }
 
+    public void HoldPrediction(int id)
+    {
+        if (_layer != IntPtr.Zero) NativeCanvas.LayerHoldPrediction(_layer, id);
+    }
+
+    public void ReleasePrediction(int id)
+    {
+        if (_layer != IntPtr.Zero) NativeCanvas.LayerReleasePrediction(_layer, id);
+    }
+
     public void Transform(InkMatrix matrix)
     {
         if (_layer != IntPtr.Zero) NativeCanvas.LayerTransform(_layer, matrix);
@@ -518,6 +583,11 @@ internal sealed class NativeLayer : IInkLayer
     public void Resize(int width, int height)
     {
         if (_layer != IntPtr.Zero) NativeCanvas.LayerResize(_layer, width, height);
+    }
+
+    public void ExportSvg(string path)
+    {
+        if (_layer != IntPtr.Zero) NativeCanvas.LayerExportSvg(_layer, path);
     }
 
     public void Dispose()

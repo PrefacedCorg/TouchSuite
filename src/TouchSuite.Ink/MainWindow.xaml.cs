@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
@@ -15,7 +17,7 @@ namespace TouchSuite.Ink;
 /// （<see cref="NativeSurface"/>，由 AOT DLL 创建的全屏 Win32 窗口）承载 DComp 墨迹，本窗口置顶并铺满整屏，批注模式下它就是输入目标；鼠标模式给本窗口加上
 /// WS_EX_TRANSPARENT，点击就穿到桌面去。</para>
 /// </summary>
-public partial class MainWindow : Window
+public partial class MainWindow : Window, IMouseHost
 {
     private const int HWND_TOPMOST = -1;
 
@@ -24,6 +26,23 @@ public partial class MainWindow : Window
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_NOACTIVATE = 0x0010;
+
+    private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left, Top, Right, Bottom;
+        public RECT(int l, int t, int r, int b) { Left = l; Top = t; Right = r; Bottom = b; }
+    }
+
+    [DllImport("user32.dll")] private static extern bool ClipCursor(ref RECT rect);
+    [DllImport("user32.dll")] private static extern bool ClipCursor(IntPtr rect);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extraInfo);
+    [DllImport("user32.dll")] private static extern int ShowCursor(bool show);
 
     private IInkSurface? _inkWindow;
     private IInkLayer? _layer;
@@ -46,12 +65,35 @@ public partial class MainWindow : Window
     private float _lastContactW;
     private float _lastContactH;
 
-    private const int MousePointerId = 0;
-
     private int _strokeSeq;
 
+    /// <summary>落笔在工具栏内的触点：整笔作废到抬笔。</summary>
+    private readonly HashSet<int> _toolbarSuppressed = new();
+
+    /// <summary>抬手确认窗口内已冻结预测尾巴的笔画。</summary>
+    private readonly HashSet<int> _predictionHeld = new();
+
     // ---- 输入：RawInput（触摸 HID 自解析 + 鼠标 RAWMOUSE） ----
-    private bool _rawMouseDown;
+    private readonly HashSet<int> _mouseDown = new();
+
+    /// <summary>原生鼠标路由用过的 pointerId（0=首只鼠标，之后是 -1、-2……）。用来和触摸 id 区分。</summary>
+    private readonly HashSet<int> _mousePointers = new();
+    private readonly Dictionary<int, FrameworkElement> _mouseCursors = new();
+    private readonly Dictionary<int, FrameworkElement> _toolbarItems = new();
+    private bool _cursorPinned;
+
+    /// <summary>滑块拖动 / 下拉弹层期间把系统光标交还给 WPF，这时软件光标与原生路由都暂停。</summary>
+    private bool _systemCursor;
+    private ComboBox? _openCombo;
+
+    /// <summary>是否已经用 ShowCursor(false) 把系统指针隐藏（成对调用，别把计数器弄歪）。</summary>
+    private bool _cursorHidden;
+
+    /// <summary>模态设置对话框打开期间暂停原生鼠标路由，避免把对话框上的点击画进画布。</summary>
+    private bool _settingsOpen;
+
+    private readonly HashSet<ComboBox> _hookedCombos = new();
+    private bool _hitsLogged;
     private DispatcherTimer? _rawMouseWatch;
     private DispatcherTimer? _liftWatch;
 
@@ -144,6 +186,12 @@ public partial class MainWindow : Window
     /// <summary>上一批 RawInput 消息到达的时刻（用来把一次批量里的多个子帧还原成时间正序）。</summary>
     private long _lastRawBatchTicks;
 
+    // 厂商时间戳 0x0D:0x80 → QPC 时间轴（按 ~1ms/单位映射，跳变时回退到消息到达时间）
+    private bool _hasScanTime;
+    private uint _lastScanTime;
+    private long _lastScanQpc;
+    private readonly double _ticksPerScanUnit = Stopwatch.Frequency / 1000.0;
+
     /// <summary>触点 id → 本次笔画 id（0 表示"这根在擦"，不建笔画）。多指的关键就是这份表。</summary>
     private readonly Dictionary<int, int> _strokeOfPointer = new();
 
@@ -169,8 +217,13 @@ public partial class MainWindow : Window
     /// <summary>几何拖动每根手指最后一次移动的时刻：只要还在动就绝不吸附。</summary>
     private readonly Dictionary<int, long> _shapeMoveTicks = new();
 
+
+
     /// <summary>边长标签的复用池（拖动时每帧更新文字与位置，不反复创建控件）。</summary>
     private readonly List<Border> _shapeLabelPool = new();
+
+    /// <summary>每个触点当前占用的几何预览槽位（子路径按 baseId+i 分开，避免被连成折线）。</summary>
+    private readonly Dictionary<int, int[]> _shapePreviewIds = new();
 
     public MainWindow()
     {
@@ -181,6 +234,14 @@ public partial class MainWindow : Window
         _pressureInfluence = InkSettings.PressureInfluence;
         InitializeComponent();
         DataContext = _vm;
+        ToolbarBorder.LayoutUpdated += (_, _) => PublishToolbarHits();
+        // 系统光标临时交还 WPF 期间，鼠标抬起就收回（下拉弹层/菜单开着时等它们关闭）。
+        // 用一次性的 Dispatcher 回调而不是定时器：等这一轮输入（含 Button.Click 弹菜单）处理完再判断。
+        PreviewMouseUp += (_, _) =>
+        {
+            if (_systemCursor)
+                Dispatcher.BeginInvoke(new Action(ExitSystemCursorIfIdle), DispatcherPriority.Background);
+        };
         // 滑块加载时 Minimum=2 会把默认 Value=0 强制成 2 并触发 ValueChanged，
         // 必须先关掉持久化，再按 settings.json 里的值复位，否则每次启动都会把粗细写回 2。
         _uiReady = true;
@@ -315,6 +376,8 @@ public partial class MainWindow : Window
         if (_inkWindow is not null)
         {
             _inkWindow.RawInputReceived += OnSurfaceRawInput;
+            _inkWindow.SetMouseHost(this);
+            PublishToolbarHits();
             RegisterRawInput(_inkWindow.Handle);
         }
 
@@ -396,6 +459,12 @@ public partial class MainWindow : Window
     {
         if (msg == Win32.WM_INPUT)
             DispatchRawInput(lParam);
+        else if (msg == Win32.WM_SETTINGCHANGE)
+        {
+            // 用户可能在"鼠标指针"设置里换了指针方案，软件光标要跟着换。
+            CursorImage.Reload();
+            RefreshMouseCursorImages();
+        }
         return IntPtr.Zero;
     }
 
@@ -418,54 +487,484 @@ public partial class MainWindow : Window
         if (!_vm.Annotating)
             return;
 
-        // 鼠标用系统预解析的 RAWMOUSE；不是鼠标再交给触摸 HID 自解析。
-        if (RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
+        // 正常路径：鼠标已被画布窗口里的 NativeMouseRouter 消费，这里只处理触摸。
+        // 只有探针模式（没有画布窗口）才回退到宿主解析鼠标。
+        if (_inkWindow is null && RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
             OnRawMouse(mouse);
         else
             OnRawInput(lParam);
     }
 
-    /// <summary>鼠标 RAWMOUSE：坐标统一用 GetCursorPos 的屏幕像素，按键沿做软件兜底。</summary>
+    /// <summary>屏幕坐标是否落在工具栏上。只在落笔时调用一次，不在每个移动事件上做视觉树命中。</summary>
+    private bool IsToolbarHit(Point screenPx)
+    {
+        if (ToolbarBorder is null)
+            return false;
+        Point local = PointFromScreen(screenPx);
+        return InputHitTest(local) is DependencyObject hit && ToolbarBorder.IsAncestorOf(hit);
+    }
+
+    /// <summary>落笔在工具栏内则整笔抑制到抬笔；返回 true 表示本次事件不落笔。</summary>
+    private bool Blocked(int id, Point screenPx, bool down, bool up)
+    {
+        if (down)
+        {
+            if (IsToolbarHit(screenPx))
+                _toolbarSuppressed.Add(id);
+            else
+                _toolbarSuppressed.Remove(id);
+        }
+        if (!_toolbarSuppressed.Contains(id))
+            return false;
+        if (up)
+            _toolbarSuppressed.Remove(id);
+        return true;
+    }
+
+    /// <summary>
+    /// 抬手确认窗口内冻结预测尾巴：否则它会按 age 缩回，等到 CmdEnd 才重新 Finish，
+    /// 表现就是快速笔画末尾先消失一下再闪现。
+    /// </summary>
+    private void SyncPredictionHold()
+    {
+        if (_tracker is null || _layer is null)
+            return;
+
+        foreach (KeyValuePair<int, int> kv in _strokeOfPointer)
+        {
+            int pointer = kv.Key, stroke = kv.Value;
+            if (pointer <= 0 || stroke <= 0)
+                continue;
+
+            if (_tracker.IsPendingLift(pointer))
+            {
+                if (_predictionHeld.Add(stroke))
+                    _layer.HoldPrediction(stroke);
+            }
+            else if (_predictionHeld.Remove(stroke))
+            {
+                _layer.ReleasePrediction(stroke);
+            }
+        }
+
+        _predictionHeld.RemoveWhere(s => !_strokeOfPointer.ContainsValue(s));
+    }
+
+    /// <summary>鼠标 RAWMOUSE：每只物理鼠标独立 pointerId / 虚拟光标 / 按键状态。</summary>
     private void OnRawMouse(RawMouseInput.Event mouse)
     {
+        int id = mouse.PointerId;
+        _mousePointers.Add(id);
+        var screen = new Point(mouse.X, mouse.Y);
+        UpdateMouseCursor(id, screen);
+
         if (InputTrace.Enabled)
-            InputTrace.Write($"MOUSE x={mouse.X} y={mouse.Y} left={mouse.LeftDown} move={mouse.Move} "
-                           + $"down={mouse.Down} up={mouse.Up}");
+            InputTrace.Write($"MOUSE dev={id} x={mouse.X} y={mouse.Y} left={mouse.LeftDown} "
+                           + $"move={mouse.Move} down={mouse.Down} up={mouse.Up}");
 
         if (_shapeMenu is { IsOpen: true })
             return;
 
         // 触摸被系统提升成鼠标时，Raw HID 触摸与 RawMouse 会同时上报同一根手指；
         // 手势进行中或已有触摸手指时，鼠标通道不得再建/续笔画。
-        if (_gestureActive || _strokeOfPointer.Keys.Any(k => k != MousePointerId))
+        if (_gestureActive || _strokeOfPointer.Keys.Any(k => k > 0))
             return;
 
-        var screen = new Point(mouse.X, mouse.Y);
         Point local = PointFromScreen(screen);
         if (local.X < 0 || local.Y < 0 || local.X > ActualWidth || local.Y > ActualHeight)
             return;
-        // 指针在工具栏上时不落笔：工具栏是 WPF 自己的 UI，点击由控件自己处理。
-        if (InputHitTest(local) is DependencyObject hit && ToolbarBorder.IsAncestorOf(hit))
-            return;
 
-        bool down = mouse.Down || (mouse.LeftDown && !_rawMouseDown);
-        bool up = mouse.Up || (!mouse.LeftDown && _rawMouseDown);
-        if (down)
+        bool wasDown = _mouseDown.Contains(id);
+        bool down = mouse.Down || (mouse.LeftDown && !wasDown);
+        bool up = mouse.Up || (!mouse.LeftDown && wasDown);
+
+        if (down && !wasDown)
         {
-            _rawMouseDown = true;
-            PointerDown(MousePointerId, screen, 1f);
+            _mouseDown.Add(id);
+            if (!Blocked(id, screen, down: true, up: false))
+                PointerDown(id, screen, 1f);
             StartRawMouseWatch();
+            return;
         }
-        else if (up)
+
+        if (Blocked(id, screen, down: false, up: up))
         {
-            _rawMouseDown = false;
-            PointerUp(MousePointerId);
+            if (up)
+                _mouseDown.Remove(id);
+            StopRawMouseWatch();
+            return;
+        }
+
+        if (up)
+        {
+            _mouseDown.Remove(id);
+            PointerUp(id);
             StopRawMouseWatch();
         }
-        else if (mouse.Move && _rawMouseDown)
+        else if (mouse.Move && wasDown)
         {
-            PointerMove(MousePointerId, screen, 1f);
+            PointerMove(id, screen, 1f);
         }
+    }
+
+    /// <summary>软件光标：每只物理鼠标一个系统箭头位图，位置按热点对齐。</summary>
+    private void UpdateMouseCursor(int id, Point screen)
+    {
+        FrameworkElement? cursor = _mouseCursors.GetValueOrDefault(id);
+        if (cursor is null)
+        {
+            cursor = CreateCursorView();
+            _mouseCursors[id] = cursor;
+            CursorLayer.Children.Add(cursor);
+        }
+
+        double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        Point local = PointFromScreen(screen);
+        Canvas.SetLeft(cursor, local.X - CursorImage.Arrow.HotspotX / scale);
+        Canvas.SetTop(cursor, local.Y - CursorImage.Arrow.HotspotY / scale);
+    }
+
+    /// <summary>指针方案变了：把已经建好的软件光标全部换成新位图。</summary>
+    private void RefreshMouseCursorImages()
+    {
+        CursorImage icon = CursorImage.Arrow;
+        if (icon.Bitmap is null)
+            return;
+        double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        foreach (FrameworkElement cursor in _mouseCursors.Values)
+        {
+            if (cursor is not Image image)
+                continue;
+            image.Source = icon.Bitmap;
+            image.Width = icon.PixelWidth / scale;
+            image.Height = icon.PixelHeight / scale;
+        }
+    }
+
+    /// <summary>系统箭头位图；万一取不到才退回手画箭头。</summary>
+    private FrameworkElement CreateCursorView()
+    {
+        CursorImage icon = CursorImage.Arrow;
+        if (icon.Bitmap is not null)
+        {
+            double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
+            return new Image
+            {
+                Source = icon.Bitmap,
+                Width = icon.PixelWidth / scale,
+                Height = icon.PixelHeight / scale,
+                Stretch = Stretch.Fill,
+                IsHitTestVisible = false,
+            };
+        }
+
+        return new System.Windows.Shapes.Path
+        {
+            Data = Geometry.Parse("M0,0 L0,18 L4.5,13.5 L7.5,20 L10,19 L7,12.5 L13,12.5 Z"),
+            Fill = Brushes.White,
+            Stroke = Brushes.Black,
+            StrokeThickness = 1,
+            IsHitTestVisible = false,
+        };
+    }
+
+    // ---- IMouseHost：原生鼠标路由的回调（输入不经过 WPF 事件） ----
+
+    void IMouseHost.MouseDown(int pointerId, float x, float y) =>
+        PointerDown(pointerId, new Point(x, y), 1f);
+
+    void IMouseHost.MouseMove(int pointerId, float x, float y) =>
+        PointerMove(pointerId, new Point(x, y), 1f);
+
+    void IMouseHost.MouseUp(int pointerId) => PointerUp(pointerId);
+
+    public void MouseCursor(int pointerId, float x, float y, bool down, bool visible)
+    {
+        _mousePointers.Add(pointerId);
+        if (visible)
+            UpdateMouseCursor(pointerId, new Point(x, y));
+    }
+
+    /// <summary>这个 pointerId 是不是鼠标（多鼠标各占一个 id，不能拿"0"当唯一鼠标）。</summary>
+    private bool IsMousePointer(int pointerId) => _mousePointers.Contains(pointerId);
+
+    bool IMouseHost.Annotating => _vm.Annotating;
+
+    bool IMouseHost.SystemCursorActive => _systemCursor || _settingsOpen;
+
+    /// <summary>
+    /// 普通按钮直接执行点击；滑块/下拉框把系统光标交还给 WPF，拖动与弹层选择走系统鼠标原生逻辑。
+    /// 返回值 = 是否接管了系统光标。
+    /// </summary>
+    bool IMouseHost.ToolbarDown(int itemId, int x, int y)
+    {
+        FrameworkElement? el = _toolbarItems.GetValueOrDefault(itemId);
+        Log.Write($"[工具栏] 按下 id={itemId} → {el?.GetType().Name ?? "无"}");
+        if (el is ComboBox combo)
+        {
+            _openCombo = combo;
+            EnterSystemCursor(x, y);
+            return true;
+        }
+        if (el is Slider)
+        {
+            EnterSystemCursor(x, y);
+            return true;
+        }
+        if (el is Button shapeButton && ReferenceEquals(shapeButton, ShapeButton))
+        {
+            // 几何按钮要弹 ContextMenu。直接在按下时 raise Click 会让菜单刚开就被这一轮的
+            // 物理抬起当成"点外面"关掉（闪一下就没）；所以交还系统光标，补真实按下，
+            // 让菜单在物理抬起完成的 Click 里打开，之后用真光标选菜单项。
+            EnterSystemCursor(x, y);
+            return true;
+        }
+        if (el is ButtonBase penButton && ReferenceEquals(penButton, ToolPen)
+            && _vm.Tool == InkToolKind.Pen && _vm.ShapeTool == ShapeToolKind.None)
+        {
+            // 已经在笔模式：这一下是"打开笔菜单"，同样必须等物理抬起后的 Click 再弹，
+            // 否则 Popup 会把这次抬起当成点在外面、弹出来立刻关掉。
+            EnterSystemCursor(x, y);
+            return true;
+        }
+        if (el is ButtonBase button)
+            button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        return false;
+    }
+
+    /// <summary>
+    /// 把系统光标临时还给 WPF：松开裁剪、移到按下位置、显示系统指针，再补一次真实左键按下。
+    /// 物理按下已经被原生路由消费掉了，不补这一下 WPF 的滑块/下拉框收不到点击。
+    /// 之后的移动和抬起都是系统真实鼠标消息，WPF 按原生逻辑处理。
+    /// </summary>
+    private void EnterSystemCursor(int x, int y)
+    {
+        // 已经是"交还"状态就只把指针重新露出来（防止上一次异常收尾后卡在隐藏状态）。
+        if (_systemCursor)
+        {
+            ShowSystemCursor();
+            return;
+        }
+        _systemCursor = true;
+        ReleaseClip();
+        ShowSystemCursor();
+        SetCursorPos(x, y);
+        Cursor = Cursors.Arrow;
+        if (InputSurface is not null)
+            InputSurface.Cursor = Cursors.Arrow;
+        if (CursorLayer is not null)
+            CursorLayer.Visibility = Visibility.Collapsed;
+        Log.Write($"[系统光标] 交还 WPF at=({x},{y})");
+        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, new UIntPtr(RawMouseInput.InjectedMarker));
+
+    }
+
+    /// <summary>收回系统光标：重新钉住并隐藏，恢复软件光标。</summary>
+    private void ExitSystemCursor()
+    {
+        if (!_systemCursor)
+            return;
+        _systemCursor = false;
+        _openCombo = null;
+        Log.Write("[系统光标] 收回");
+        if (_vm.Annotating)
+            PinSystemCursor();
+        else
+            UnpinSystemCursor();
+
+        // 软件光标之前停在交还前的位置；用设备当前真实位置立刻摆回去，下一次移动才不会闪一下。
+        foreach (int id in _mousePointers)
+        {
+            if (RawMouseInput.TryGetPosition(id, out int px, out int py))
+                UpdateMouseCursor(id, new Point(px, py));
+        }
+    }
+
+    /// <summary>
+    /// 抬手后判断这一轮交互是不是结束了：没有弹层/菜单挂着、物理键也松开了，就收回系统光标。
+    /// 只在 MouseUp 后跑一次，不用定时器。
+    /// </summary>
+    private void ExitSystemCursorIfIdle()
+    {
+        if (!_systemCursor)
+            return;
+        if (_openCombo?.IsDropDownOpen == true)
+            return;
+        if (_shapeMenu is { IsOpen: true })
+            return;
+        if (PenMenu is { IsOpen: true })
+            return;
+        if (RawMouseInput.IsLeftButtonDown)
+            return;
+        ExitSystemCursor();
+    }
+
+    /// <summary>下拉弹层关闭（选中项/点外面/Esc）就收回光标。</summary>
+    private void HookCombo(ComboBox combo)
+    {
+        if (!_hookedCombos.Add(combo))
+            return;
+        combo.DropDownClosed += (_, _) =>
+        {
+            if (_openCombo != combo)
+                return;
+            _openCombo = null;
+            if (_systemCursor)
+                ExitSystemCursor();
+        };
+    }
+
+    /// <summary>
+    /// 把工具栏控件发布成屏幕矩形给原生路由。WPF 只负责“有哪些项、在哪”，
+    /// 命中和点击归属都在画布窗口，不再用 InputHitTest / 系统光标。
+    /// </summary>
+    private void PublishToolbarHits()
+    {
+        if (_inkWindow is null || ToolbarBorder is null)
+            return;
+
+        var hits = new List<ToolbarHit>();
+        Point bp = ToolbarBorder.PointToScreen(new Point(0, 0));
+        hits.Add(new ToolbarHit(0,
+            (int)Math.Floor(bp.X), (int)Math.Floor(bp.Y),
+            (int)Math.Ceiling(bp.X + ToolbarBorder.ActualWidth),
+            (int)Math.Ceiling(bp.Y + ToolbarBorder.ActualHeight)));
+
+        _toolbarItems.Clear();
+        int id = 1;
+        CollectToolbarItems(ToolbarBorder, hits, ref id);
+
+        _inkWindow.SetToolbarHits(hits);
+        _hitsLogged = true;
+    }
+
+    /// <summary>
+    /// 只发布最外层的可交互控件：碰到 ComboBox / Slider / Button 就收下并停止下钻，
+    /// 否则 ComboBox 模板里的 ToggleButton、Slider 里的 RepeatButton 会盖在控件上抢命中。
+    /// </summary>
+    private void CollectToolbarItems(DependencyObject root, List<ToolbarHit> hits, ref int id)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            DependencyObject child = VisualTreeHelper.GetChild(root, i);
+            if (child is ComboBox or Slider or ButtonBase)
+            {
+                var fe = (FrameworkElement)child;
+                if (fe.IsVisible && fe.ActualWidth >= 1 && fe.ActualHeight >= 1)
+                {
+                    if (fe is ComboBox combo)
+                        HookCombo(combo);
+                    Point p = fe.PointToScreen(new Point(0, 0));
+                    var hit = new ToolbarHit(id,
+                        (int)Math.Floor(p.X), (int)Math.Floor(p.Y),
+                        (int)Math.Ceiling(p.X + fe.ActualWidth),
+                        (int)Math.Ceiling(p.Y + fe.ActualHeight));
+                    hits.Add(hit);
+                    _toolbarItems[id] = fe;
+                    if (!_hitsLogged)
+                        Log.Write($"[工具栏] hit id={id} {fe.GetType().Name} "
+                                + $"rect=({hit.Left},{hit.Top},{hit.Right},{hit.Bottom})");
+                    id++;
+                }
+                continue;
+            }
+            CollectToolbarItems(child, hits, ref id);
+        }
+    }
+
+    private void PinSystemCursor()
+    {
+        if (_systemCursor)
+            return;   // 交还给 WPF 期间不能把指针藏起来
+        // 每次钉住都顺手确认一次全局隐藏，防止别的地方把指针又露出来。
+        HideSystemCursor();
+        if (_cursorPinned)
+            return;
+        int cx = GetSystemMetrics(0) / 2;
+        int cy = GetSystemMetrics(1) / 2;
+        SetCursorPos(cx, cy);
+        var r = new RECT(cx, cy, cx + 1, cy + 1);
+        _cursorPinned = ClipCursor(ref r);
+        Log.Write($"[CursorPin] Center=({cx},{cy}) ClipCursor={_cursorPinned} err={Marshal.GetLastWin32Error()}");
+        Cursor = Cursors.None;
+        if (InputSurface is not null)
+            InputSurface.Cursor = Cursors.None;
+        if (CursorLayer is not null)
+            CursorLayer.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>两个窗口都是 topmost，靠 SetWindowPos 明确把 WPF 这层压到墨迹层上面。</summary>
+    private void RaiseWpfAboveInk()
+    {
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            Win32.SetWindowPos(hwnd, new IntPtr(HWND_TOPMOST), 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+    }
+
+    private void HideSystemCursor()
+    {
+        if (_cursorHidden)
+            return;
+        _cursorHidden = true;
+        // 显示计数是全局有符号计数，可能被别处改过；一直减到 <= -1 才算真隐藏。
+        for (int i = 0; i < 10 && ShowCursor(false) >= 0; i++)
+        {
+        }
+    }
+
+    private void ShowSystemCursor()
+    {
+        if (!_cursorHidden)
+            return;
+        _cursorHidden = false;
+        // 反过来一直加回 >= 0；否则交还系统光标时指针仍是隐形的。
+        for (int i = 0; i < 10 && ShowCursor(true) < 0; i++)
+        {
+        }
+    }
+
+    private void ReleaseClip()
+    {
+        if (!_cursorPinned)
+            return;
+        ClipCursor(IntPtr.Zero);
+        _cursorPinned = false;
+    }
+
+    private void UnpinSystemCursor()
+    {
+        ReleaseClip();
+        ShowSystemCursor();
+        Cursor = Cursors.Arrow;
+        if (InputSurface is not null)
+            InputSurface.Cursor = Cursors.Arrow;
+        if (CursorLayer is not null)
+            CursorLayer.Visibility = Visibility.Collapsed;
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        if (_vm.Annotating)
+            PinSystemCursor();
+    }
+
+    protected override void OnDeactivated(EventArgs e)
+    {
+        base.OnDeactivated(e);
+        if (_systemCursor)
+            ExitSystemCursor();
+        UnpinSystemCursor();
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        UnpinSystemCursor();
+        base.OnClosed(e);
     }
 
     private void StartRawMouseWatch()
@@ -475,17 +974,26 @@ public partial class MainWindow : Window
             _rawMouseWatch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
             _rawMouseWatch.Tick += (_, _) =>
             {
-                if (!_rawMouseDown || RawMouseInput.IsLeftButtonDown)
+                if (_mouseDown.Count == 0 || RawMouseInput.IsLeftButtonDown)
                     return;
-                _rawMouseDown = false;
-                PointerUp(MousePointerId);
+                foreach (int id in _mouseDown.ToArray())
+                {
+                    if (_toolbarSuppressed.Remove(id))
+                        continue;
+                    PointerUp(id);
+                }
+                _mouseDown.Clear();
                 StopRawMouseWatch();
             };
         }
         _rawMouseWatch.Start();
     }
 
-    private void StopRawMouseWatch() => _rawMouseWatch?.Stop();
+    private void StopRawMouseWatch()
+    {
+        if (_mouseDown.Count == 0)
+            _rawMouseWatch?.Stop();
+    }
 
     /// <summary>
     /// 抬手确认定时器：真实抬手后设备不再发 WM_INPUT，没有新帧就没有 <see cref="ContactTracker.Sync"/>，
@@ -504,6 +1012,7 @@ public partial class MainWindow : Window
             {
                 Log.Write($"[抬手确认] {_events.Count} 个触点结束（确认窗口内无后续报文）");
                 FeedEvents();
+                SyncPredictionHold();
             }
         };
         _liftWatch.Start();
@@ -574,10 +1083,36 @@ public partial class MainWindow : Window
                 }
             }
 
-            // 最后一个子帧就是"现在"，更早的按均摊间隔往前推
-            _pendingSampleTicks = subCount <= 1
-                ? batchNow
-                : batchNow - (subCount - 1 - f) * span / subCount;
+            // 有厂商时间戳就按硬件采样时间排；没有才退回"按子帧数均摊消息间隔"。
+            if (frame.ScanTime is uint scan)
+            {
+                if (!_hasScanTime)
+                {
+                    _hasScanTime = true;
+                    _lastScanTime = scan;
+                    _lastScanQpc = batchNow;
+                }
+                ushort scanDelta = (ushort)(scan - _lastScanTime);
+                if (scanDelta <= 5000)
+                {
+                    _pendingSampleTicks = _lastScanQpc + (long)(scanDelta * _ticksPerScanUnit);
+                    _lastScanTime = scan;
+                    _lastScanQpc = _pendingSampleTicks;
+                }
+                else
+                {
+                    // 计数器跳变（设备重启/长时间空闲）：不猜，回到消息到达时间。
+                    _lastScanTime = scan;
+                    _lastScanQpc = batchNow;
+                    _pendingSampleTicks = batchNow;
+                }
+            }
+            else
+            {
+                _pendingSampleTicks = subCount <= 1
+                    ? batchNow
+                    : batchNow - (subCount - 1 - f) * span / subCount;
+            }
 
             _tracker!.Sync(ins, frame.CountZero, _events);
 
@@ -592,6 +1127,7 @@ public partial class MainWindow : Window
             }
 
             FeedEvents();
+            SyncPredictionHold();
         }
         _pendingSampleTicks = 0;
 
@@ -647,6 +1183,12 @@ public partial class MainWindow : Window
         foreach (ContactTracker.ContactEvent e in _events)
         {
             var p = new Point(e.X, e.Y);
+
+            // 与鼠标同规则：落笔在工具栏内整笔作废，落笔在外则进出都画。
+            if (Blocked(e.StableId, p,
+                down: e.Kind == ContactTracker.Kind.Down,
+                up: e.Kind == ContactTracker.Kind.Up))
+                continue;
 
             if (InputTrace.Enabled)
             {
@@ -798,15 +1340,15 @@ public partial class MainWindow : Window
         // 自动模式：只有恰好两指在场时才可能是手势；已经三指及以上就按多指书写。
         if (_vm.StrictGesture && _tracker is not null && _tracker.ActiveCount > 2)
             return false;
-        if (id == MousePointerId || _palmPointers.Contains(id))
+        if (IsMousePointer(id) || _palmPointers.Contains(id))
             return false;
 
         int other = 0;
         Point otherPoint = default;
         foreach (int candidate in _strokeOfPointer.Keys)
         {
-            // 鼠标通道（MousePointerId=0）不能当手势手指：触摸被提升成鼠标时会混进来。
-            if (candidate == id || candidate == MousePointerId
+            // 鼠标通道不能当手势手指：触摸被提升成鼠标时会混进来。
+            if (candidate == id || IsMousePointer(candidate)
                 || _palmPointers.Contains(candidate) || !_lastPointOf.ContainsKey(candidate))
                 continue;
             other = candidate;
@@ -1075,8 +1617,9 @@ public partial class MainWindow : Window
         _touchRawOk = false;
         _mouseRawOk = false;
         _touchDeviceCount = 0;
+        _hasScanTime = false;
         StopRawMouseWatch();
-        _rawMouseDown = false;
+        _mouseDown.Clear();
 
         if (target == IntPtr.Zero)
         {
@@ -1166,6 +1709,8 @@ public partial class MainWindow : Window
     /// </summary>
     private void SetAnnotating(bool on)
     {
+        if (_systemCursor)
+            ExitSystemCursor();
         _vm.Annotating = on;   // 两个 Toggle 由绑定跟着刷新
         InputSurface.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         _inkWindow?.SetVisible(on);
@@ -1175,13 +1720,12 @@ public partial class MainWindow : Window
                 ? Visibility.Visible
                 : Visibility.Collapsed;
 
-        IntPtr hwnd = new WindowInteropHelper(this).Handle;
-        if (hwnd != IntPtr.Zero)
-        {
-            // 两个窗口都是 topmost，靠 SetWindowPos 明确把 WPF 这层压到墨迹层上面
-            Win32.SetWindowPos(hwnd, new IntPtr(HWND_TOPMOST), 0, 0, 0, 0,
-                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
-        }
+        RaiseWpfAboveInk();
+
+        if (on)
+            PinSystemCursor();
+        else
+            UnpinSystemCursor();
 
         Log.Write($"[模式] 批注={on} 落笔区={(on ? "显示" : "收起")} 墨迹窗口={(on ? "显示" : "隐藏")}");
         UpdateStatus();
@@ -1208,7 +1752,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (pointerId != MousePointerId)
+        if (!IsMousePointer(pointerId))
         {
             if (_gestureIgnore.Contains(pointerId))
                 return;
@@ -1268,7 +1812,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>来源代码：0=鼠标，1=RawInput。用于互斥自检与日志。</summary>
-    private static int SourceOf(int pointerId) => pointerId == MousePointerId ? 0 : 1;
+    private int SourceOf(int pointerId) => IsMousePointer(pointerId) ? 0 : 1;
 
     private static string SourceName(int code) => code == 0 ? "鼠标" : "RawInput";
 
@@ -1345,6 +1889,8 @@ public partial class MainWindow : Window
 
     private void PointerUp(int pointerId)
     {
+        _predictionHeld.Remove(_strokeOfPointer.GetValueOrDefault(pointerId, -1));
+
         if (InputTrace.Enabled)
             InputTrace.Write($"SU id={pointerId} stroke={_strokeOfPointer.GetValueOrDefault(pointerId, -1)} "
                            + $"gest={_gestureActive} palm={_palmPointers.Contains(pointerId)}");
@@ -1708,20 +2254,38 @@ public partial class MainWindow : Window
         UpdateShapeLabels(paths);
         if (paths.Count == 0)
         {
-            _layer?.ShapePreviewCancel(pointerId);
+            RemoveShapePreview(pointerId);
             return;
         }
 
-        // 和 DrawShapeDrag 用同一个原型样本：宽度/颜色一致；Ticks=0 表示不参与平滑与收锋。
+        // 每个子路径单独喂一个预览槽。整条 Flatten 成一条折线时，子路径之间的
+        // 零宽断笔点在图元层面不一定被所有后端正确跳过，坐标系的网格会连出一堆斜线；
+        // 一条子路径一支预览就不会有"连接线"。
         InkSample prototype = MakeShapeSample(anchorPx);
-        var samples = new List<InkSample>();
-        ShapeBuilder.Flatten(paths, prototype, samples);
-        if (samples.Count < 2)
+        int baseId = pointerId * 1024;
+        var ids = new List<int>(paths.Count);
+        for (int i = 0; i < paths.Count && i < 1024; i++)
         {
-            _layer?.ShapePreviewCancel(pointerId);
-            return;
+            var single = new List<ShapePath> { paths[i] };
+            var samples = new List<InkSample>();
+            ShapeBuilder.Flatten(single, prototype, samples);
+            if (samples.Count < 2)
+                continue;
+            int id = baseId + i;
+            _layer?.ShapePreview(id, samples);
+            ids.Add(id);
         }
-        _layer?.ShapePreview(pointerId, samples);
+
+        // 上一帧多出来的槽位要收掉，否则旧子路径会留在预览层上。
+        if (_shapePreviewIds.TryGetValue(pointerId, out int[] oldIds))
+        {
+            foreach (int stale in oldIds)
+            {
+                if (!ids.Contains(stale))
+                    _layer?.ShapePreviewCancel(stale);
+            }
+        }
+        _shapePreviewIds[pointerId] = ids.ToArray();
     }
 
     /// <summary>记下这根手指最后一次移动的时刻；只要还在移动，就不允许吸附。</summary>
@@ -1739,6 +2303,9 @@ public partial class MainWindow : Window
     }
 
     private static long MsToTicks(double ms) => (long)(ms * Stopwatch.Frequency / 1000.0);
+
+
+
 
     /// <summary>直角直线图形才有"每边长度"可言；曲线和立体图形不标。</summary>
     private static bool HasEdgeLabels(ShapeToolKind kind) => kind is
@@ -1834,7 +2401,17 @@ public partial class MainWindow : Window
         ShapeLabels.Visibility = Visibility.Collapsed;
     }
 
-    private void RemoveShapePreview(int pointerId) => _layer?.ShapePreviewCancel(pointerId);
+    private void RemoveShapePreview(int pointerId)
+    {
+        if (_shapePreviewIds.TryGetValue(pointerId, out int[] ids))
+        {
+            foreach (int id in ids)
+                _layer?.ShapePreviewCancel(id);
+            _shapePreviewIds.Remove(pointerId);
+            return;
+        }
+        _layer?.ShapePreviewCancel(pointerId);
+    }
 
     /// <summary>
     /// 几何图形的原型样本：固定用设置里的笔宽，不跟接触尺寸（几何拖动的触点尺寸没有意义，
@@ -1847,7 +2424,11 @@ public partial class MainWindow : Window
             _vm.PenColor.R, _vm.PenColor.G, _vm.PenColor.B, _vm.PenColor.A, 0);
     }
 
-    private void ClearShapePreviews() => _layer?.ShapePreviewClear();
+    private void ClearShapePreviews()
+    {
+        _shapePreviewIds.Clear();
+        _layer?.ShapePreviewClear();
+    }
 
     private InkSample MakeSample(Point screenPx, float pressure, float contactWpx = 0, float contactHpx = 0)
     {
@@ -1873,13 +2454,40 @@ public partial class MainWindow : Window
 
     private void OnToolPen(object sender, RoutedEventArgs e)
     {
+        // ToggleButton 点击时自己会翻 IsChecked，而绑定是单向的（VM→UI）：
+        // 这里强制勾回去，否则"点同一支笔打开菜单"会把按钮画成未选中。
+        ToolPen.IsChecked = true;
+
+        // 已经在笔模式（并且没开几何）：这一下是开关笔菜单，不重复切工具。
+        bool penMenuClick = _vm.Tool == InkToolKind.Pen && _vm.ShapeTool == ShapeToolKind.None;
+
+        // 选笔/橡皮等于退出几何，否则 ShapeTool 还留着，所有笔迹都会被当成图形拖动预览。
+        if (_vm.ShapeTool != ShapeToolKind.None)
+            SelectShapeTool(ShapeToolKind.None);
+
+        if (penMenuClick)
+        {
+            PenMenu.IsOpen = !PenMenu.IsOpen;
+            return;
+        }
+
         // 绑定是单向的：点击后由 VM 统一决定两个 Toggle 的最终状态（不许两个都取消）。
         _vm.Tool = InkToolKind.Pen;
         HideEraserCursor(-1);
+        PenMenu.IsOpen = false;
+    }
+
+    /// <summary>笔菜单关闭（点外面/Esc/再点一次「笔」）就把系统光标收回来。</summary>
+    private void OnPenMenuClosed(object? sender, EventArgs e)
+    {
+        if (_systemCursor)
+            ExitSystemCursor();
     }
 
     private void OnToolEraser(object sender, RoutedEventArgs e)
     {
+        if (_vm.ShapeTool != ShapeToolKind.None)
+            SelectShapeTool(ShapeToolKind.None);
         _vm.Tool = InkToolKind.Eraser;
     }
 
@@ -1940,6 +2548,13 @@ public partial class MainWindow : Window
 
     private void OnShapeMenu(object sender, RoutedEventArgs e)
     {
+        // 菜单已经开着就再点一次关掉，别叠出第二层。
+        if (_shapeMenu is { IsOpen: true })
+        {
+            _shapeMenu.IsOpen = false;
+            return;
+        }
+
         var menu = new ContextMenu
         {
             PlacementTarget = ShapeButton,
@@ -1950,6 +2565,9 @@ public partial class MainWindow : Window
         {
             if (ReferenceEquals(_shapeMenu, menu))
                 _shapeMenu = null;
+            // 菜单关闭（选中/点外面/Esc）就把系统光标钉回去。
+            if (_systemCursor)
+                ExitSystemCursor();
         };
 
         // 一级是类别、二级是具体图形：立体图形那一堆棱柱/棱锥/棱台不再平铺成一条长菜单。
@@ -2012,11 +2630,14 @@ public partial class MainWindow : Window
         _shapeMenu = null;
 
         // 菜单点击的按下/抬起可能落在弹层窗口上而没走 PointerUp，清掉误开的鼠标笔画。
-        if (_strokeOfPointer.Remove(MousePointerId, out int staleStroke) && staleStroke != 0)
-            _layer?.Cancel(staleStroke);
-        _lastPointOf.Remove(MousePointerId);
-        _shapeAnchors.Remove(MousePointerId);
-        _rawMouseDown = false;
+        foreach (int mouseId in _mousePointers)
+        {
+            if (_strokeOfPointer.Remove(mouseId, out int staleStroke) && staleStroke != 0)
+                _layer?.Cancel(staleStroke);
+            _lastPointOf.Remove(mouseId);
+            _shapeAnchors.Remove(mouseId);
+        }
+        _mouseDown.Clear();
         RawMouseInput.ResetButtons();
 
         _vm.ShapeTool = kind;
@@ -2097,9 +2718,59 @@ public partial class MainWindow : Window
 
     private void OnClear(object sender, RoutedEventArgs e) => _layer?.Clear();
 
+    /// <summary>
+    /// 导出墨迹为 SVG。文件对话框是模态窗口，而墨迹层是独立置顶窗，会盖住对话框；
+    /// 所以和打开设置时一样：先藏墨迹层、收回系统光标，关掉对话框再恢复。
+    /// </summary>
+    private void OnExportSvg(object sender, RoutedEventArgs e)
+    {
+        if (_layer is null)
+            return;
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "导出墨迹为 SVG",
+            Filter = "SVG 矢量图 (*.svg)|*.svg",
+            DefaultExt = "svg",
+            FileName = "墨迹.svg",
+        };
+        try
+        {
+            dlg.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        }
+        catch { /* 文档目录取不到就让对话框自己决定 */ }
+
+        _settingsOpen = true;
+        UnpinSystemCursor();
+        _inkWindow?.SetVisible(false);
+        Hide();
+        try
+        {
+            if (dlg.ShowDialog(this) == true)
+            {
+                // 真正写文件在墨迹层的渲染线程里做（只有它持有笔画数据）。
+                _layer.ExportSvg(dlg.FileName);
+                Log.Write($"[工具栏] 导出 SVG → {dlg.FileName}");
+            }
+        }
+        finally
+        {
+            _settingsOpen = false;
+            Show();
+            Topmost = true;
+            _inkWindow?.SetVisible(true);
+            RaiseWpfAboveInk();
+            if (_vm.Annotating)
+                PinSystemCursor();
+        }
+    }
+
     private void OnSettings(object sender, RoutedEventArgs e)
     {
         // DComp 墨迹窗口是独立置顶窗，会盖住 WPF 对话框；打开设置期间先藏起墨迹层。
+        // 同时暂停原生路由：对话框是模态窗口，用真实系统光标操作，不能把点击当成落笔。
+        _settingsOpen = true;
+        UnpinSystemCursor();
         _inkWindow?.SetVisible(false);
         Hide();
         try
@@ -2108,9 +2779,14 @@ public partial class MainWindow : Window
         }
         finally
         {
+            _settingsOpen = false;
             Show();
             Topmost = true;
             _inkWindow?.SetVisible(true);
+            // 墨迹窗口刚 ShowWindow 会跑回 topmost 最前面，必须再把 WPF 这层压上去。
+            RaiseWpfAboveInk();
+            if (_vm.Annotating)
+                PinSystemCursor();
         }
     }
 

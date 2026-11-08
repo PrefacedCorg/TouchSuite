@@ -18,6 +18,7 @@ internal sealed class InkSurfaceWindow : IInkSurface
 
     private readonly Win32.WndProc _wndProc;   // 必须缓存，否则委托被 GC 后回调就悬空了
     private IntPtr _hwnd;
+    private NativeMouseRouter? _mouseRouter;
 
     public IntPtr Handle => _hwnd;
     public int X { get; }
@@ -27,6 +28,9 @@ internal sealed class InkSurfaceWindow : IInkSurface
 
     /// <summary>画布窗口收到的 WM_INPUT（RawInput）。参数是 WM_INPUT 的 lParam。</summary>
     public event Action<IntPtr>? RawInputReceived;
+
+    public void SetMouseHost(IMouseHost host) => _mouseRouter = new NativeMouseRouter(host);
+    public void SetToolbarHits(IReadOnlyList<ToolbarHit> hits) => _mouseRouter?.SetToolbarHits(hits);
 
     /// <param name="layered">
     /// true 时创建 WS_EX_LAYERED 窗口，供 ULW（UpdateLayeredWindow）回退后端使用；
@@ -89,8 +93,19 @@ internal sealed class InkSurfaceWindow : IInkSurface
 
         if (msg == Win32.WM_INPUT)
         {
-            RawInputReceived?.Invoke(lParam);
-            return IntPtr.Zero;           // RawInput 已消费，不交给 DefWindowProc
+            // 鼠标在原生路由里直接决定落笔/工具栏命中；触摸仍交给宿主 HID 解析。
+            try
+            {
+                if (_mouseRouter?.TryHandle(lParam) != true)
+                    RawInputReceived?.Invoke(lParam);
+            }
+            catch (Exception ex)
+            {
+                // 非托管窗口过程的边界：异常不能逃出去，否则进程直接被终结。
+                Log.Write($"[Surface] 输入回调异常：{ex}");
+            }
+            // 文档要求处理完 WM_INPUT 后仍交给 DefWindowProc 做系统清理。
+            return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
         }
 
         return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);

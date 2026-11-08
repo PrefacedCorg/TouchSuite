@@ -1,10 +1,11 @@
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace TouchSuite.Ink;
 
 /// <summary>
 /// 鼠标 RawInput（预解析）：不自己解 HID 报告，直接用系统给的 RAWMOUSE。
-/// 触摸仍由 <see cref="RawHidTouch"/> 自解析；两者都从 WM_INPUT 进来。
+/// 按 hDevice 区分物理鼠标，每只鼠标独立累计虚拟光标位置和按键状态。
 /// </summary>
 internal static class RawMouseInput
 {
@@ -18,8 +19,16 @@ internal static class RawMouseInput
 
     private const ushort RI_MOUSE_LEFT_BUTTON_DOWN = 0x0001;
     private const ushort RI_MOUSE_LEFT_BUTTON_UP = 0x0002;
+    private const ushort MOUSE_MOVE_ABSOLUTE = 0x0001;
+    private const ushort MOUSE_VIRTUAL_DESKTOP = 0x0002;
 
-    public readonly record struct Event(int X, int Y, bool Down, bool Up, bool Move, ushort ButtonFlags, uint Extra, bool LeftDown);
+    /// <summary>软件合成点击的标记：带这个 ulExtraInformation 的报文不再当成物理输入。</summary>
+    public const uint InjectedMarker = 0x54534D31;
+
+    public readonly record struct Event(IntPtr Device, int PointerId,
+        int X, int Y, bool Down, bool Up, bool Move,
+        ushort ButtonFlags, uint Extra, bool LeftDown,
+        ushort Flags = 0, int RawX = 0, int RawY = 0, bool Injected = false);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICE
@@ -43,7 +52,6 @@ internal static class RawMouseInput
     private struct RAWMOUSE
     {
         [FieldOffset(0)] public ushort usFlags;
-        // usButtonFlags/usButtonData 与 ulButtons 共用偏移 4 的 union。
         [FieldOffset(4)] public ushort usButtonFlags;
         [FieldOffset(6)] public ushort usButtonData;
         [FieldOffset(8)] public uint ulRawButtons;
@@ -68,17 +76,52 @@ internal static class RawMouseInput
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT point);
 
-    private static bool _registered;
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
 
-    private static bool _leftDown;
+    private sealed class DeviceState
+    {
+        public int PointerId;
+        public int X;
+        public int Y;
+        public bool LeftDown;
+        public bool Seeded;
+    }
+
+    private static readonly Dictionary<IntPtr, DeviceState> _devices = new();
+    private static int _nextPointerId;
+    private static bool _registered;
 
     public static bool IsLeftButtonDown => (GetAsyncKeyState(0x01) & 0x8000) != 0;
 
     /// <summary>弹层/菜单吞掉鼠标消息后，把按键沿状态重新对齐到物理键。</summary>
-    public static void ResetButtons() => _leftDown = IsLeftButtonDown;
+    public static void ResetButtons()
+    {
+        bool down = IsLeftButtonDown;
+        foreach (DeviceState st in _devices.Values)
+            st.LeftDown = down;
+    }
+
+    public static void ForgetDevice(IntPtr device) => _devices.Remove(device);
+
+    /// <summary>某个 pointerId 当前的虚拟光标位置（交还系统光标后用它把软件光标摆回原处）。</summary>
+    public static bool TryGetPosition(int pointerId, out int x, out int y)
+    {
+        foreach (DeviceState st in _devices.Values)
+        {
+            if (st.PointerId != pointerId)
+                continue;
+            x = st.X;
+            y = st.Y;
+            return true;
+        }
+        x = 0;
+        y = 0;
+        return false;
+    }
 
     public static bool Register(IntPtr hwnd, out int error)
     {
@@ -139,28 +182,33 @@ internal static class RawMouseInput
                 return false;
 
             var headerData = Marshal.PtrToStructure<RAWINPUTHEADER>(buf);
-            var mouse = Marshal.PtrToStructure<RAWMOUSE>(buf + (int)headerData.dwSize);
+            // RAWINPUTHEADER.dwSize 是整个报文的大小（鼠标报文含头和体共 48 字节），
+            // 不是头部大小；数据区起点必须用结构体实际大小 header，否则会越界读到垃圾按钮位。
+            var mouse = Marshal.PtrToStructure<RAWMOUSE>(buf + (int)header);
 
-            // RAWMOUSE 的按钮位在不同驱动/合并报文里偶尔只给 Move；
-            // 用按键状态补出按下/抬起沿，避免丢 Down/Up。
-            bool keyDown = (GetAsyncKeyState(0x01) & 0x8000) != 0;
-            bool down = keyDown && !_leftDown;
-            bool up = !keyDown && _leftDown;
-            _leftDown = keyDown;
-
-            // 触摸提升出来的鼠标报文不要，否则 RawInput 触摸 + 提升鼠标会画两遍。
             uint extra = mouse.ulExtraInformation;
+            if (extra == InjectedMarker)
+            {
+                // 软件合成点击：标记出来交给路由丢弃；不能返回 false，否则会被当成触摸报文。
+                ev = new Event(headerData.hDevice, 0, 0, 0, false, false, false,
+                    mouse.usButtonFlags, extra, false, mouse.usFlags, mouse.lLastX, mouse.lLastY, true);
+                return true;
+            }
+            // 触摸提升出来的鼠标报文不要，否则 RawInput 触摸 + 提升鼠标会画两遍。
             if ((extra & 0xFFFFFF00) == 0xFF515700)
                 return false;
 
-            // RAWMOUSE 只有相对位移；位置统一用当前光标（屏幕像素），和 WPF 鼠标路径一致。
-            if (!GetCursorPos(out POINT p))
-            {
-                error = Marshal.GetLastWin32Error();
-                return false;
-            }
+            DeviceState st = GetDevice(headerData.hDevice);
+            UpdatePosition(st, mouse);
 
-            ev = new Event(p.X, p.Y, down, up, !down && !up, mouse.usButtonFlags, extra, keyDown);
+            bool down = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
+            bool up = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) != 0;
+            if (down) st.LeftDown = true;
+            else if (up) st.LeftDown = false;
+
+            ev = new Event(headerData.hDevice, st.PointerId, st.X, st.Y,
+                down, up, !down && !up, mouse.usButtonFlags, extra, st.LeftDown,
+                mouse.usFlags, mouse.lLastX, mouse.lLastY);
             return true;
         }
         catch (Exception ex)
@@ -171,6 +219,77 @@ internal static class RawMouseInput
         finally
         {
             Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    private static DeviceState GetDevice(IntPtr device)
+    {
+        if (_devices.TryGetValue(device, out DeviceState? state))
+            return state;
+
+        state = new DeviceState
+        {
+            PointerId = _nextPointerId == 0 ? 0 : -_nextPointerId,
+            X = GetSystemMetrics(0) / 2,
+            Y = GetSystemMetrics(1) / 2,
+        };
+        _nextPointerId++;
+        _devices[device] = state;
+        return state;
+    }
+
+    private static void UpdatePosition(DeviceState st, RAWMOUSE mouse)
+    {
+        bool absolute = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
+
+        // 相对设备先定起点再叠加本次增量，否则第一帧的位移会被起点覆盖掉。
+        if (!st.Seeded)
+        {
+            st.Seeded = true;
+            // 绝对设备报的就是屏幕坐标，不需要起点。
+            if (!absolute)
+            {
+                // 第一只鼠标从系统光标位置起步；后续鼠标按设备序号错开（没有独立系统光标）。
+                if (_devices.Count == 1 && GetCursorPos(out POINT p))
+                {
+                    st.X = p.X;
+                    st.Y = p.Y;
+                }
+                else
+                {
+                    st.X += (_devices.Count - 1) * 48;
+                    st.Y += (_devices.Count - 1) * 48;
+                }
+            }
+        }
+
+        if (absolute)
+        {
+            int ox = 0, oy = 0, w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+            if ((mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0)
+            {
+                ox = GetSystemMetrics(76);
+                oy = GetSystemMetrics(77);
+                w = GetSystemMetrics(78);
+                h = GetSystemMetrics(79);
+            }
+            st.X = ox + (int)((long)mouse.lLastX * w / 65535);
+            st.Y = oy + (int)((long)mouse.lLastY * h / 65535);
+        }
+        else
+        {
+            st.X += mouse.lLastX;
+            st.Y += mouse.lLastY;
+        }
+
+        int left = GetSystemMetrics(76);
+        int top = GetSystemMetrics(77);
+        int width = GetSystemMetrics(78);
+        int height = GetSystemMetrics(79);
+        if (width > 0 && height > 0)
+        {
+            st.X = Math.Clamp(st.X, left, left + width - 1);
+            st.Y = Math.Clamp(st.Y, top, top + height - 1);
         }
     }
 }

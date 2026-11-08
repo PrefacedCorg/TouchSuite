@@ -51,7 +51,7 @@ internal sealed class ContactTracker
     /// 窗口内又收到同一位置的触点（设备误报零接触的抖动）就撤销挂起继续原轨道；
     /// 窗口内再收不到任何报文才真抬手（由宿主定时器 <see cref="FlushPendingLifts"/> 补齐）。
     /// </summary>
-    public int LiftConfirmMs { get; set; } = 20;
+    public int LiftConfirmMs { get; set; } = 80;
 
     /// <summary>
     /// CID 匹配的最大位移速度（px/ms）。4 槽位设备在 5 指快速落抬时会把刚释放的 CID
@@ -89,8 +89,9 @@ internal sealed class ContactTracker
         public int Cid;
         public int Transport = -1;
         public float X, Y, Pressure01;
-        /// <summary>上一次采样位置：用来判断这条轨道最近是不是静止的。</summary>
+        /// <summary>上一次采样位置（判断最近是否静止）；Samples=已收到的采样数。</summary>
         public float PrevX, PrevY;
+        public int Samples;
         public readonly Queue<float> Ws = new();
         public readonly Queue<float> Hs = new();
         public int MissingFrames;
@@ -108,6 +109,13 @@ internal sealed class ContactTracker
     private int _nextId = 1;
     private int _newTracks;
     private int _cidReuses;
+    private int _maxCid = -1;
+
+    /// <summary>
+    /// CID 是否可信：真实屏常见 6~10 槽位却只有 1 位 CID（0/1），描述符也不一定准。
+    /// 运行时只要见过 &gt;1 的 CID 才认为它是多 bit 身份；否则一律按槽位+位置匹配。
+    /// </summary>
+    public bool CidReliable => _maxCid is > 1 and < 64;   // 255 这类异常值不算
 
     /// <summary>诊断跟踪回调（--inputtrace 时由宿主挂上；核心/NativeAOT 侧保持 null）。</summary>
     public Action<string>? Trace { get; set; }
@@ -115,6 +123,10 @@ internal sealed class ContactTracker
     public int ActiveCount => _byStable.Count;
     public int NewTrackCount => _newTracks;
     public int CidReuseCount => _cidReuses;
+
+    /// <summary>某个触点是否处于“已收到抬手信号、等待确认”的窗口。</summary>
+    public bool IsPendingLift(int stableId) =>
+        _byStable.TryGetValue(stableId, out Track? t) && t.PendingLift;
 
     public ContactTracker(int screenW, int screenH)
     {
@@ -129,10 +141,12 @@ internal sealed class ContactTracker
         _cidToStable.Clear();
         _nextId = 1;
         _newTracks = 0;
+        _maxCid = -1;
     }
 
     public string Describe() =>
-        $"轨道={_byStable.Count} 新分配={_newTracks} CID复用={_cidReuses} 半径={Radius:0}px "
+        $"轨道={_byStable.Count} 新分配={_newTracks} CID复用={_cidReuses} "
+        + $"CID可靠={CidReliable}(max={_maxCid}) 半径={Radius:0}px "
         + $"保持={HoldFrames}帧/{TtlMs}ms 抬手确认={LiftConfirmMs}ms";
 
     /// <summary>
@@ -159,6 +173,7 @@ internal sealed class ContactTracker
         {
             if (!c.HasCid)
                 continue;
+            _maxCid = Math.Max(_maxCid, c.ContactId);
             if (!seenCids.Add(c.ContactId))
                 dupCids.Add(c.ContactId);
         }
@@ -182,9 +197,9 @@ internal sealed class ContactTracker
         {
             Track? t = Match(c, matched, dupCids);
 
-            // CID 位移合理性校验：4 槽位设备在 5 指快速落抬时会把刚释放的 CID 复用给另一根手指。
-            // 同一 CID 一帧内跳到另一根手指的位置（物理上不可能）时，先结束旧轨道，再按新手指重建。
-            if (t is not null && t.HasCid && c.HasCid && t.Cid == c.ContactId)
+            // CID 位移合理性校验：只有屏幕上存在多条轨道时才可能“CID 被复用给另一根手指”。
+            // 单指快速滑动本来就会一帧跳很远，不能按这个规则切断。
+            if (_byStable.Count > 1 && t is not null && t.HasCid && c.HasCid && t.Cid == c.ContactId)
             {
                 float dx = t.X - c.X, dy = t.Y - c.Y;
                 float dist = MathF.Sqrt(dx * dx + dy * dy);
@@ -196,8 +211,15 @@ internal sealed class ContactTracker
                 // 复用给了另一根手指，不是同一根手指续写。静止轨道不可能在静默后瞬移。
                 float recentMove = MathF.Sqrt((t.X - t.PrevX) * (t.X - t.PrevX)
                                              + (t.Y - t.PrevY) * (t.Y - t.PrevY));
-                if (recentMove < CidStaticMovePx && silentMs > CidStaticSilenceMs)
-                    maxJump = MathF.Min(maxJump, CidStaticJumpPx);
+                if (t.Samples <= 1)
+                    maxJump = MathF.Max(maxJump, CidJumpMaxPx);          // 起笔第一帧
+                else if (recentMove >= CidStaticMovePx)
+                    maxJump = MathF.Max(maxJump,
+                        MathF.Min(CidJumpMaxPx, recentMove * 3f + 50f)); // 跟着自身速度
+                else if (silentMs > CidStaticSilenceMs)
+                    maxJump = MathF.Min(maxJump, CidStaticJumpPx);       // 静止后瞬移 = 复用
+                else
+                    maxJump = MathF.Max(maxJump, CidJumpFloorPx * 2f);   // 刚见过，给一次加速余量
 
                 if (dist > maxJump)
                 {
@@ -222,7 +244,9 @@ internal sealed class ContactTracker
                 float dx = t.X - c.X, dy = t.Y - c.Y;
                 Trace?.Invoke($"pendingLift sid={t.StableId} dist={MathF.Sqrt(dx * dx + dy * dy):0.0} "
                             + $"resumeRadius={ResumeRadiusPx:0.0}");
-                if (dx * dx + dy * dy > ResumeRadiusPx * ResumeRadiusPx)
+                // 只有多条轨道时才怀疑“挂起后远处出现的是另一根手指”；
+                // 单指挂起后远处出现只能是同一根手指快速滑动，继续原轨道。
+                if (_byStable.Count > 1 && dx * dx + dy * dy > ResumeRadiusPx * ResumeRadiusPx)
                 {
                     outEvents.Add(Event(t, Kind.Up));
                     matched.Add(t.StableId);
@@ -360,7 +384,7 @@ internal sealed class ContactTracker
     /// <summary>给轨道绑定设备报的 CID（CID=0 也算有效身份，只要本帧没有重复）。</summary>
     private void BindCid(Track t, TrackIn c, HashSet<int> dupCids)
     {
-        if (!c.HasCid || dupCids.Contains(c.ContactId))
+        if (!CidReliable || !c.HasCid || dupCids.Contains(c.ContactId))
             return;
         t.HasCid = true;
         t.Cid = c.ContactId;
@@ -375,6 +399,7 @@ internal sealed class ContactTracker
         t.Y = c.Y;
         t.PrevX = c.X;
         t.PrevY = c.Y;
+        t.Samples = 1;
         t.Pressure01 = c.Pressure01;
         t.Ws.Enqueue(c.W);
         t.Hs.Enqueue(c.H);
@@ -387,6 +412,7 @@ internal sealed class ContactTracker
         t.PrevY = t.Y;
         t.X = c.X;
         t.Y = c.Y;
+        t.Samples++;
         t.Pressure01 = c.Pressure01;
         Push(t.Ws, c.W);
         Push(t.Hs, c.H);
@@ -435,7 +461,7 @@ internal sealed class ContactTracker
         }
 
         // 设备报了 CID → 用 CID 做真身份（_byStable 的键是自增 StableId，所以要经 _cidToStable 转一道）
-        if (c.HasCid && !dupCids.Contains(c.ContactId)
+        if (CidReliable && c.HasCid && !dupCids.Contains(c.ContactId)
             && _cidToStable.TryGetValue(c.ContactId, out int sid)
             && _byStable.TryGetValue(sid, out Track? byCid)
             && byCid.HasCid && byCid.Cid == c.ContactId
@@ -457,10 +483,9 @@ internal sealed class ContactTracker
             float dist = MathF.Sqrt(dx * dx + dy * dy);
             if (dist > radius)
                 continue;
-            // 槽位只做**弱**证据（同槽位略优先），绝不能压过距离：
-            // 6 通道 7 指的屏会把第 7 根手指轮流塞进某个槽位，绝对化的槽位优先会让它
-            // 抢走该槽原来那根手指的轨道 —— 表现为两根手指被连成一条线、画出实心图形。
-            float score = dist * (t.Transport == c.Transport ? 0.9f : 1f);
+            // CID 可信时槽位只是弱证据；CID 不可信时（真实屏 6~10 槽位只有 1 位 CID）
+            // 槽位连续性比距离更可靠，权重压到 0.5。
+            float score = dist * (t.Transport == c.Transport ? (CidReliable ? 0.9f : 0.5f) : 1f);
             if (score < bestScore)
             {
                 bestScore = score;

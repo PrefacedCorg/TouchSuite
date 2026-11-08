@@ -13,6 +13,7 @@ public partial class App : Application
     /// <summary>--inputtrace：把 RawInput 每一步写成独立跟踪日志，供现场复现后分析。</summary>
     public static bool InputTraceEnabled { get; private set; }
 
+
     protected override void OnStartup(StartupEventArgs e)
     {
         SelfTest = e.Args.Any(a => string.Equals(a, "--selftest", StringComparison.OrdinalIgnoreCase));

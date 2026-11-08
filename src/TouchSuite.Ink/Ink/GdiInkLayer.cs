@@ -33,6 +33,10 @@ internal sealed class GdiInkLayer : InkLayerBase
     private IntPtr _screenDc, _memDc, _dib, _oldDib, _bits;
     private IntPtr _gdiplusToken, _bitmap, _graphics;
 
+    /// <summary>待删除笔画的临时合成层（同尺寸 ARGB 位图 + 全局 alpha 的 ImageAttributes）。</summary>
+    private IntPtr _pendingBitmap, _pendingGraphics, _pendingAttrs;
+    private const float PendingEraseAlpha = 0.35f;
+
     private readonly List<GdiStroke> _strokes = new();
     private readonly Dictionary<int, GdiStroke> _active = new();
 
@@ -252,15 +256,121 @@ internal sealed class GdiInkLayer : InkLayerBase
 
     private void DrawAll()
     {
+        // 半透明笔画（半透明笔色 / 线擦待删除）不能逐段压 alpha：相邻线段的圆头会在接缝处
+        // 反复合成，重叠的地方越叠越深 —— 一段深一段浅，并不是墨没干。
+        // 做法：把连续的、同一透明度的半透明笔画凑成一批，先按不透明画进临时位图，
+        // 再整张按该 alpha 合成一次。遇到不透明笔画就先合成，保证层次顺序不乱。
+        var batch = new List<GdiStroke>();
+        int batchAlpha = -1;
+
+        void FlushBatch()
+        {
+            if (batch.Count == 0)
+                return;
+            DrawBlendedStrokes(batch, batchAlpha);
+            batch.Clear();
+            batchAlpha = -1;
+        }
+
         foreach (GdiStroke st in _strokes)
-            DrawGdiStroke(st);
+        {
+            if (st.Points.Count == 0)
+                continue;
+            int alpha = EffectiveAlpha(st);
+            if (alpha >= 255)
+            {
+                FlushBatch();
+                DrawGdiStroke(_graphics, st, -1);
+                continue;
+            }
+            if (batchAlpha != alpha)
+            {
+                FlushBatch();
+                batchAlpha = alpha;
+            }
+            batch.Add(st);
+        }
+        FlushBatch();
 
         // 几何拖动预览画在正式墨迹之上；抬手后由正式笔画接替，样式一致所以看不出切换。
         foreach (GdiStroke st in _previews.Values)
-            DrawGdiStroke(st);
+            DrawGdiStroke(_graphics, st, -1);
     }
 
-    private void DrawGdiStroke(GdiStroke st)
+    /// <summary>一支笔画最终合成时用的 alpha（笔色 alpha × 线擦预览系数）。</summary>
+    private static int EffectiveAlpha(GdiStroke st)
+    {
+        double alpha = st.Points[0].A / 255.0;
+        if (st.PendingErase)
+            alpha *= PendingEraseAlpha;
+        return (int)Math.Round(alpha * 255);
+    }
+
+    /// <summary>一组同透明度的笔画：先按原色（不透明）画进临时位图，再整张按 alpha 合成一次。</summary>
+    private void DrawBlendedStrokes(List<GdiStroke> strokes, int alpha)
+    {
+        if (!EnsurePendingLayer())
+        {
+            // 临时位图建不出来时退回逐段压 alpha（接缝仍会偏深，但至少能看出笔画是半透明的）。
+            foreach (GdiStroke st in strokes)
+                DrawGdiStroke(_graphics, st, alpha);
+            return;
+        }
+
+        GdipGraphicsClear(_pendingGraphics, 0);
+        foreach (GdiStroke st in strokes)
+            DrawGdiStroke(_pendingGraphics, st, 255);
+
+        var matrix = ColorMatrix.AlphaScale(alpha / 255f);
+        GdipSetImageAttributesColorMatrix(_pendingAttrs, ColorAdjustTypeDefault, 1, ref matrix, IntPtr.Zero, 0);
+        GdipDrawImageRectRect(_graphics, _pendingBitmap, 0f, 0f, _width, _height,
+            0f, 0f, _width, _height, UnitPixel, _pendingAttrs, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>按需创建半透明合成用的临时位图 + ImageAttributes（alpha 每次合成前再设）。</summary>
+    private bool EnsurePendingLayer()
+    {
+        if (_pendingBitmap != IntPtr.Zero)
+            return true;
+
+        int hr = GdipCreateBitmapFromScan0(_width, _height, 0, PixelFormat32bppArgb, IntPtr.Zero,
+            out IntPtr bitmap);
+        if (hr != 0 || bitmap == IntPtr.Zero)
+        {
+            Log.Write($"GdiInkLayer: 半透明合成层 CreateBitmap 失败 ({hr})");
+            return false;
+        }
+
+        hr = GdipCreateImageAttributes(out IntPtr attrs);
+        if (hr != 0 || attrs == IntPtr.Zero)
+        {
+            GdipDisposeImage(bitmap);
+            Log.Write($"GdiInkLayer: 半透明合成层 CreateImageAttributes 失败 ({hr})");
+            return false;
+        }
+
+        hr = GdipGetImageGraphicsContext(bitmap, out IntPtr graphics);
+        if (hr != 0 || graphics == IntPtr.Zero)
+        {
+            GdipDisposeImageAttributes(attrs);
+            GdipDisposeImage(bitmap);
+            Log.Write($"GdiInkLayer: 半透明合成层 Graphics 失败 ({hr})");
+            return false;
+        }
+
+        GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+        _pendingBitmap = bitmap;
+        _pendingGraphics = graphics;
+        _pendingAttrs = attrs;
+        return true;
+    }
+
+    /// <summary>
+    /// 画一支笔画。
+    /// <paramref name="forceAlpha"/> = -1 时用采样点自己的颜色/透明度；
+    /// 0~255 时用这个 alpha 覆盖（255 = 画进合成层时用的不透明原色）。
+    /// </summary>
+    private void DrawGdiStroke(IntPtr graphics, GdiStroke st, int forceAlpha)
     {
         List<InkSample> pts = st.Points;
         int n = pts.Count;
@@ -285,11 +395,13 @@ internal sealed class GdiInkLayer : InkLayerBase
             if (wa <= 0.01f || wb <= 0.01f)
                 continue;
             float w = MathF.Max(0.5f, (wa + wb) * 0.5f);
-            uint argb = st.PendingErase ? Fade(Argb(a)) : Argb(a);
+            uint argb = Argb(a);
+            if (forceAlpha >= 0)
+                argb = (argb & 0x00FFFFFF) | ((uint)forceAlpha << 24);
             IntPtr pen = GetPen(argb, w);
             if (pen == IntPtr.Zero)
                 continue;
-            GdipDrawLine(_graphics, pen, a.X, a.Y, b.X, b.Y);
+            GdipDrawLine(graphics, pen, a.X, a.Y, b.X, b.Y);
         }
     }
 
@@ -476,13 +588,6 @@ internal sealed class GdiInkLayer : InkLayerBase
     }
 
     private static uint Argb(InkSample s) => ((uint)s.A << 24) | ((uint)s.R << 16) | ((uint)s.G << 8) | s.B;
-
-    /// <summary>待删除笔画的半透明色（保留 RGB，只压低 alpha）。</summary>
-    private static uint Fade(uint argb)
-    {
-        uint a = (argb >> 24) & 0xFF;
-        return ((a * 35 / 100) << 24) | (argb & 0x00FFFFFF);
-    }
 
     private IntPtr GetPen(uint argb, float width)
     {
@@ -752,6 +857,26 @@ internal sealed class GdiInkLayer : InkLayerBase
                 if (CreateSurface())
                     _dirty = true;
                 break;
+            case CmdExportSvg ex:
+                {
+                    // 渲染线程独占笔画列表，导出必须排进这条命令流里做。
+                    try
+                    {
+                        var points = new List<List<InkSample>>(_strokes.Count);
+                        foreach (GdiStroke st in _strokes)
+                        {
+                            if (!st.PendingErase)
+                                points.Add(st.Points);
+                        }
+                        int segments = SvgExporter.WriteFile(ex.Path, _width, _height, points);
+                        Log.Write($"[导出] SVG {ex.Path} 笔画={points.Count} 线段={segments}");
+                    }
+                    catch (Exception err)
+                    {
+                        Log.Write($"[导出] SVG 失败：{err}");
+                    }
+                    break;
+                }
             case CmdShutdown:
                 _shutdown = true;
                 break;
@@ -869,6 +994,9 @@ internal sealed class GdiInkLayer : InkLayerBase
 
     private void DestroySurface()
     {
+        if (_pendingGraphics != IntPtr.Zero) { GdipDeleteGraphics(_pendingGraphics); _pendingGraphics = IntPtr.Zero; }
+        if (_pendingAttrs != IntPtr.Zero) { GdipDisposeImageAttributes(_pendingAttrs); _pendingAttrs = IntPtr.Zero; }
+        if (_pendingBitmap != IntPtr.Zero) { GdipDisposeImage(_pendingBitmap); _pendingBitmap = IntPtr.Zero; }
         if (_graphics != IntPtr.Zero) { GdipDeleteGraphics(_graphics); _graphics = IntPtr.Zero; }
         if (_bitmap != IntPtr.Zero) { GdipDisposeImage(_bitmap); _bitmap = IntPtr.Zero; }
         if (_oldDib != IntPtr.Zero) { SelectObject(_memDc, _oldDib); _oldDib = IntPtr.Zero; }
@@ -942,6 +1070,30 @@ internal static class Gdi
     public const int AC_SRC_OVER = 0;
     public const int AC_SRC_ALPHA = 1;
     public const uint ULW_ALPHA = 2;
+
+    /// <summary>GDI+ ColorAdjustType.Default：矩阵作用于所有颜色通道。</summary>
+    public const int ColorAdjustTypeDefault = 0;
+
+    /// <summary>GDI+ ColorMatrix：5×5 行主序。M33（第 4 行第 4 列）是 alpha 的缩放系数。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ColorMatrix
+    {
+        public float M00, M01, M02, M03, M04;
+        public float M10, M11, M12, M13, M14;
+        public float M20, M21, M22, M23, M24;
+        public float M30, M31, M32, M33, M34;
+        public float M40, M41, M42, M43, M44;
+
+        /// <summary>单位矩阵，只把 alpha 乘上一个系数（颜色本身不动）。</summary>
+        public static ColorMatrix AlphaScale(float scale) => new()
+        {
+            M00 = 1f,
+            M11 = 1f,
+            M22 = 1f,
+            M33 = scale,
+            M44 = 1f,
+        };
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct GdiplusStartupInput
@@ -1037,6 +1189,25 @@ internal static class Gdi
 
     [DllImport("gdiplus.dll", ExactSpelling = true)]
     public static extern int GdipDrawLine(IntPtr graphics, IntPtr pen, float x1, float y1, float x2, float y2);
+
+    [DllImport("gdiplus.dll", ExactSpelling = true)]
+    public static extern int GdipGraphicsClear(IntPtr graphics, uint color);
+
+    [DllImport("gdiplus.dll", ExactSpelling = true)]
+    public static extern int GdipCreateImageAttributes(out IntPtr imageattr);
+
+    [DllImport("gdiplus.dll", ExactSpelling = true)]
+    public static extern int GdipDisposeImageAttributes(IntPtr imageattr);
+
+    [DllImport("gdiplus.dll", ExactSpelling = true)]
+    public static extern int GdipSetImageAttributesColorMatrix(IntPtr imageattr, int type, int enable,
+        ref ColorMatrix colorMatrix, IntPtr grayMatrix, int flags);
+
+    /// <summary>带 ImageAttributes 的整图绘制（用 ColorMatrix 把整张临时位图按 35% 合成回主表面）。</summary>
+    [DllImport("gdiplus.dll", ExactSpelling = true)]
+    public static extern int GdipDrawImageRectRect(IntPtr graphics, IntPtr image, float dstX, float dstY,
+        float dstW, float dstH, float srcX, float srcY, float srcW, float srcH, int srcUnit,
+        IntPtr imageAttributes, IntPtr callback, IntPtr callbackData);
 
     [DllImport("gdiplus.dll", ExactSpelling = true)]
     public static extern int GdipCreateSolidFill(uint color, out IntPtr brush);

@@ -82,6 +82,38 @@ internal static class Gfx
         }
     }
 
+    /// <summary>
+    /// D2D1_LAYER_PARAMETERS（按 d2d1.h 原样）：图层内容范围、可选几何遮罩、遮罩变换、
+    /// 整层不透明度、可选不透明度笔刷（按 alpha 通道采样）、图层选项。
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D2D1_LAYER_PARAMETERS
+    {
+        public D2D1_RECT_F ContentBounds;
+        public IntPtr GeometricMask;
+        public int MaskAntialiasMode;      // 0 = PER_PRIMITIVE
+        public D2D1_MATRIX_3X2_F MaskTransform;
+        public float Opacity;
+        public IntPtr OpacityBrush;
+        public int LayerOptions;           // 0 = NONE
+    }
+
+    /// <summary>整层不透明度图层：内容范围无限、遮罩/笔刷都不要，只靠 opacity 做一次合成。</summary>
+    public static D2D1_LAYER_PARAMETERS LayerParams(float opacity) => new()
+    {
+        ContentBounds = new D2D1_RECT_F
+        {
+            Left = float.MinValue,
+            Top = float.MinValue,
+            Right = float.MaxValue,
+            Bottom = float.MaxValue,
+        },
+        MaskAntialiasMode = 0,
+        MaskTransform = new D2D1_MATRIX_3X2_F { M11 = 1f, M22 = 1f },
+        Opacity = opacity,
+        LayerOptions = 0,
+    };
+
     // ================= D2D1 IID（取自 d2d1.h / d2d1_1.h 原文）=================
 
     // 注意后缀是 001143a055f9，不是 001e4f142187（后者是 DirectWrite 那一族的）。
@@ -120,6 +152,8 @@ internal static class Gfx
         public const int DrawGeometry = 22;
         public const int FillGeometry = 23;
         public const int SetTransform = 30;
+        public const int PushLayer = 40;
+        public const int PopLayer = 41;
         public const int PushAxisAlignedClip = 45;
         public const int PopAxisAlignedClip = 46;
         public const int Clear = 47;
@@ -250,6 +284,7 @@ internal static class Gfx
     //   IDCompositionSurface（5 个方法，无重载）→ BeginDraw=3, EndDraw=4
     public const int SlotTargetSetRoot = 3;
     public const int SlotVisualSetContent = 15;
+    public const int SlotVisualAddVisual = 16;
     public const int SlotSurfaceBeginDraw = 3;
     public const int SlotSurfaceEndDraw = 4;
 }

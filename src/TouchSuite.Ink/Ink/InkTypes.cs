@@ -100,10 +100,14 @@ internal sealed record CmdShapePreview(int PointerId, InkSample[] Points) : InkC
 internal sealed record CmdShapePreviewCancel(int PointerId) : InkCommand;
 internal sealed record CmdShapePreviewClear : InkCommand;
 internal sealed record CmdTransform(InkMatrix Matrix) : InkCommand;
+internal sealed record CmdHoldPrediction(int Id) : InkCommand;
+internal sealed record CmdReleasePrediction(int Id) : InkCommand;
 internal sealed record CmdUndo : InkCommand;
 internal sealed record CmdRedo : InkCommand;
 internal sealed record CmdClear : InkCommand;
 internal sealed record CmdResize(int Width, int Height) : InkCommand;
+/// <summary>把当前已提交的笔画导出成 SVG 文件（在渲染线程上写，避免跨线程读笔画列表）。</summary>
+internal sealed record CmdExportSvg(string Path) : InkCommand;
 internal sealed record CmdShutdown : InkCommand;
 
 /// <summary>墨迹层抽象：湿墨渲染后端的接口。UI 只往这里塞命令，不碰渲染细节。</summary>
@@ -145,6 +149,13 @@ internal interface IInkLayer : IDisposable
     void Redo();
     void Clear();
     void Resize(int width, int height);
+
+    /// <summary>导出当前墨迹为 SVG（坐标 1:1 屏幕物理像素），由渲染线程同步写文件。</summary>
+    void ExportSvg(string path);
+
+    /// <summary>抬手确认窗口内冻结预测尾巴，避免它按 age 缩回后再在 End 闪现。</summary>
+    void HoldPrediction(int id);
+    void ReleasePrediction(int id);
 }
 
 /// <summary>
@@ -152,6 +163,33 @@ internal interface IInkLayer : IDisposable
 /// <para>两种实现用的是同一份源码：原生核心（AOT）里的 NativeSurface，以及宿主内托管的
 /// <see cref="InkSurfaceWindow"/>（没有原生核心时用它，画布照常能画）。</para>
 /// </summary>
+internal interface IMouseHost
+{
+    /// <summary>当前是不是批注（画布笔）模式；鼠标模式要放行鼠标，不能落笔。</summary>
+    bool Annotating { get; }
+
+    void MouseDown(int pointerId, float x, float y);
+    void MouseMove(int pointerId, float x, float y);
+    void MouseUp(int pointerId);
+    /// <summary>软件光标位置（只给视图用，输入不经过 WPF）。</summary>
+    void MouseCursor(int pointerId, float x, float y, bool down, bool visible);
+
+    /// <summary>宿主是否临时把系统光标交还给 WPF（滑块拖动、下拉弹层期间），这段时间原生路由完全放行。</summary>
+    bool SystemCursorActive { get; }
+
+    /// <summary>
+    /// 工具栏按下：普通按钮由宿主直接执行点击；滑块/下拉框返回 true 表示宿主接管系统光标，
+    /// 后续移动与抬起交给 WPF 原生逻辑处理（拖动、弹层选择都走系统鼠标）。
+    /// </summary>
+    bool ToolbarDown(int itemId, int x, int y);
+}
+
+/// <summary>工具栏可点击区域的屏幕矩形；Id=0 表示工具栏背景（吞掉落笔，不执行命令）。</summary>
+internal readonly record struct ToolbarHit(int Id, int Left, int Top, int Right, int Bottom)
+{
+    public bool Contains(int x, int y) => x >= Left && y >= Top && x < Right && y < Bottom;
+}
+
 internal interface IInkSurface : IDisposable
 {
     IntPtr Handle { get; }
@@ -159,6 +197,10 @@ internal interface IInkSurface : IDisposable
     int Y { get; }
     int Width { get; }
     int Height { get; }
+
+    /// <summary>把鼠标输入交给原生路由；宿主只提供回调。</summary>
+    void SetMouseHost(IMouseHost host);
+    void SetToolbarHits(IReadOnlyList<ToolbarHit> hits);
 
     /// <summary>
     /// 画布窗口收到的 WM_INPUT（RawInput）报文。参数是 WM_INPUT 的 lParam。
@@ -199,6 +241,9 @@ internal abstract class InkLayerBase : IInkLayer
     public void Redo() => Post(new CmdRedo());
     public void Clear() => Post(new CmdClear());
     public void Resize(int width, int height) => Post(new CmdResize(width, height));
+    public void ExportSvg(string path) => Post(new CmdExportSvg(path));
+    public void HoldPrediction(int id) => Post(new CmdHoldPrediction(id));
+    public void ReleasePrediction(int id) => Post(new CmdReleasePrediction(id));
 
     protected void Post(InkCommand cmd)
     {

@@ -44,8 +44,8 @@ internal sealed class DCompInkLayer : InkLayerBase
     private const double LiveTailSeconds = 0.055;   // Inkeys Fps60 profile 的 live_tail_duration_seconds
     private const float TaperTipScaleMax = 0.3f;    // 窗口够长（≥4 倍笔半径）时的尖端比例
 
-    /// <summary>笔尖附近要一起重画的采样数（收锋会改动这一段的形状，必须一起标脏）。</summary>
-    private const int TipDirtySamples = 8;
+    /// <summary>笔尖附近一起重画的采样数：32 点覆盖 55ms 收锋窗口。</summary>
+    private const int TipDirtySamples = 32;
 
     /// <summary>
     /// 预测期内的刷新节拍（≈一帧）。没有新输入时也要按这个节拍醒来重算预测，
@@ -80,6 +80,11 @@ internal sealed class DCompInkLayer : InkLayerBase
     private IntPtr _target;
     private IntPtr _visual;
     private IntPtr _surface;
+
+    /// <summary>几何预览专用图层：独立的 Visual + Surface，盖在墨迹层上面。</summary>
+    private IntPtr _previewVisual;
+    private IntPtr _previewSurface;
+
     private IntPtr _strokeStyle;   // 圆头圆角画笔样式（全局一份，设备无关）
 
     /// <summary>模型输出缓冲（只有渲染线程用，复用以免每帧分配）。</summary>
@@ -97,8 +102,10 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// <summary>几何拖动预览：按触点分开的临时笔画，不参与撤销，抬手时由宿主替换成正式笔画。</summary>
     private readonly Dictionary<int, InkStroke> _previews = new();
     private RectI _dirty = RectI.Empty;
+    private RectI _previewDirty = RectI.Empty;
     private long _frames;
     private bool _loggedFirstFrame;
+    private int _slowPresentLog;
 
     /// <summary>D3D11 设备是不是硬件（false = WARP 软件光栅）。初始化完成前为 false。</summary>
     private volatile bool _hardwareGpu;
@@ -111,6 +118,8 @@ internal sealed class DCompInkLayer : InkLayerBase
 
     // ---- 湿墨的预测尾巴（只在渲染线程访问）----
     private bool _predictActive;
+    /// <summary>抬手确认窗口内冻结预测尾巴，不让它按 age 缩回。</summary>
+    private bool _predictHold;
 
     /// <summary>当前活动笔画：预测要按它每帧重算（停手后逐帧缩回），所以得留着引用。</summary>
     private InkStroke? _liveStroke;
@@ -301,6 +310,9 @@ internal sealed class DCompInkLayer : InkLayerBase
             return false;
         }
 
+        if (!CreatePreviewLayer())
+            return false;
+
         hr = _device.Commit();
         Log.Hr("IDCompositionDevice::Commit", hr);
         if (hr < 0)
@@ -438,6 +450,61 @@ internal sealed class DCompInkLayer : InkLayerBase
         return true;
     }
 
+    /// <summary>
+    /// 几何预览专用图层：自己的 Visual + Surface，作为墨迹 visual 的子节点盖在上面。
+    /// 拖动图形时只重画这一层，底下的墨迹表面保持不动。
+    /// </summary>
+    private bool CreatePreviewLayer()
+    {
+        int hr = _device!.CreateVisual(out _previewVisual);
+        Log.Hr($"CreatePreviewVisual ptr=0x{_previewVisual.ToInt64():X}", hr);
+        if (hr < 0 || _previewVisual == IntPtr.Zero)
+        {
+            _error = $"预览 CreateVisual 失败 (0x{hr:X8})";
+            return false;
+        }
+
+        if (!CreatePreviewSurface())
+            return false;
+
+        var setContent = Vtbl.Slot<Vtbl.D1>(_previewVisual, Gfx.SlotVisualSetContent);
+        hr = setContent(_previewVisual, _previewSurface);
+        Log.Hr("PreviewVisual::SetContent(surface)", hr);
+        if (hr < 0)
+        {
+            _error = $"预览 SetContent 失败 (0x{hr:X8})";
+            return false;
+        }
+
+        var addVisual = Vtbl.Slot<Vtbl.VisualAddVisual>(_visual, Gfx.SlotVisualAddVisual);
+        hr = addVisual(_visual, _previewVisual, 1, IntPtr.Zero);   // insertAbove=TRUE
+        Log.Hr("Visual::AddVisual(preview)", hr);
+        if (hr < 0)
+        {
+            _error = $"AddVisual(预览) 失败 (0x{hr:X8})";
+            return false;
+        }
+
+        // 非虚拟表面的**第一次** BeginDraw 必须覆盖整个表面，否则 E_INVALIDARG。
+        _previewDirty = new RectI(0, 0, _width, _height);
+        return true;
+    }
+
+    private bool CreatePreviewSurface()
+    {
+        int hr = _device!.CreateSurface((uint)_width, (uint)_height,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, out IntPtr surface);
+        Log.Hr($"预览 CreateSurface({_width}x{_height}) ptr=0x{surface.ToInt64():X}", hr);
+        if (hr < 0 || surface == IntPtr.Zero)
+        {
+            _error = $"预览 CreateSurface 失败 (0x{hr:X8})";
+            return false;
+        }
+        Vtbl.Release(_previewSurface);
+        _previewSurface = surface;
+        return true;
+    }
+
     // ================= 命令处理 =================
 
     private void Process(InkCommand cmd)
@@ -511,68 +578,36 @@ internal sealed class DCompInkLayer : InkLayerBase
                 }
             case CmdEnd end:
                 {
-                    // 抬手前先把预测段抄下来：屏幕上已经画出来的那一段不能在抬手瞬间消失，
-                    // 否则快速划过的末尾会空一下、等弹簧追平后再"闪现"出来（所画非所得）。
-                    List<InkSample>? trail = null;
-                    if (_active.TryGetValue(end.Id, out InkStroke? ending)
-                        && _predictActive && ReferenceEquals(_liveStroke, ending)
-                        && _predictPts.Count >= 2)
-                    {
-                        float[]? pw = _predictWidths;
-                        trail = new List<InkSample>(_predictPts.Count);
-                        for (int i = 0; i < _predictPts.Count; i++)
-                        {
-                            InkSample p = _predictPts[i];
-                            if (pw is not null && i < pw.Length)
-                                p = p with { Width = pw[i] };
-                            trail.Add(p);
-                        }
-                    }
-
                     ClearPrediction();
                     _liveStroke = null;
                     if (!_active.Remove(end.Id, out InkStroke? done))
                         break;
 
-                    StrokeModeler? modeler = done.Modeler;
+                    RectI endChanged = RectI.Empty;
 
-                    // 抬笔时"距最后一次输入"过了多久：收锋长度按它衰减（停住再抬就没有尾巴）
-                    double liftAge = SecondsSince(done.Last.Ticks);
-
-                    // 有预测段接着就跳过弹簧追平：预测段已经从旧笔尖一直延伸到手指出发点之外，
-                    // 再 Finish 会让路径往回折到 raw 点。
-                    if (trail is null && modeler is not null)
+                    // 只补最后一个原始端点，不复制整段弹簧追平尾巴。
+                    // 追平点全部是同一个 Ticks，按时间收锋时必然变成一段平的尾。
+                    if (done.Modeler is { } modeler)
                     {
                         _modeled.Clear();
                         if (modeler.Finish(done.Last, _modeled) > 0)
                         {
-                            foreach (InkSample p in _modeled)
-                            {
-                                done.Points.Add(p);
-                                done.Bounds = RectI.Union(done.Bounds, p.BoundsAt());
-                            }
+                            InkSample terminal = _modeled[^1] with { Width = done.Points[^1].Width };
+                            done.Points.Add(terminal);
+                            done.Bounds = RectI.Union(done.Bounds, terminal.BoundsAt());
+                            endChanged = terminal.BoundsAt();
                         }
                     }
 
-                    // 收锋：优先用最后一帧渲染出来的有效宽度（形状与屏幕上看到的一模一样，
-                    // 不会因为"抬笔时刻重算"而跳一下）；没有缓存才退回抬笔一次性收锋。
-                    if (!SolidifyLiveTaper(done))
-                        ApplyTaper(done, liftAge);
-
-                    // 预测段的宽度已经带实时收锋，直接接在末尾；它同时替代了弹簧追平。
-                    if (trail is not null)
+                    // 和实时同一套“时间年龄”收锋：只作用于真实点，不再接预测轨迹。
+                    int first = ComputeLiveTaper(done, null, out float[]? widths, out _);
+                    if (first >= 0 && widths is not null)
                     {
-                        foreach (InkSample p in trail)
-                        {
-                            done.Points.Add(p);
-                            done.Bounds = RectI.Union(done.Bounds, p.BoundsAt());
-                        }
+                        for (int i = first; i < done.Points.Count; i++)
+                            done.Points[i] = done.Points[i] with { Width = widths[i - first] };
                     }
 
-                    // 抬笔这一帧把**整条笔画**重画一遍：末端补齐 + 收锋 + 撤掉预测尾巴之后的最终形态
-                    // 必须一次提交完。只标尾部的话，收锋那几像素要等下一次有脏区时才被重画，
-                    // 表现就是"笔锋要等下一笔按下才显示"。
-                    MarkDirty(done.Bounds);
+                    MarkDirty(RectI.Union(TailBounds(done), endChanged));
                     break;
                 }
             case CmdCancel cn:
@@ -743,7 +778,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                     };
                     preview.Bounds = BoundsOf(preview.Points);
                     _previews[sp.PointerId] = preview;
-                    MarkDirty(preview.Bounds);
+                    MarkPreviewDirty(preview.Bounds);
                     break;
                 }
             case CmdShapePreviewCancel cp:
@@ -752,7 +787,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             case CmdShapePreviewClear:
                 {
                     foreach (InkStroke st in _previews.Values)
-                        MarkDirty(st.Bounds);
+                        MarkPreviewDirty(st.Bounds);
                     _previews.Clear();
                     break;
                 }
@@ -779,6 +814,14 @@ internal sealed class DCompInkLayer : InkLayerBase
                     _dirty = new RectI(0, 0, _width, _height);
                     break;
                 }
+            case CmdHoldPrediction hold:
+                if (_liveStroke?.Id == hold.Id)
+                    _predictHold = true;
+                break;
+            case CmdReleasePrediction release:
+                if (_liveStroke?.Id == release.Id)
+                    _predictHold = false;
+                break;
             case CmdUndo:
                 {
                     ClearPrediction();
@@ -838,8 +881,34 @@ internal sealed class DCompInkLayer : InkLayerBase
                     {
                         var setContent = Vtbl.Slot<Vtbl.D1>(_visual, Gfx.SlotVisualSetContent);
                         setContent(_visual, _surface);
+                        if (CreatePreviewSurface())
+                        {
+                            var setPreviewContent = Vtbl.Slot<Vtbl.D1>(_previewVisual, Gfx.SlotVisualSetContent);
+                            setPreviewContent(_previewVisual, _previewSurface);
+                        }
                         _device?.Commit();
                         _dirty = new RectI(0, 0, _width, _height);
+                        _previewDirty = new RectI(0, 0, _width, _height);
+                    }
+                    break;
+                }
+            case CmdExportSvg ex:
+                {
+                    // 渲染线程独占笔画列表，导出必须排进这条命令流里做。
+                    try
+                    {
+                        var points = new List<List<InkSample>>(_strokes.Count);
+                        foreach (InkStroke st in _strokes)
+                        {
+                            if (!st.PendingErase)
+                                points.Add(st.Points);
+                        }
+                        int segments = SvgExporter.WriteFile(ex.Path, _width, _height, points);
+                        Log.Write($"[导出] SVG {ex.Path} 笔画={points.Count} 线段={segments}");
+                    }
+                    catch (Exception err)
+                    {
+                        Log.Write($"[导出] SVG 失败：{err}");
                     }
                     break;
                 }
@@ -855,11 +924,18 @@ internal sealed class DCompInkLayer : InkLayerBase
             _dirty = RectI.Union(_dirty, r);
     }
 
+    /// <summary>几何预览画在独立图层上：标脏预览层，不动底下的墨迹层。</summary>
+    private void MarkPreviewDirty(RectI r)
+    {
+        if (!r.IsEmpty)
+            _previewDirty = RectI.Union(_previewDirty, r);
+    }
+
     /// <summary>收起某触点的几何预览，并把它的旧包围盒标脏。</summary>
     private void RemovePreview(int pointerId)
     {
         if (_previews.Remove(pointerId, out InkStroke? old))
-            MarkDirty(old.Bounds);
+            MarkPreviewDirty(old.Bounds);
     }
 
     /// <summary>新的编辑操作会清空重做栈（标准 undo/redo 语义）。</summary>
@@ -916,6 +992,8 @@ internal sealed class DCompInkLayer : InkLayerBase
             ClearPrediction();
             return;
         }
+        if (_predictHold)
+            return;   // 抬手确认期间冻结，等 CmdEnd 直接固化这一帧
 
         double age = st.Last.Ticks <= 0 ? 0 : SecondsSince(st.Last.Ticks);
         int n = modeler.BuildPrediction(st.Last, age, _pendingPts);
@@ -978,6 +1056,7 @@ internal sealed class DCompInkLayer : InkLayerBase
 
     private void ClearPrediction()
     {
+        _predictHold = false;
         _liveStroke = null;
         if (!_predictActive && _predictBounds.IsEmpty)
             return;
@@ -1022,32 +1101,68 @@ internal sealed class DCompInkLayer : InkLayerBase
         // 屏幕上看到的是"写时满宽、抬手才收细"，形状对不上。
         UpdateLiveTaper();
 
-        if (_dirty.IsEmpty || _surface == IntPtr.Zero || _device is null)
+        if ((_dirty.IsEmpty && _previewDirty.IsEmpty) || _surface == IntPtr.Zero || _device is null)
             return;
 
-        RectI dirty = _dirty.Clamp(_width, _height);
-        _dirty = RectI.Empty;
+        long presentStart = Stopwatch.GetTimestamp();
 
+        // 先判断有没有脏，再 Clamp —— RectI.Empty 被 Clamp 会变成右下角 1×1，
+        // 那样会被当成"有脏区"，BeginDraw 拿到一个贴着边界的假矩形直接 E_INVALIDARG。
+        bool baseDirty = !_dirty.IsEmpty;
+        bool previewDirtyExists = !_previewDirty.IsEmpty && _previewSurface != IntPtr.Zero;
+        RectI dirty = baseDirty ? _dirty.Clamp(_width, _height) : default;
+        RectI previewDirty = previewDirtyExists ? _previewDirty.Clamp(_width, _height) : default;
+        _dirty = RectI.Empty;
+        _previewDirty = RectI.Empty;
+
+        // 分两层呈现：墨迹层只画笔迹/预测，预览层只画几何预览。
+        // 拖图形只重画预览层，底下的墨迹一个像素都不动 —— 大图形覆盖整屏时也不会卡。
+        if (baseDirty && !PresentSurface(_surface, dirty, previewsOnTop: false))
+            _dirty = RectI.Union(_dirty, dirty);
+        if (previewDirtyExists
+            && !PresentSurface(_previewSurface, previewDirty, previewsOnTop: true))
+            _previewDirty = RectI.Union(_previewDirty, previewDirty);
+
+        int hr = _device.Commit();
+        if (hr < 0)
+            Log.Hr("Commit", hr);
+
+        long cost = Stopwatch.GetTimestamp() - presentStart;
+        if (cost > Stopwatch.Frequency / 100 && _slowPresentLog < 20)
+        {
+            _slowPresentLog++;
+            Log.Write($"[呈现] {cost * 1000.0 / Stopwatch.Frequency:0.0}ms "
+                    + $"墨迹区={(baseDirty ? dirty.R - dirty.L : 0)}x{(baseDirty ? dirty.B - dirty.T : 0)} "
+                    + $"预览区={previewDirty.R - previewDirty.L}x{previewDirty.B - previewDirty.T} "
+                    + $"笔画={_strokes.Count} 预览={_previews.Count}");
+        }
+
+        _frames++;
+        if (_frames % 600 == 0)
+            ReportLatency();
+    }
+
+    /// <summary>在指定表面上重画一个更新区；失败返回 false，由调用方把区域重新标脏。</summary>
+    private bool PresentSurface(IntPtr surface, RectI dirty, bool previewsOnTop)
+    {
         // 更新区不能太小：实测 1×1 这种退化矩形会被 DComp 直接判 E_INVALIDARG，撑到 MinUpdateSide 以上。
         RectI update = Grow(dirty, MinUpdateSide);
-
         IntPtr rectMem = Marshal.AllocHGlobal(Marshal.SizeOf<RECT>());
         try
         {
             Marshal.StructureToPtr(new RECT(update.L, update.T, update.R, update.B), rectMem, false);
 
-            var beginDraw = Vtbl.Slot<Vtbl.DWithGuidRef>(_surface, Gfx.SlotSurfaceBeginDraw);
+            var beginDraw = Vtbl.Slot<Vtbl.DWithGuidRef>(surface, Gfx.SlotSurfaceBeginDraw);
             Guid iid = _beginIid;
-            int hr = beginDraw(_surface, rectMem, ref iid, out IntPtr renderTarget, out POINT offset);
+            int hr = beginDraw(surface, rectMem, ref iid, out IntPtr renderTarget, out POINT offset);
             if (hr < 0 || renderTarget == IntPtr.Zero)
             {
-                // 没画成就把原区域重新标脏 —— 否则这一帧的墨就永久丢了。
-                _dirty = RectI.Union(_dirty, dirty);
-                Log.Write($"BeginDraw(更新区 {update.L},{update.T},{update.R},{update.B}) 失败 hr=0x{hr:X8}，已重新标脏");
-                return;
+                Log.Write($"BeginDraw({(previewsOnTop ? "预览" : "墨迹")} 更新区 {update.L},{update.T},{update.R},{update.B}) "
+                        + $"失败 hr=0x{hr:X8}，已重新标脏");
+                return false;
             }
 
-            if (!_loggedFirstFrame)
+            if (!previewsOnTop && !_loggedFirstFrame)
             {
                 _loggedFirstFrame = true;
                 Log.Write($"[首帧] 脏区=({dirty.L},{dirty.T},{dirty.R},{dirty.B}) 更新区=({update.L},{update.T},{update.R},{update.B}) "
@@ -1056,7 +1171,7 @@ internal sealed class DCompInkLayer : InkLayerBase
 
             try
             {
-                Draw(renderTarget, update, offset);
+                Draw(renderTarget, update, offset, previewsOnTop);
             }
             catch (Exception ex)
             {
@@ -1067,18 +1182,11 @@ internal sealed class DCompInkLayer : InkLayerBase
                 Marshal.Release(renderTarget);   // 更新对象必须在 EndDraw 之前释放
             }
 
-            var endDraw = Vtbl.Slot<Vtbl.D0>(_surface, Gfx.SlotSurfaceEndDraw);
-            hr = endDraw(_surface);
+            var endDraw = Vtbl.Slot<Vtbl.D0>(surface, Gfx.SlotSurfaceEndDraw);
+            hr = endDraw(surface);
             if (hr < 0)
                 Log.Hr("Surface::EndDraw", hr);
-
-            hr = _device.Commit();
-            if (hr < 0)
-                Log.Hr("Commit", hr);
-
-            _frames++;
-            if (_frames % 600 == 0)
-                ReportLatency();
+            return true;
         }
         finally
         {
@@ -1157,7 +1265,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// 它不一定等于更新区左上角，所以坐标要按 offset 平移过去。EndDraw 只把更新区回拷到表面，
     /// 清到区外不会伤到已有墨迹。</para>
     /// </summary>
-    private void Draw(IntPtr renderTarget, RectI update, POINT offset)
+    private void Draw(IntPtr renderTarget, RectI update, POINT offset, bool previewsOnTop)
     {
         var clear = Vtbl.Slot<Vtbl.Clear>(renderTarget, Gfx.Rt.Clear);
         var transparent = new D2D1_COLOR_F(0f, 0f, 0f, 0f);
@@ -1191,39 +1299,65 @@ internal sealed class DCompInkLayer : InkLayerBase
         var brushes = new Dictionary<uint, IntPtr>();
         try
         {
-            foreach (InkStroke st in _strokes)
+            // 墨迹层：正式笔画 + 预测。几何预览在独立图层，不在这里重画。
+            if (!previewsOnTop)
             {
-                if (st.Bounds.Intersects(update))
-                    DrawStroke(renderTarget, st, update, brushes, _strokeStyle, st.PendingErase);
+                foreach (InkStroke st in _strokes)
+                {
+                    if (st.Bounds.Intersects(update))
+                        DrawStroke(renderTarget, st, update, brushes, _strokeStyle, st.PendingErase);
+                }
             }
-
-            // 几何拖动预览：和正式笔画走同一条绘制路径，笔刷/宽度/抗锯齿完全一致，
-            // 所以抬手后从预览换成正式笔画时视觉上不会跳。
-            foreach (InkStroke st in _previews.Values)
+            else
             {
-                if (st.Bounds.Intersects(update))
-                    DrawStroke(renderTarget, st, update, brushes, _strokeStyle, false);
+                // 预览层：和正式笔画走同一条绘制路径，笔刷/宽度/抗锯齿完全一致，
+                // 所以抬手后从预览换成正式笔画时视觉上不会跳。
+                foreach (InkStroke st in _previews.Values)
+                {
+                    if (st.Bounds.Intersects(update))
+                        DrawStroke(renderTarget, st, update, brushes, _strokeStyle, false);
+                }
             }
 
             // 预测笔尖画在所有真实笔迹之后（它就是最前面那一小段）。
             // 逐段画折线：BuildPrediction 给的是沿圆弧的若干点，单条直线表达不了曲率。
-            if (_predictActive && _predictPts.Count >= 2)
+            if (!previewsOnTop && _predictActive && _predictPts.Count >= 2)
             {
-                IntPtr predictBrush = GetBrush(renderTarget, _predictPts[0], brushes);
-                if (predictBrush != IntPtr.Zero)
+                // 预测段和真实笔迹一样可能是半透明笔色：整段进图层后统一合成，接缝才不会叠深。
+                InkSample predictStyle = _predictPts[0];
+                float predictOpacity = predictStyle.A / 255f;
+                bool predictLayered = predictOpacity < 0.999f;
+                if (predictLayered)
                 {
-                    var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
-                    var fillEllipse = Vtbl.Slot<Vtbl.FillEllipse>(renderTarget, Gfx.SlotRtFillEllipse);
-                    float[]? pw = _predictWidths;
-                    for (int i = 0; i + 1 < _predictPts.Count; i++)
+                    var pushLayer = Vtbl.Slot<Vtbl.PushLayer>(renderTarget, Gfx.Rt.PushLayer);
+                    var layerParams = Gfx.LayerParams(predictOpacity);
+                    pushLayer(renderTarget, ref layerParams, IntPtr.Zero);
+                }
+
+                IntPtr predictBrush = GetBrush(renderTarget,
+                    predictLayered ? predictStyle with { A = 255 } : predictStyle, brushes);
+                try
+                {
+                    if (predictBrush != IntPtr.Zero)
                     {
-                        InkSample p0 = _predictPts[i], p1 = _predictPts[i + 1];
-                        // 预测段接在湿墨末端，用同一套实时收锋的宽度才不会有细→粗的喇叭口。
-                        float w0 = pw is not null && i < pw.Length ? pw[i] : p0.Width;
-                        float w1 = pw is not null && i + 1 < pw.Length ? pw[i + 1] : p1.Width;
-                        StrokeSegment(drawLine, fillEllipse, renderTarget, predictBrush,
-                            p0.X, p0.Y, p1.X, p1.Y, w0, w1, update, _strokeStyle);
+                        var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
+                        var fillEllipse = Vtbl.Slot<Vtbl.FillEllipse>(renderTarget, Gfx.SlotRtFillEllipse);
+                        float[]? pw = _predictWidths;
+                        for (int i = 0; i + 1 < _predictPts.Count; i++)
+                        {
+                            InkSample p0 = _predictPts[i], p1 = _predictPts[i + 1];
+                            // 预测段接在湿墨末端，用同一套实时收锋的宽度才不会有细→粗的喇叭口。
+                            float w0 = pw is not null && i < pw.Length ? pw[i] : p0.Width;
+                            float w1 = pw is not null && i + 1 < pw.Length ? pw[i + 1] : p1.Width;
+                            StrokeSegment(drawLine, fillEllipse, renderTarget, predictBrush,
+                                p0.X, p0.Y, p1.X, p1.Y, w0, w1, update, _strokeStyle);
+                        }
                     }
+                }
+                finally
+                {
+                    if (predictLayered)
+                        PopOpacityLayer(renderTarget);
                 }
             }
         }
@@ -1236,6 +1370,9 @@ internal sealed class DCompInkLayer : InkLayerBase
         var popClip = Vtbl.Slot<Vtbl.V0>(renderTarget, Gfx.Rt.PopAxisAlignedClip);
         popClip(renderTarget);
     }
+
+    /// <summary>线擦"待删除"预览在笔色 alpha 之上再乘的不透明度。</summary>
+    private const float PendingEraseOpacity = 0.35f;
 
     /// <summary>
     /// 印章式笔刷：沿"中点为端、原始采样为控制点"的二次贝塞尔盖圆，圆自带抗锯齿。
@@ -1251,20 +1388,11 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// <para><b>只画落在更新区里的那几段</b>：一条长笔画可能上千个点，整条重画等于每帧按点数线性烧 CPU
     /// （实测 400 点的笔画让单帧呈现从 2ms 涨到 4ms）。按段的包围盒先筛一遍，长笔画就退化成常数级。</para>
     /// </summary>
-    private static void DrawStroke(IntPtr renderTarget, InkStroke st, RectI region, Dictionary<uint, IntPtr> brushes,
+    private void DrawStroke(IntPtr renderTarget, InkStroke st, RectI region, Dictionary<uint, IntPtr> brushes,
         IntPtr style, bool pendingErase)
     {
         List<InkSample> pts = st.Points;
         int n = pts.Count;
-        // 待删除（线擦正划过）：用降低 alpha 的同色笔刷，抬手提交时才真正消失。
-        InkSample style0 = pendingErase ? pts[0] with { A = (byte)(pts[0].A * 0.35f) } : pts[0];
-        IntPtr brush = GetBrush(renderTarget, style0, brushes);
-        if (brush == IntPtr.Zero)
-            return;
-
-        var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
-        var fillEllipse = Vtbl.Slot<Vtbl.FillEllipse>(renderTarget, Gfx.SlotRtFillEllipse);
-
         if (n == 1)
         {
             // 只有一个采样说明还没真正写出去（点按会被宿主 Cancel）。这里不落墨，
@@ -1272,18 +1400,58 @@ internal sealed class DCompInkLayer : InkLayerBase
             return;
         }
 
+        // 半透明墨迹（半透明笔色，或线擦的待删除预览）不能逐段压低笔刷 alpha：
+        // 相邻线段端点的圆头在同一像素上反复合成，接缝处越叠越深，看起来"一段深一段浅"
+        // —— 这不是墨没干，是同一条笔画被合成了很多遍。
+        // 做法：整条笔画先按不透明画进一个图层，弹出时整体按目标透明度合成一次。
+        float opacity = pts[0].A / 255f;
+        if (pendingErase)
+            opacity *= PendingEraseOpacity;
+        bool layered = opacity < 0.999f;
+        if (layered)
+        {
+            var pushLayer = Vtbl.Slot<Vtbl.PushLayer>(renderTarget, Gfx.Rt.PushLayer);
+            var layerParams = Gfx.LayerParams(opacity);
+            pushLayer(renderTarget, ref layerParams, IntPtr.Zero);   // layer=NULL：D2D 自己分配图层资源
+        }
+
+        IntPtr brush = GetBrush(renderTarget, layered ? pts[0] with { A = 255 } : pts[0], brushes);
+        if (brush == IntPtr.Zero)
+        {
+            if (layered) PopOpacityLayer(renderTarget);
+            return;
+        }
+
+        var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
+        var fillEllipse = Vtbl.Slot<Vtbl.FillEllipse>(renderTarget, Gfx.SlotRtFillEllipse);
+
         // 湿墨末端走实时收锋：用这一帧算出来的有效宽度，而不是点上的原始宽度。
         float[]? live = st.LiveWidths;
         int liveFrom = st.LiveFrom;
 
-        // 采样点本身已经是平滑的（模型输出间隔 240Hz，约 2~3px 一段），直接连折线即可：
-        // 圆头圆角的 style 保证段与段之间不会有缺口。
-        for (int i = 0; i < n - 1; i++)
+        try
         {
-            StrokeSegment(drawLine, fillEllipse, renderTarget, brush,
-                pts[i].X, pts[i].Y, pts[i + 1].X, pts[i + 1].Y,
-                WidthAt(pts, live, liveFrom, i), WidthAt(pts, live, liveFrom, i + 1), region, style);
+            // 采样点本身已经是平滑的（模型输出间隔 240Hz，约 2~3px 一段），直接连折线即可：
+            // 圆头圆角的 style 保证段与段之间不会有缺口。
+            for (int i = 0; i < n - 1; i++)
+            {
+                StrokeSegment(drawLine, fillEllipse, renderTarget, brush,
+                    pts[i].X, pts[i].Y, pts[i + 1].X, pts[i + 1].Y,
+                    WidthAt(pts, live, liveFrom, i), WidthAt(pts, live, liveFrom, i + 1), region, style);
+            }
         }
+        finally
+        {
+            if (layered)
+                PopOpacityLayer(renderTarget);
+        }
+    }
+
+    /// <summary>结束一次不透明度图层（必须与 PushLayer 成对）。</summary>
+    private static void PopOpacityLayer(IntPtr renderTarget)
+    {
+        var popLayer = Vtbl.Slot<Vtbl.V0>(renderTarget, Gfx.Rt.PopLayer);
+        popLayer(renderTarget);
     }
 
     /// <summary>第 i 个采样实际使用的笔宽（实时收锋值优先，否则用点上固化的宽度）。</summary>
@@ -1392,6 +1560,15 @@ internal sealed class DCompInkLayer : InkLayerBase
         for (int i = 1; i < points.Count; i++)
         {
             InkSample a = points[i - 1], b = points[i];
+
+            // 零宽点是"断笔"标记（几何图形的多条子路径靠它分隔）。这里必须原样照搬、
+            // 绝不能插值：一旦跨过它插值，宽度就从 0 渐变成实线，子路径直接被连起来。
+            if (a.Width <= 0.01f || b.Width <= 0.01f)
+            {
+                result.Add(b);
+                continue;
+            }
+
             float dx = b.X - a.X, dy = b.Y - a.Y;
             float len = MathF.Sqrt(dx * dx + dy * dy);
             int n = Math.Max(1, (int)MathF.Ceiling(len / step));
@@ -1498,9 +1675,8 @@ internal sealed class DCompInkLayer : InkLayerBase
     }
 
     /// <summary>
-    /// 算一次实时收锋。返回窗口起点（点数组里的索引），-1 = 这一帧不收锋。
-    /// <para>窗口按<b>时间</b>取（末点往回 <see cref="LiveTailSeconds"/> 秒），所以窗口弧长 = 速度 × 时间，
-    /// 快写尾巴长、慢写尾巴短；停手后窗口按 age 衰减，超过时间窗就退回圆头。</para>
+    /// 实时/最终共用的“时间年龄”收锋：末点最细（0.28×），越旧越恢复 1×。
+    /// 窗口按末点往回 LiveTailSeconds 秒取，所以快写尾巴长、慢写尾巴短。
     /// </summary>
     private static int ComputeLiveTaper(InkStroke st, List<InkSample>? predict,
         out float[]? widths, out float[]? predictWidths)
@@ -1510,83 +1686,36 @@ internal sealed class DCompInkLayer : InkLayerBase
 
         List<InkSample> pts = st.Points;
         int n = pts.Count;
-        // 合成/几何样本（Ticks=0）没有速度信息，收锋会变成一条乱锥，直接跳过。
         if (n < 2 || pts[0].Ticks == 0 || !InkSettings.Taper)
             return -1;
 
-        // ① 时间窗：从末点往回 LiveTailSeconds
-        double endT = Seconds(pts[n - 1].Ticks);
-        double startT = endT - LiveTailSeconds;
+        long endTicks = pts[n - 1].Ticks;
+        long windowTicks = (long)(LiveTailSeconds * Stopwatch.Frequency);
+        long startTicks = endTicks - windowTicks;
         int first = n - 1;
-        while (first > 0 && Seconds(pts[first - 1].Ticks) >= startT)
+        while (first > 0 && pts[first - 1].Ticks >= startTicks)
             first--;
 
-        // ② 窗口弧长 + 参考半径（含预测段）
-        float windowLength = 0f;
-        float refRadius = pts[first].Width * 0.5f;
-        for (int i = first + 1; i < n; i++)
-        {
-            windowLength += Dist(pts[i - 1], pts[i]);
-            refRadius = MathF.Max(refRadius, pts[i].Width * 0.5f);
-        }
-
-        float baseWidth = pts[n - 1].Width;
-        float lx = pts[n - 1].X, ly = pts[n - 1].Y;
-        if (predict is not null)
-        {
-            refRadius = MathF.Max(refRadius, baseWidth * 0.5f);
-            foreach (InkSample p in predict)
-            {
-                windowLength += Distance(lx, ly, p.X, p.Y);
-                lx = p.X;
-                ly = p.Y;
-            }
-        }
-        if (windowLength <= 0.5f || refRadius <= 0.1f)
+        long actualTicks = endTicks - pts[first].Ticks;
+        if (actualTicks <= 0)
             return -1;
 
-        // ③ 停手时间吃掉窗口：抬笔瞬间 age≈0 就是完整窗口，超过时间窗就完全不出尾巴
-        double age = SecondsSince(pts[n - 1].Ticks);
-        float effective = windowLength * (1f - SmoothStep01((float)(age / LiveTailSeconds)));
-
-        // Inkeys 3 的防抖：同一个输入间期内收锋长度只能缩短不能变长。
-        // 渲染节拍(8ms)和采样节拍(8.3ms)不同步，不锁的话笔尖每帧伸缩，肉眼就是"呼吸"。
-        long lastTicks = pts[n - 1].Ticks;
-        if (st.LiveInputTicks == lastTicks && st.LiveEffective > 0f && effective > st.LiveEffective)
-            effective = st.LiveEffective;
-        st.LiveInputTicks = lastTicks;
-        st.LiveEffective = effective;
-
-        if (effective <= 0.5f)
-            return -1;
-
-        float tipScale = 1f - 0.7f * SmoothStep01(effective / (4f * refRadius));
-        float taperStart = windowLength - effective;
-
-        // ④ 沿弧长施加：收锋区之前不动，真实点之后无缝接到预测点
-        int count = n - first;
-        float[] w = new float[count];
-        float arc = 0f;
-        for (int i = first + 1; i < n; i++)
+        float spanRatio = SmoothStep01((float)((double)actualTicks / windowTicks));
+        float newestScale = 1f + (TaperTipScaleMax - 1f) * spanRatio;
+        float[] w = new float[n - first];
+        for (int i = first; i < n; i++)
         {
-            arc += Dist(pts[i - 1], pts[i]);
-            w[i - first] = pts[i].Width * TaperFactor(arc, taperStart, effective, tipScale);
+            float age = (float)((double)(endTicks - pts[i].Ticks) / actualTicks);
+            w[i - first] = pts[i].Width *
+                (newestScale + (1f - newestScale) * SmoothStep01(age));
         }
-        w[0] = pts[first].Width;      // 窗口起点保持满宽，和窗口外的点衔接
         widths = w;
 
         if (predict is not null)
         {
+            // 预测只预测位置，笔宽继承最后真实笔尖，避免预测段再形成一个收锋尾巴。
             float[] pw = new float[predict.Count];
-            lx = pts[n - 1].X;
-            ly = pts[n - 1].Y;
-            for (int j = 0; j < predict.Count; j++)
-            {
-                arc += Distance(lx, ly, predict[j].X, predict[j].Y);
-                pw[j] = baseWidth * TaperFactor(arc, taperStart, effective, tipScale);
-                lx = predict[j].X;
-                ly = predict[j].Y;
-            }
+            Array.Fill(pw, w[^1]);
             predictWidths = pw;
         }
 
@@ -1818,10 +1947,14 @@ internal sealed class DCompInkLayer : InkLayerBase
 
     private void ReleaseAll()
     {
+        Vtbl.Release(_previewSurface);
+        Vtbl.Release(_previewVisual);
         Vtbl.Release(_surface);
         Vtbl.Release(_visual);
         Vtbl.Release(_target);
         Vtbl.Release(_strokeStyle);
+        _previewSurface = IntPtr.Zero;
+        _previewVisual = IntPtr.Zero;
         _surface = IntPtr.Zero;
         _visual = IntPtr.Zero;
         _target = IntPtr.Zero;

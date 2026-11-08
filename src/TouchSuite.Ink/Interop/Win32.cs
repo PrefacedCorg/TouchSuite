@@ -31,6 +31,9 @@ internal static class Win32
     /// <summary>RawInput 报文消息：由注册时指定的 hwndTarget 接收。</summary>
     public const int WM_INPUT = 0x00FF;
 
+    /// <summary>系统设置变化广播（换指针方案、换主题等）。</summary>
+    public const int WM_SETTINGCHANGE = 0x001A;
+
     /// <summary>窗口过程指针的索引（64 位取 GWLP_WNDPROC）。</summary>
     public const int GWLP_WNDPROC = -4;
 
@@ -81,6 +84,12 @@ internal static class Win32
 
     [DllImport("user32.dll")]
     public static extern int GetSystemMetrics(int index);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hwnd, IntPtr processId);
 
     [DllImport("user32.dll")]
     public static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);

@@ -21,6 +21,7 @@
   <ItemGroup>
     <Compile Include="NativeApi.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\InkTypes.cs" Link="Ink\InkTypes.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\SvgExporter.cs" Link="Ink\SvgExporter.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\StrokeModeler.cs" Link="Ink\StrokeModeler.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\GdiInkLayer.cs" Link="Ink\GdiInkLayer.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\DCompInkLayer.cs" Link="Ink\DCompInkLayer.cs" />
@@ -33,6 +34,7 @@
     <Compile Include="..\TouchSuite.Ink\Input\ContactTracker.cs" Link="Input\ContactTracker.cs" />
     <Compile Include="..\TouchSuite.Ink\Input\RawHidTouch.cs" Link="Input\RawHidTouch.cs" />
     <Compile Include="..\TouchSuite.Ink\Input\RawMouseInput.cs" Link="Input\RawMouseInput.cs" />
+    <Compile Include="..\TouchSuite.Ink\Input\NativeMouseRouter.cs" Link="Input\NativeMouseRouter.cs" />
   </ItemGroup>
 
 </Project>

@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="TouchSuite.Ink" WindowStyle="None" AllowsTransparency="True" Background="Transparent"
         Topmost="True" ShowInTaskbar="False" ResizeMode="NoResize" WindowState="Maximized"
-        SnapsToDevicePixels="True" UseLayoutRounding="False">
+        SnapsToDevicePixels="True" UseLayoutRounding="False" Cursor="None">
   <Window.Resources>
     <Style x:Key="ToolToggle" TargetType="ToggleButton">
       <Setter Property="Foreground" Value="White" />
@@ -95,24 +95,42 @@
         <Button x:Name="ShapeButton" Style="{StaticResource ToolButton}" Click="OnShapeMenu"
                 Content="{Binding ShapeLabel, Mode=OneWay}" />
         <Border Style="{StaticResource Divider}" />
-        <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF1A1A1A" Tag="#FF1A1A1A" Click="OnSwatch" />
-        <Button Style="{StaticResource ToolButton}" Width="26" Background="#FFE23D3D" Tag="#FFE23D3D" Click="OnSwatch" />
-        <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF1E6FEB" Tag="#FF1E6FEB" Click="OnSwatch" />
-        <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF16A34A" Tag="#FF16A34A" Click="OnSwatch" />
-        <Button Style="{StaticResource ToolButton}" Width="26" Background="#66FFE24D" Tag="#66FFE24D" Click="OnSwatch" />
-        <Border Style="{StaticResource Divider}" />
-        <TextBlock Text="粗细" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="4,0,6,0" FontSize="13" />
-        <Slider x:Name="WidthSlider" Minimum="2" Maximum="32" Width="110"
-                Value="{Binding StrokeWidth, Mode=OneWay}"
-                VerticalAlignment="Center" ValueChanged="OnWidthChanged" />
-        <Border Style="{StaticResource Divider}" />
         <Button Style="{StaticResource ToolButton}" Content="撤销" Click="OnUndo" />
         <Button Style="{StaticResource ToolButton}" Content="重做" Click="OnRedo" />
         <Button Style="{StaticResource ToolButton}" Content="清空" Click="OnClear" />
+        <Button Style="{StaticResource ToolButton}" Content="导出 SVG" Click="OnExportSvg" />
         <Button Style="{StaticResource ToolButton}" Content="设置" Click="OnSettings" />
         <Button Style="{StaticResource ToolButton}" Content="退出" Click="OnExit" />
       </StackPanel>
     </Border>
+
+    <!-- 笔菜单：颜色和粗细从工具栏挪进来了。只有已经在笔模式时点「笔」才会打开，
+         否则那一下只是切到笔模式。弹层里的控件由系统光标操作（原生鼠标路由整体放行），
+         所以这里不需要进 PublishToolbarHits 的命中表。 -->
+    <Popup x:Name="PenMenu" PlacementTarget="{Binding ElementName=ToolPen}" Placement="Bottom"
+           HorizontalOffset="-96" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade"
+           Closed="OnPenMenuClosed">
+      <Border Background="#E61B1B20" CornerRadius="12" Padding="10,8" Margin="0,6,0,0">
+        <StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Text="颜色" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="2,0,4,0" FontSize="13" />
+            <Border Style="{StaticResource Divider}" />
+            <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF1A1A1A" Tag="#FF1A1A1A" Click="OnSwatch" />
+            <Button Style="{StaticResource ToolButton}" Width="26" Background="#FFE23D3D" Tag="#FFE23D3D" Click="OnSwatch" />
+            <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF1E6FEB" Tag="#FF1E6FEB" Click="OnSwatch" />
+            <Button Style="{StaticResource ToolButton}" Width="26" Background="#FF16A34A" Tag="#FF16A34A" Click="OnSwatch" />
+            <Button Style="{StaticResource ToolButton}" Width="26" Background="#66FFE24D" Tag="#66FFE24D" Click="OnSwatch" />
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+            <TextBlock Text="粗细" Foreground="#CCFFFFFF" VerticalAlignment="Center" Margin="2,0,4,0" FontSize="13" />
+            <Border Style="{StaticResource Divider}" />
+            <Slider x:Name="WidthSlider" Minimum="2" Maximum="32" Width="164"
+                    Value="{Binding StrokeWidth, Mode=OneWay}"
+                    VerticalAlignment="Center" ValueChanged="OnWidthChanged" />
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Popup>
 
     <!-- 右上角调试信息浮层：后端 / DComp / GPU / RawInput 实际生效情况 -->
     <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,16,16,0"
@@ -120,5 +138,8 @@
       <TextBlock x:Name="StatusText" Foreground="#E6FFFFFF" FontSize="12" FontFamily="Consolas"
                  Text="{Binding StatusText, Mode=OneWay}" />
     </Border>
+
+    <!-- 软件鼠标光标：系统光标被钉住并隐藏，每只物理鼠标在这里各画一个箭头 -->
+    <Canvas x:Name="CursorLayer" Panel.ZIndex="100" IsHitTestVisible="False" />
   </Grid>
 </Window>
