@@ -46,6 +46,13 @@ internal sealed class NativeMouseRouter
             return true;
         }
 
+        // 菜单/弹层开着：真实指针在操作 WPF 控件，别在画布上留墨。
+        if (_host.MouseInputSuppressed)
+        {
+            _down.Clear();
+            return true;
+        }
+
         if (_traceCount++ < 40)
             Log.Write($"[MouseRouter] dev=0x{e.Device.ToInt64():X} id={e.PointerId} "
                     + $"x={e.X} y={e.Y} raw=({e.RawX},{e.RawY}) flags=0x{e.Flags:X} btn=0x{e.ButtonFlags:X} "
@@ -59,7 +66,10 @@ internal sealed class NativeMouseRouter
                 Log.Write($"[MouseRouter] 按下命中 hit={hit} at=({e.X},{e.Y})");
             if (hit > 0)
             {
-                _host.ToolbarDown(hit, e.X, e.Y);
+                // 系统指针模式（单鼠标）：真实点击本来就落在 WPF 工具栏上，路由不能再补一次，
+                // 否则按钮会被执行两遍。只在"隐藏系统指针 + 软件光标"的多鼠标模式下代理点击。
+                if (!_host.SystemPointerMode)
+                    _host.ToolbarDown(hit, e.X, e.Y);
             }
             else if (hit < 0)
             {

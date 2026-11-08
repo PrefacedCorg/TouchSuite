@@ -96,6 +96,32 @@ internal static class NativeApi
         }
     }
 
+    /// <summary>
+    /// 没有 DComp 时的 GPU 路径（Win7 等）：仍是 D2D 画到纹理，只是提交改成按脏区读回 + ULW。
+    /// 和 DComp 后端共用同一套绘制代码，平滑/笔锋/预测表现完全一致。
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_create_d2d_ulw")]
+    public static IntPtr LayerCreateD2DUlw(IntPtr hwnd, int x, int y, int width, int height)
+    {
+        try
+        {
+            _lastError = "";
+            var layer = new DCompInkLayer(hwnd, x, y, width, height, ulwMode: true);
+            if (!layer.Initialize())
+            {
+                _lastError = layer.LastError;
+                layer.Dispose();
+                return IntPtr.Zero;
+            }
+            return Alloc(layer);
+        }
+        catch (Exception ex)
+        {
+            _lastError = $"D2D+ULW 层异常：{ex.GetType().Name}: {ex.Message}";
+            return IntPtr.Zero;
+        }
+    }
+
     private static volatile string _lastError = "";
 
     /// <summary>最近一次创建失败的错误描述（UTF-8 字节数）。</summary>

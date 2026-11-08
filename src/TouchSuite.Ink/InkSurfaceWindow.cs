@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace TouchSuite.Ink;
@@ -16,7 +18,18 @@ internal sealed class InkSurfaceWindow : IInkSurface
 {
     private const string ClassName = "TouchSuiteInkSurface";
 
-    private readonly Win32.WndProc _wndProc;   // 必须缓存，否则委托被 GC 后回调就悬空了
+    /// <summary>
+    /// 窗口类过程必须是<b>静态</b>的一份：RegisterClass 每个类只登记一次，
+    /// 如果每个实例都用自己的托管委托指针登记，先创建的实例释放后委托被 GC，
+    /// 类里留下的函数指针就悬空，后续窗口（例如 DComp 失败后重建的 ULW 窗口）
+    /// 一收到消息（ShowWindow 等）就会跳进已释放的 thunk 直接崩进程。
+    /// </summary>
+    private static readonly Win32.WndProc SharedWndProc = SharedWindowProc;
+
+    /// <summary>HWND → 实例。窗口过程与 Dispose 都在创建线程上执行，不需要额外加锁。</summary>
+    private static readonly Dictionary<IntPtr, InkSurfaceWindow> LiveWindows = new();
+    private static bool _classRegistered;
+
     private IntPtr _hwnd;
     private NativeMouseRouter? _mouseRouter;
 
@@ -44,16 +57,19 @@ internal sealed class InkSurfaceWindow : IInkSurface
         Width = Math.Max(1, Win32.GetSystemMetrics(0));   // SM_CXSCREEN
         Height = Math.Max(1, Win32.GetSystemMetrics(1));  // SM_CYSCREEN
 
-        _wndProc = WndProcHook;
-
-        var wc = new Win32.WNDCLASS
+        IntPtr instance = Win32.GetModuleHandleW(null);
+        if (!_classRegistered)
         {
-            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
-            hInstance = Win32.GetModuleHandleW(null),
-            lpszClassName = ClassName,
-        };
-        ushort atom = Win32.RegisterClassW(ref wc);
-        Log.Write($"InkSurfaceWindow: RegisterClass atom={atom}");
+            var wc = new Win32.WNDCLASS
+            {
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(SharedWndProc),
+                hInstance = instance,
+                lpszClassName = ClassName,
+            };
+            ushort atom = Win32.RegisterClassW(ref wc);
+            _classRegistered = atom != 0;
+            Log.Write($"InkSurfaceWindow: RegisterClass atom={atom} err={Marshal.GetLastWin32Error()}");
+        }
 
         int exStyle = Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW
                     | Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TRANSPARENT;
@@ -61,13 +77,15 @@ internal sealed class InkSurfaceWindow : IInkSurface
             exStyle |= Win32.WS_EX_LAYERED;
 
         _hwnd = Win32.CreateWindowExW(exStyle, ClassName, "TouchSuite.Ink 墨迹层",
-            Win32.WS_POPUP, X, Y, Width, Height, IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+            Win32.WS_POPUP, X, Y, Width, Height, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
 
         if (_hwnd == IntPtr.Zero)
         {
             Log.Write($"InkSurfaceWindow: CreateWindowEx 失败，Win32 错误 {Marshal.GetLastWin32Error()}");
             return;
         }
+
+        LiveWindows[_hwnd] = this;
 
         Win32.ShowWindow(_hwnd, Win32.SW_SHOWNOACTIVATE);
         Log.Write($"InkSurfaceWindow: hwnd=0x{_hwnd.ToInt64():X} 区域=({X},{Y}) {Width}x{Height}");
@@ -84,6 +102,15 @@ internal sealed class InkSurfaceWindow : IInkSurface
             return;
         Win32.ShowWindow(_hwnd, visible ? Win32.SW_SHOWNOACTIVATE : Win32.SW_HIDE);
         Log.Write($"InkSurfaceWindow: {(visible ? "显示" : "隐藏")} hwnd=0x{_hwnd.ToInt64():X}");
+    }
+
+    /// <summary>类过程（静态）：按 HWND 找到实例再转发；找不到（销毁中）就交给 DefWindowProc。</summary>
+    private static IntPtr SharedWindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
+    {
+        InkSurfaceWindow? window = LiveWindows.TryGetValue(hwnd, out InkSurfaceWindow? found) ? found : null;
+        if (window is null)
+            return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
+        return window.WndProcHook(hwnd, msg, wParam, lParam);
     }
 
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
@@ -115,6 +142,7 @@ internal sealed class InkSurfaceWindow : IInkSurface
     {
         if (_hwnd != IntPtr.Zero)
         {
+            LiveWindows.Remove(_hwnd);
             Win32.DestroyWindow(_hwnd);
             _hwnd = IntPtr.Zero;
         }

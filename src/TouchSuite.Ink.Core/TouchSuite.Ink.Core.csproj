@@ -22,6 +22,7 @@
     <Compile Include="NativeApi.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\InkTypes.cs" Link="Ink\InkTypes.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\SvgExporter.cs" Link="Ink\SvgExporter.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\D3D11StrokeShaders.cs" Link="Ink\D3D11StrokeShaders.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\StrokeModeler.cs" Link="Ink\StrokeModeler.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\GdiInkLayer.cs" Link="Ink\GdiInkLayer.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\DCompInkLayer.cs" Link="Ink\DCompInkLayer.cs" />

@@ -107,6 +107,42 @@ internal static class RawMouseInput
 
     public static void ForgetDevice(IntPtr device) => _devices.Remove(device);
 
+    /// <summary>
+    /// 系统指针模式：坐标直接取 GetCursorPos（真实指针位置，含系统加速），
+    /// 这样单鼠标时墨迹跟随可见的系统光标，而不是裸计数累计出来的虚拟位置。
+    /// </summary>
+    public static bool UseSystemPointerPosition { get; set; } = true;
+
+    /// <summary>本次运行里见过的物理鼠标数量（首次上报后才计入，只增不减）。</summary>
+    public static int DeviceCount => _devices.Count;
+
+    /// <summary>所有已见鼠标的虚拟位置快照（切换多鼠标时用来立刻摆出软件光标）。</summary>
+    public static List<(int Id, int X, int Y)> SnapshotPositions()
+    {
+        var result = new List<(int, int, int)>(_devices.Count);
+        foreach (DeviceState st in _devices.Values)
+            result.Add((st.PointerId, st.X, st.Y));
+        return result;
+    }
+
+    /// <summary>
+    /// 从"系统指针"切到"多鼠标软件光标"时重设各设备起点：第一只用真实指针位置，
+    /// 其余按序号错开，避免之前的虚拟累计位置突然跳变。
+    /// </summary>
+    public static void ReseedPositionsFromSystem()
+    {
+        if (!GetCursorPos(out POINT p))
+            return;
+        int index = 0;
+        foreach (DeviceState st in _devices.Values)
+        {
+            st.X = p.X + index * 48;
+            st.Y = p.Y + index * 48;
+            st.Seeded = true;
+            index++;
+        }
+    }
+
     /// <summary>某个 pointerId 当前的虚拟光标位置（交还系统光标后用它把软件光标摆回原处）。</summary>
     public static bool TryGetPosition(int pointerId, out int x, out int y)
     {
@@ -200,6 +236,13 @@ internal static class RawMouseInput
 
             DeviceState st = GetDevice(headerData.hDevice);
             UpdatePosition(st, mouse);
+
+            // 系统指针模式：墨迹必须跟着真实光标，不能用裸计数累计（系统加速会导致两者漂移）。
+            if (UseSystemPointerPosition && GetCursorPos(out POINT systemPoint))
+            {
+                st.X = systemPoint.X;
+                st.Y = systemPoint.Y;
+            }
 
             bool down = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
             bool up = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) != 0;

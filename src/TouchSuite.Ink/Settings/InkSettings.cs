@@ -7,11 +7,16 @@ namespace TouchSuite.Ink;
 /// <summary>设置窗口里的开关与预测模式（存到程序目录下 settings.json，读不到就用默认值）。</summary>
 internal sealed class InkSettingsData
 {
-    public bool DComp { get; set; } = true;        // 是否用 DComp（GPU）墨迹层；关掉则退回 WPF 层
+    public bool DComp { get; set; } = true;        // 是否用 DComp（GPU）墨迹层；关掉则走 D2D+ULW 回退（再失败才退 GDI+）
     public bool PredictionTouch { get; set; } = true; // 触摸屏笔迹预测（外推笔尖）
     public bool PredictionMouse { get; set; } = true; // 鼠标笔迹预测（外推笔尖）
     public bool Smoothing { get; set; } = true;    // 二次贝塞尔平滑
     public bool Taper { get; set; } = true;        // 笔锋（收笔渐细）
+    /// <summary>实验：D2D+ULW 回退层改用纯 D3D11 三角形渲染（DComp 后端不受影响）。</summary>
+    public bool D3DRender { get; set; }
+
+    /// <summary>启用多鼠标支持：≥2 只鼠标才隐藏系统指针并各画一个软件光标；单鼠标仍用系统指针。</summary>
+    public bool MultiMouse { get; set; } = true;
 
     /// <summary>粗细模式：0=固定宽度（用 Width），1=跟随触摸接触尺寸，2=触摸尺寸×WidthScale。</summary>
     public int WidthMode { get; set; } = 0;
@@ -76,6 +81,18 @@ internal static class InkSettings
         set => _data.Taper = value;
     }
 
+    public static bool D3DRender
+    {
+        get => _data.D3DRender;
+        set => _data.D3DRender = value;
+    }
+
+    public static bool MultiMouse
+    {
+        get => _data.MultiMouse;
+        set => _data.MultiMouse = value;
+    }
+
     public static int WidthMode
     {
         get => _data.WidthMode;
@@ -131,6 +148,8 @@ internal static class InkSettings
             PredictionMouse = ReadBool(json, nameof(InkSettingsData.PredictionMouse), legacyPrediction);
             Smoothing = ReadBool(json, nameof(InkSettingsData.Smoothing), Smoothing);
             Taper = ReadBool(json, nameof(InkSettingsData.Taper), Taper);
+            D3DRender = ReadBool(json, nameof(InkSettingsData.D3DRender), D3DRender);
+            MultiMouse = ReadBool(json, nameof(InkSettingsData.MultiMouse), MultiMouse);
             WidthMode = (int)ReadNumber(json, nameof(InkSettingsData.WidthMode), WidthMode);
             Width = ReadNumber(json, nameof(InkSettingsData.Width), Width);
             WidthScale = ReadNumber(json, nameof(InkSettingsData.WidthScale), WidthScale);
@@ -156,6 +175,8 @@ internal static class InkSettings
             sb.Append("  \"PredictionMouse\": ").Append(Bool(PredictionMouse)).Append(",\n");
             sb.Append("  \"Smoothing\": ").Append(Bool(Smoothing)).Append(",\n");
             sb.Append("  \"Taper\": ").Append(Bool(Taper)).Append(",\n");
+            sb.Append("  \"D3DRender\": ").Append(Bool(D3DRender)).Append(",\n");
+            sb.Append("  \"MultiMouse\": ").Append(Bool(MultiMouse)).Append(",\n");
             sb.Append("  \"WidthMode\": ").Append(WidthMode.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"Width\": ").Append(Number(Width)).Append(",\n");
             sb.Append("  \"WidthScale\": ").Append(Number(WidthScale)).Append(",\n");

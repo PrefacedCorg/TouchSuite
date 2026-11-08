@@ -1243,4 +1243,23 @@ internal static class Gdi
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst,
         ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+
+    /// <summary>UPDATELAYEREDWINDOWINFO：带 prcDirty 的 ULW 提交，只更新脏区（D2D+ULW 后端用）。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct UPDATELAYEREDWINDOWINFO
+    {
+        public int cbSize;
+        public IntPtr hdcDst;
+        public IntPtr pptDst;
+        public IntPtr psize;
+        public IntPtr hdcSrc;
+        public IntPtr pptSrc;
+        public uint crKey;
+        public IntPtr pblend;
+        public uint dwFlags;
+        public IntPtr prcDirty;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UpdateLayeredWindowIndirect(IntPtr hwnd, ref UPDATELAYEREDWINDOWINFO info);
 }

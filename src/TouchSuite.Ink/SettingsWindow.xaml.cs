@@ -21,6 +21,8 @@ public partial class SettingsWindow : Window
         Host.Content = _page;
 
         ChkDComp.IsChecked = InkSettings.DComp;
+        ChkD3DRender.IsChecked = InkSettings.D3DRender;
+        ChkMultiMouse.IsChecked = InkSettings.MultiMouse;
         ChkPredictTouch.IsChecked = InkSettings.PredictionTouch;
         ChkPredictMouse.IsChecked = InkSettings.PredictionMouse;
         ChkSmoothing.IsChecked = InkSettings.Smoothing;
@@ -43,6 +45,8 @@ public partial class SettingsWindow : Window
     {
         if (_initializing) return;
         InkSettings.DComp = ChkDComp.IsChecked == true;
+        InkSettings.D3DRender = ChkD3DRender.IsChecked == true;
+        InkSettings.MultiMouse = ChkMultiMouse.IsChecked == true;
         InkSettings.Smoothing = ChkSmoothing.IsChecked == true;
         InkSettings.Taper = ChkTaper.IsChecked == true;
         InkSettings.Save();

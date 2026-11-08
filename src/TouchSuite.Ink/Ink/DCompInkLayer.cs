@@ -76,10 +76,30 @@ internal sealed class DCompInkLayer : InkLayerBase
 
     // ---- 以下字段只在渲染线程上访问 ----
     private IntPtr _d3dDevice;      // 只用来给 ID2D1Factory1::CreateDevice 提供 IDXGIDevice
+    private IntPtr _d3dContext;     // ULW GPU 路径的读回用（CopySubresourceRegion / Map）
     private IDCompositionDevice? _device;
     private IntPtr _target;
     private IntPtr _visual;
     private IntPtr _surface;
+
+    /// <summary>true = 没有 DComp 时的 GPU 路径：D2D 画到纹理，再按脏区读回并用 ULW 上屏。</summary>
+    private readonly bool _ulwMode;
+
+    /// <summary>ULW 模式保留的 D2D 工厂（用来把 3D 纹理包成 D2D 渲染目标）。</summary>
+    private IntPtr _d2dFactory;
+    private IntPtr _ulwTexture;        // D2D 绘制目标纹理（B8G8R8A8，预乘）
+    private IntPtr _ulwRenderTarget;   // 绑定到 _ulwTexture 的 ID2D1RenderTarget
+    private IntPtr _ulwStaging;        // CPU 可读的 staging 纹理（只拷脏区）
+    private IntPtr _ulwScreenDc, _ulwMemDc, _ulwDib, _ulwOldDib, _ulwBits;
+    private int _ulwWidth, _ulwHeight;
+
+    // ---- 纯 D3D11 实验渲染（只用于 ULW 路径）----
+    private IntPtr _d3dRtv;           // 绑定 _ulwTexture 的渲染目标视图
+    private IntPtr _d3dVtxShader, _d3dPxShader, _d3dInputLayout;
+    private IntPtr _d3dBlendState, _d3dRasterState;
+    private IntPtr _d3dVtxBuffer;     // 动态顶点缓冲（胶囊 quad）
+    private int _d3dVtxCapacity;
+    private int _d3dPipelineState;    // 0=未尝试 1=就绪 -1=失败（失败后本会话不再尝试，退回 D2D）
 
     /// <summary>几何预览专用图层：独立的 Visual + Surface，盖在墨迹层上面。</summary>
     private IntPtr _previewVisual;
@@ -134,16 +154,22 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// <summary>预测段的实时收锋宽度（与 <see cref="_predictPts"/> 对齐；null = 用预测点自带的宽度）。</summary>
     private float[]? _predictWidths;
 
-    public DCompInkLayer(IntPtr hwnd, int originX, int originY, int width, int height)
+    public DCompInkLayer(IntPtr hwnd, int originX, int originY, int width, int height, bool ulwMode = false)
     {
         _hwnd = hwnd;
         _originX = originX;
         _originY = originY;
         _width = width;
         _height = height;
+        _ulwMode = ulwMode;
     }
 
-    public override string BackendName => "DirectComposition 表面 + D2D（GPU 光栅化，DWM 合成）";
+    public override string BackendName => _ulwMode
+        ? "D2D 渲染 + UpdateLayeredWindow（无 DComp 的 GPU 路径）"
+        : "DirectComposition 表面 + D2D（GPU 光栅化，DWM 合成）";
+
+    /// <summary>是不是"无 DComp 的 GPU 路径"（D2D + ULW）。</summary>
+    public bool IsUlwGpu => _ulwMode;
     public override string LastError => _error;
     public bool IsReady => _ready;
 
@@ -242,7 +268,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     {
         int hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevels, (uint)FeatureLevels.Length,
-            D3D11_SDK_VERSION, out IntPtr d3d, out int level, out _);
+            D3D11_SDK_VERSION, out IntPtr d3d, out int level, out IntPtr context);
         Log.Hr($"D3D11CreateDevice(硬件, FL=0x{level:X})", hr);
         _hardwareGpu = hr >= 0;
 
@@ -252,7 +278,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             Log.Write("硬件 D3D11 设备失败 → 改试 WARP");
             hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevels, (uint)FeatureLevels.Length,
-                D3D11_SDK_VERSION, out d3d, out level, out _);
+                D3D11_SDK_VERSION, out d3d, out level, out context);
             Log.Hr($"D3D11CreateDevice(WARP, FL=0x{level:X})", hr);
         }
         if (hr < 0)
@@ -261,7 +287,24 @@ internal sealed class DCompInkLayer : InkLayerBase
             return false;
         }
         _d3dDevice = d3d;
+        _d3dContext = context;
 
+        if (_ulwMode)
+        {
+            // 无 DComp 的 GPU 路径（Win7 等）：和 DComp 后端共用同一套 D2D 绘制代码，
+            // 区别只在"画去哪、怎么上屏" —— 画到离屏纹理，只把脏区读回 CPU，再 UpdateLayeredWindow。
+            if (!CreateD2DDevice(d3d, out IntPtr ulwD2DDevice, keepFactory: true))
+                return false;
+            Vtbl.Release(ulwD2DDevice);          // ULW 只用工厂把纹理包成渲染目标，不需要 ID2D1Device
+            if (!CreateUlwResources())
+                return false;
+            _dirty = new RectI(0, 0, _width, _height);
+            Log.Write("ULW GPU 路径就绪（D2D 纹理渲染 → 脏区读回 → UpdateLayeredWindow）");
+            return true;
+        }
+
+        Vtbl.Release(context);                // DComp 路径不需要立即上下文
+        _d3dContext = IntPtr.Zero;
         if (!CreateD2DDevice(d3d, out IntPtr d2dDevice))
             return false;
 
@@ -334,7 +377,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// D3D11 设备 → IDXGIDevice → ID2D1Factory1::CreateDevice → ID2D1Device。
     /// DComp 设备必须由这个 ID2D1Device 创建，BeginDraw 才愿意给 ID2D1DeviceContext。
     /// </summary>
-    private bool CreateD2DDevice(IntPtr d3d, out IntPtr d2dDevice)
+    private bool CreateD2DDevice(IntPtr d3d, out IntPtr d2dDevice, bool keepFactory = false)
     {
         d2dDevice = IntPtr.Zero;
 
@@ -347,6 +390,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             return false;
         }
 
+        bool factoryMoved = false;
         IntPtr dxgiDevice = IntPtr.Zero;
         try
         {
@@ -367,12 +411,18 @@ internal sealed class DCompInkLayer : InkLayerBase
             }
             d2dDevice = created;
             _strokeStyle = CreateRoundStrokeStyle(factory);
+            if (keepFactory)
+            {
+                _d2dFactory = factory;   // ULW 路径要留着工厂建 DXGI 表面渲染目标
+                factoryMoved = true;
+            }
             return true;
         }
         finally
         {
             Vtbl.Release(dxgiDevice);
-            Vtbl.Release(factory);
+            if (!factoryMoved)
+                Vtbl.Release(factory);
         }
     }
 
@@ -503,6 +553,660 @@ internal sealed class DCompInkLayer : InkLayerBase
         Vtbl.Release(_previewSurface);
         _previewSurface = surface;
         return true;
+    }
+
+    // ================= ULW GPU 路径（无 DComp 时的呈现） =================
+
+    /// <summary>
+    /// 建 ULW 路径离屏纹理、D2D 渲染目标、只看脏区的 staging 纹理和 DIB。
+    /// 绘制仍在 GPU 上（和 DComp 同一套 Draw），只有提交时把脏区读回 CPU。
+    /// </summary>
+    private bool CreateUlwResources()
+    {
+        ReleaseUlwResources();
+
+        if (!CreateUlwTexture(_width, _height, Gfx.D3D11_USAGE_DEFAULT, Gfx.D3D11_BIND_RENDER_TARGET, 0,
+                out _ulwTexture))
+            return false;
+        if (!CreateUlwTexture(_width, _height, Gfx.D3D11_USAGE_STAGING, 0, Gfx.D3D11_CPU_ACCESS_READ,
+                out _ulwStaging))
+            return false;
+
+        // D3D 纹理 → IDXGISurface → D2D 渲染目标（B8G8R8A8 预乘，和 DComp 的表面格式一致）。
+        Guid iid = Gfx.IID_IDXGISurface;
+        var query = Vtbl.Slot<Vtbl.QueryInterface>(_ulwTexture, 0);
+        int hr = query(_ulwTexture, ref iid, out IntPtr surface);
+        if (hr < 0 || surface == IntPtr.Zero)
+        {
+            _error = $"纹理拿不到 IDXGISurface (0x{hr:X8})";
+            Log.Write(_error);
+            return false;
+        }
+        try
+        {
+            var props = new Gfx.D2D1_RENDER_TARGET_PROPERTIES
+            {
+                Type = 0,
+                Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED,
+                DpiX = 96f,
+                DpiY = 96f,
+                Usage = 0,
+                MinLevel = 0,
+            };
+            var create = Vtbl.Slot<Vtbl.FactoryCreateDxgiSurfaceRenderTarget>(_d2dFactory,
+                Gfx.SlotFactoryCreateDxgiSurfaceRenderTarget);
+            hr = create(_d2dFactory, surface, ref props, out _ulwRenderTarget);
+            Log.Hr($"CreateDxgiSurfaceRenderTarget({_width}x{_height})", hr);
+            if (hr < 0 || _ulwRenderTarget == IntPtr.Zero)
+            {
+                _error = $"CreateDxgiSurfaceRenderTarget 失败 (0x{hr:X8})";
+                return false;
+            }
+        }
+        finally
+        {
+            Vtbl.Release(surface);
+        }
+
+        // DIB + memory DC 就是分层窗口的持久画布：ULW 只更新脏区，其余像素沿用上一帧。
+        _ulwScreenDc = Gdi.GetDC(IntPtr.Zero);
+        if (_ulwScreenDc == IntPtr.Zero)
+        {
+            _error = "ULW GetDC 失败";
+            return false;
+        }
+        _ulwMemDc = Gdi.CreateCompatibleDC(_ulwScreenDc);
+        if (_ulwMemDc == IntPtr.Zero)
+        {
+            _error = "ULW CreateCompatibleDC 失败";
+            return false;
+        }
+
+        var bmi = new Gdi.BITMAPINFO
+        {
+            bmiHeader = new Gdi.BITMAPINFOHEADER
+            {
+                biSize = (uint)Marshal.SizeOf<Gdi.BITMAPINFOHEADER>(),
+                biWidth = _width,
+                biHeight = -_height,      // 负高度 = top-down，和 D3D 行方向一致
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0,
+            },
+        };
+        _ulwDib = Gdi.CreateDIBSection(_ulwScreenDc, ref bmi, 0, out _ulwBits, IntPtr.Zero, 0);
+        if (_ulwDib == IntPtr.Zero || _ulwBits == IntPtr.Zero)
+        {
+            _error = "ULW CreateDIBSection 失败";
+            return false;
+        }
+        _ulwOldDib = Gdi.SelectObject(_ulwMemDc, _ulwDib);
+
+        _ulwWidth = _width;
+        _ulwHeight = _height;
+        Log.Write($"ULW 呈现资源就绪：{_ulwWidth}x{_ulwHeight}（纹理 + staging + DIB）");
+        return true;
+    }
+
+    private bool CreateUlwTexture(int width, int height, int usage, int bindFlags, int cpuAccess, out IntPtr texture)
+    {
+        texture = IntPtr.Zero;
+        var desc = new Gfx.D3D11_TEXTURE2D_DESC
+        {
+            Width = width,
+            Height = height,
+            MipLevels = 1,
+            ArraySize = 1,
+            Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleCount = 1,
+            SampleQuality = 0,
+            Usage = usage,
+            BindFlags = bindFlags,
+            CPUAccessFlags = cpuAccess,
+            MiscFlags = 0,
+        };
+        var create = Vtbl.Slot<Vtbl.DeviceCreateTexture2D>(_d3dDevice, Gfx.SlotDeviceCreateTexture2D);
+        int hr = create(_d3dDevice, ref desc, IntPtr.Zero, out IntPtr created);
+        Log.Hr($"CreateTexture2D({width}x{height} usage={usage}) ptr=0x{created.ToInt64():X}", hr);
+        if (hr < 0 || created == IntPtr.Zero)
+        {
+            _error = $"CreateTexture2D 失败 (0x{hr:X8})";
+            return false;
+        }
+        texture = created;
+        return true;
+    }
+
+    private void ReleaseUlwResources()
+    {
+        ReleaseD3DPipeline();
+        Vtbl.Release(_ulwRenderTarget);
+        Vtbl.Release(_ulwTexture);
+        Vtbl.Release(_ulwStaging);
+        _ulwRenderTarget = IntPtr.Zero;
+        _ulwTexture = IntPtr.Zero;
+        _ulwStaging = IntPtr.Zero;
+
+        if (_ulwMemDc != IntPtr.Zero && _ulwOldDib != IntPtr.Zero)
+            Gdi.SelectObject(_ulwMemDc, _ulwOldDib);
+        _ulwOldDib = IntPtr.Zero;
+        if (_ulwDib != IntPtr.Zero)
+        {
+            Gdi.DeleteObject(_ulwDib);
+            _ulwDib = IntPtr.Zero;
+        }
+        if (_ulwMemDc != IntPtr.Zero)
+        {
+            Gdi.DeleteDC(_ulwMemDc);
+            _ulwMemDc = IntPtr.Zero;
+        }
+        if (_ulwScreenDc != IntPtr.Zero)
+        {
+            Gdi.ReleaseDC(IntPtr.Zero, _ulwScreenDc);
+            _ulwScreenDc = IntPtr.Zero;
+        }
+        _ulwBits = IntPtr.Zero;
+        _ulwWidth = 0;
+        _ulwHeight = 0;
+    }
+
+    /// <summary>
+    /// ULW 呈现：整张纹理先清空，只重画脏区里的内容（正式笔画 + 预测 + 几何预览），
+    /// 然后把这块脏区从 GPU 拷到 staging、贴进 DIB，最后 UpdateLayeredWindowIndirect 只提交这一块。
+    /// 只有"脏区读回"过 CPU，绘制/合成全在 D2D 上，和 DComp 后端的视觉效果一致。
+    /// </summary>
+    private unsafe void PresentUlw()
+    {
+        if (_ulwRenderTarget == IntPtr.Zero || _ulwTexture == IntPtr.Zero || _ulwStaging == IntPtr.Zero
+            || _ulwMemDc == IntPtr.Zero || _ulwBits == IntPtr.Zero)
+            return;
+
+        bool baseDirty = !_dirty.IsEmpty;
+        bool previewDirty = !_previewDirty.IsEmpty;
+        if (!baseDirty && !previewDirty)
+            return;
+
+        RectI dirty = baseDirty && previewDirty
+            ? RectI.Union(_dirty, _previewDirty)
+            : baseDirty ? _dirty : _previewDirty;
+        dirty = dirty.Clamp(_width, _height);
+        _dirty = RectI.Empty;
+        _previewDirty = RectI.Empty;
+
+        // 尺寸变了但资源没跟上（正常会走 CmdResize）：这里重建一次兜底。
+        if (_ulwWidth != _width || _ulwHeight != _height)
+        {
+            if (!CreateUlwResources())
+                return;
+            dirty = new RectI(0, 0, _width, _height);
+        }
+
+        long presentStart = Stopwatch.GetTimestamp();
+        int hr = 0;
+
+        // 实验开关：纯 D3D11 三角形渲染（失败自动退回下面的 D2D 路径）。
+        bool d3dDrawn = false;
+        if (InkSettings.D3DRender)
+            d3dDrawn = DrawD3D(dirty);
+
+        if (!d3dDrawn)
+        {
+            var beginDraw = Vtbl.Slot<Vtbl.V0>(_ulwRenderTarget, Gfx.Rt.BeginDraw);
+            beginDraw(_ulwRenderTarget);
+            try
+            {
+                // offset = 脏区左上角：和 DComp 的语义一致，世界坐标 1:1 落在纹理里的屏幕位置，
+                // 后面读回时就能按同一块矩形从纹理里拷贝（如果传 0,0 内容会被平移到纹理原点，拷出来是空的）。
+                Draw(_ulwRenderTarget, dirty, new POINT { X = dirty.L, Y = dirty.T }, drawBase: true, drawPreviews: true);
+            }
+            catch (Exception ex)
+            {
+                Log.Write($"ULW 绘制异常：{ex}");
+            }
+            var endDraw = Vtbl.Slot<Vtbl.RtEndDraw>(_ulwRenderTarget, Gfx.Rt.EndDraw);
+            hr = endDraw(_ulwRenderTarget, IntPtr.Zero, IntPtr.Zero);
+            if (hr < 0)
+            {
+                Log.Hr("ULW ID2D1RenderTarget::EndDraw", hr);
+                _dirty = RectI.Union(_dirty, dirty);
+                return;
+            }
+        }
+
+        // 只把这个脏区从 GPU 纹理拷到 staging。
+        var box = new Gfx.D3D11_BOX
+        {
+            Left = dirty.L,
+            Top = dirty.T,
+            Front = 0,
+            Right = dirty.R,
+            Bottom = dirty.B,
+            Back = 1,
+        };
+        var copy = Vtbl.Slot<Vtbl.ContextCopySubresourceRegion>(_d3dContext, Gfx.SlotContextCopySubresourceRegion);
+        copy(_d3dContext, _ulwStaging, 0, dirty.L, dirty.T, 0, _ulwTexture, 0, ref box);
+
+        var mapped = default(Gfx.D3D11_MAPPED_SUBRESOURCE);
+        var map = Vtbl.Slot<Vtbl.ContextMap>(_d3dContext, Gfx.SlotContextMap);
+        hr = map(_d3dContext, _ulwStaging, 0, Gfx.D3D11_MAP_READ, 0, ref mapped);
+        if (hr < 0 || mapped.Data == IntPtr.Zero)
+        {
+            Log.Hr("ULW Map(staging)", hr);
+            _dirty = RectI.Union(_dirty, dirty);
+            return;
+        }
+
+        // 逐行贴进 DIB（纹理行距和 DIB 行距都不等于脏区宽度）。
+        int rowBytes = (dirty.R - dirty.L) * 4;
+        int dibStride = _ulwWidth * 4;
+        for (int y = dirty.T; y < dirty.B; y++)
+        {
+            IntPtr srcRow = IntPtr.Add(mapped.Data, y * mapped.RowPitch + dirty.L * 4);
+            IntPtr dstRow = IntPtr.Add(_ulwBits, y * dibStride + dirty.L * 4);
+            Buffer.MemoryCopy((void*)srcRow, (void*)dstRow, rowBytes, rowBytes);
+        }
+
+        var unmap = Vtbl.Slot<Vtbl.ContextUnmap>(_d3dContext, Gfx.SlotContextUnmap);
+        unmap(_d3dContext, _ulwStaging, 0);
+
+        // ULW 只提交脏区：分层窗口里其余像素保持上一帧，不需要整屏上传。
+        var dstPoint = new Gdi.POINT(_originX, _originY);
+        var srcPoint = new Gdi.POINT(0, 0);
+        var size = new Gdi.SIZE(_ulwWidth, _ulwHeight);
+        var rect = new Gfx.RECT(dirty.L, dirty.T, dirty.R, dirty.B);
+        var blend = new Gdi.BLENDFUNCTION
+        {
+            BlendOp = Gdi.AC_SRC_OVER,
+            BlendFlags = 0,
+            SourceConstantAlpha = 255,
+            AlphaFormat = Gdi.AC_SRC_ALPHA,
+        };
+        var info = new Gdi.UPDATELAYEREDWINDOWINFO
+        {
+            cbSize = sizeof(Gdi.UPDATELAYEREDWINDOWINFO),
+            hdcDst = IntPtr.Zero,
+            pptDst = (IntPtr)(&dstPoint),
+            psize = (IntPtr)(&size),
+            hdcSrc = _ulwMemDc,
+            pptSrc = (IntPtr)(&srcPoint),
+            crKey = 0,
+            pblend = (IntPtr)(&blend),
+            dwFlags = Gdi.ULW_ALPHA,
+            prcDirty = (IntPtr)(&rect),
+        };
+        if (!Gdi.UpdateLayeredWindowIndirect(_hwnd, ref info))
+        {
+            int err = Marshal.GetLastWin32Error();
+            Log.Write($"UpdateLayeredWindowIndirect 失败，Win32 错误 {err}");
+            _dirty = RectI.Union(_dirty, dirty);
+        }
+
+        if (!_loggedFirstFrame)
+        {
+            _loggedFirstFrame = true;
+            Log.Write($"[首帧] ULW 脏区=({dirty.L},{dirty.T},{dirty.R},{dirty.B}) "
+                    + $"笔画={_strokes.Count} 通路={(d3dDrawn ? "D3D11+ULW" : "D2D+ULW")}");
+        }
+
+        long cost = Stopwatch.GetTimestamp() - presentStart;
+        if (cost > Stopwatch.Frequency / 100 && _slowPresentLog < 20)
+        {
+            _slowPresentLog++;
+            Log.Write($"[呈现] {cost * 1000.0 / Stopwatch.Frequency:0.0}ms "
+                    + $"ULW区={dirty.R - dirty.L}x{dirty.B - dirty.T} 笔画={_strokes.Count}");
+        }
+
+        _frames++;
+        if (_frames % 600 == 0)
+            ReportLatency();
+    }
+
+    // ================= 纯 D3D11 实验渲染 =================
+
+    /// <summary>
+    /// 建 D3D11 绘制流水线（RTV、两个着色器、输入布局、混合/光栅状态）。
+    /// 一次失败就记 -1，本会话都退回 D2D，不会每帧重试。
+    /// </summary>
+    private unsafe bool EnsureD3DPipeline()
+    {
+        if (_d3dPipelineState == 1)
+            return true;
+        if (_d3dPipelineState == -1)
+            return false;
+        if (_d3dDevice == IntPtr.Zero || _ulwTexture == IntPtr.Zero)
+            return false;
+
+        int hr = Vtbl.Slot<Vtbl.DeviceCreateRenderTargetView>(_d3dDevice, Gfx.SlotDeviceCreateRenderTargetView)(
+            _d3dDevice, _ulwTexture, IntPtr.Zero, out _d3dRtv);
+        Log.Hr("D3D11 CreateRenderTargetView", hr);
+        if (hr < 0 || _d3dRtv == IntPtr.Zero)
+            return FailD3DPipeline();
+
+        byte[] vs = D3D11StrokeShaders.VertexBytes;
+        byte[] ps = D3D11StrokeShaders.PixelBytes;
+        fixed (byte* pvs = vs, pps = ps)
+        {
+            var createVs = Vtbl.Slot<Vtbl.DeviceCreateShader>(_d3dDevice, Gfx.SlotDeviceCreateVertexShader);
+            hr = createVs(_d3dDevice, (IntPtr)pvs, (IntPtr)vs.Length, IntPtr.Zero, out _d3dVtxShader);
+            Log.Hr("D3D11 CreateVertexShader", hr);
+            if (hr < 0 || _d3dVtxShader == IntPtr.Zero)
+                return FailD3DPipeline();
+
+            var createPs = Vtbl.Slot<Vtbl.DeviceCreateShader>(_d3dDevice, Gfx.SlotDeviceCreatePixelShader);
+            hr = createPs(_d3dDevice, (IntPtr)pps, (IntPtr)ps.Length, IntPtr.Zero, out _d3dPxShader);
+            Log.Hr("D3D11 CreatePixelShader", hr);
+            if (hr < 0 || _d3dPxShader == IntPtr.Zero)
+                return FailD3DPipeline();
+
+            // 顶点布局：pos(裁剪空间 xy) + a + b + w0/w1 + 预乘 rgba
+            string[] names = { "POSITION", "TEXCOORD", "TEXCOORD", "TEXCOORD", "COLOR" };
+            int[] semIndex = { 0, 0, 1, 2, 0 };
+            int[] formats =
+            {
+                Gfx.DXGI_FORMAT_R32G32_FLOAT, Gfx.DXGI_FORMAT_R32G32_FLOAT,
+                Gfx.DXGI_FORMAT_R32G32_FLOAT, Gfx.DXGI_FORMAT_R32G32_FLOAT,
+                Gfx.DXGI_FORMAT_R32G32B32A32_FLOAT,
+            };
+            int[] offsets = { 0, 8, 16, 24, 32 };
+            var elements = new Gfx.D3D11_INPUT_ELEMENT_DESC[names.Length];
+            var namePtrs = new IntPtr[names.Length];
+            IntPtr elementsMem = IntPtr.Zero;
+            try
+            {
+                int stride = Marshal.SizeOf<Gfx.D3D11_INPUT_ELEMENT_DESC>();
+                elementsMem = Marshal.AllocHGlobal(stride * names.Length);
+                for (int i = 0; i < names.Length; i++)
+                {
+                    namePtrs[i] = Marshal.StringToHGlobalAnsi(names[i]);
+                    elements[i] = new Gfx.D3D11_INPUT_ELEMENT_DESC
+                    {
+                        SemanticName = namePtrs[i],
+                        SemanticIndex = semIndex[i],
+                        Format = formats[i],
+                        InputSlot = 0,
+                        AlignedByteOffset = offsets[i],
+                        InputSlotClass = 0,
+                        InstanceDataStepRate = 0,
+                    };
+                    Marshal.StructureToPtr(elements[i], IntPtr.Add(elementsMem, i * stride), false);
+                }
+                var createLayout = Vtbl.Slot<Vtbl.DeviceCreateInputLayout>(_d3dDevice, Gfx.SlotDeviceCreateInputLayout);
+                hr = createLayout(_d3dDevice, elementsMem, elements.Length, (IntPtr)pvs, (IntPtr)vs.Length, out _d3dInputLayout);
+                Log.Hr("D3D11 CreateInputLayout", hr);
+                if (hr < 0 || _d3dInputLayout == IntPtr.Zero)
+                    return FailD3DPipeline();
+            }
+            finally
+            {
+                foreach (IntPtr p in namePtrs)
+                    if (p != IntPtr.Zero)
+                        Marshal.FreeHGlobal(p);
+                if (elementsMem != IntPtr.Zero)
+                    Marshal.FreeHGlobal(elementsMem);
+            }
+        }
+
+        // 预乘 alpha：src=ONE, dst=1-src.a，颜色在 CPU 端已经预乘。
+        var rtBlend = new Gfx.D3D11_RENDER_TARGET_BLEND_DESC
+        {
+            BlendEnable = 1,
+            SrcBlend = Gfx.D3D11_BLEND_ONE,
+            DestBlend = Gfx.D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp = Gfx.D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha = Gfx.D3D11_BLEND_ONE,
+            DestBlendAlpha = Gfx.D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha = Gfx.D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask = 0x0F,
+        };
+        var blend = new Gfx.D3D11_BLEND_DESC
+        {
+            AlphaToCoverageEnable = 0,
+            IndependentBlendEnable = 0,
+            Rt0 = rtBlend, Rt1 = rtBlend, Rt2 = rtBlend, Rt3 = rtBlend,
+            Rt4 = rtBlend, Rt5 = rtBlend, Rt6 = rtBlend, Rt7 = rtBlend,
+        };
+        var createBlend = Vtbl.Slot<Vtbl.DeviceCreateBlendState>(_d3dDevice, Gfx.SlotDeviceCreateBlendState);
+        hr = createBlend(_d3dDevice, ref blend, out _d3dBlendState);
+        Log.Hr("D3D11 CreateBlendState", hr);
+        if (hr < 0 || _d3dBlendState == IntPtr.Zero)
+            return FailD3DPipeline();
+
+        var raster = new Gfx.D3D11_RASTERIZER_DESC
+        {
+            FillMode = Gfx.D3D11_FILL_SOLID,
+            CullMode = Gfx.D3D11_CULL_NONE,
+            FrontCounterClockwise = 0,
+            DepthBias = 0,
+            DepthBiasClamp = 0f,
+            SlopeScaledDepthBias = 0f,
+            DepthClipEnable = 1,
+            ScissorEnable = 0,
+            MultisampleEnable = 0,
+            AntialiasedLineEnable = 0,
+        };
+        var createRaster = Vtbl.Slot<Vtbl.DeviceCreateRasterizerState>(_d3dDevice, Gfx.SlotDeviceCreateRasterizerState);
+        hr = createRaster(_d3dDevice, ref raster, out _d3dRasterState);
+        Log.Hr("D3D11 CreateRasterizerState", hr);
+        if (hr < 0 || _d3dRasterState == IntPtr.Zero)
+            return FailD3DPipeline();
+
+        _d3dPipelineState = 1;
+        Log.Write("纯 D3D11 渲染流水线就绪（胶囊 quad + 1px SDF 反锯齿）");
+        return true;
+    }
+
+    private bool FailD3DPipeline()
+    {
+        Log.Write("纯 D3D11 流水线创建失败 → 本次运行退回 D2D 渲染");
+        ReleaseD3DPipeline();
+        _d3dPipelineState = -1;      // 释放会把状态清 0，这里再钉成"失败"，避免每帧重试
+        return false;
+    }
+
+    private void ReleaseD3DPipeline()
+    {
+        Vtbl.Release(_d3dRtv);
+        Vtbl.Release(_d3dVtxShader);
+        Vtbl.Release(_d3dPxShader);
+        Vtbl.Release(_d3dInputLayout);
+        Vtbl.Release(_d3dBlendState);
+        Vtbl.Release(_d3dRasterState);
+        Vtbl.Release(_d3dVtxBuffer);
+        _d3dRtv = _d3dVtxShader = _d3dPxShader = _d3dInputLayout = IntPtr.Zero;
+        _d3dBlendState = _d3dRasterState = _d3dVtxBuffer = IntPtr.Zero;
+        _d3dVtxCapacity = 0;
+        _d3dPipelineState = 0;
+    }
+
+    private bool EnsureD3DVertexBuffer(int neededVertices)
+    {
+        if (_d3dVtxBuffer != IntPtr.Zero && _d3dVtxCapacity >= neededVertices)
+            return true;
+
+        Vtbl.Release(_d3dVtxBuffer);
+        _d3dVtxBuffer = IntPtr.Zero;
+        int capacity = Math.Max(Math.Max(neededVertices, _d3dVtxCapacity * 2), 4096);
+        var desc = new Gfx.D3D11_BUFFER_DESC
+        {
+            ByteWidth = capacity * D3D11StrokeShaders.VertexStride,
+            Usage = Gfx.D3D11_USAGE_DYNAMIC,
+            BindFlags = Gfx.D3D11_BIND_VERTEX_BUFFER,
+            CPUAccessFlags = Gfx.D3D11_CPU_ACCESS_WRITE,
+            MiscFlags = 0,
+            StructureByteStride = 0,
+        };
+        var create = Vtbl.Slot<Vtbl.DeviceCreateBuffer>(_d3dDevice, Gfx.SlotDeviceCreateBuffer);
+        int hr = create(_d3dDevice, ref desc, IntPtr.Zero, out _d3dVtxBuffer);
+        Log.Hr($"D3D11 CreateBuffer(顶点 {capacity})", hr);
+        if (hr < 0 || _d3dVtxBuffer == IntPtr.Zero)
+        {
+            _d3dVtxBuffer = IntPtr.Zero;
+            return false;
+        }
+        _d3dVtxCapacity = capacity;
+        return true;
+    }
+
+    /// <summary>用纯 D3D11 重画脏区；返回 false 表示流水线不可用，调用方退回 D2D。</summary>
+    private unsafe bool DrawD3D(RectI dirty)
+    {
+        if (!EnsureD3DPipeline())
+            return false;
+
+        var ctx = _d3dContext;
+        var clear = Vtbl.Slot<Vtbl.ContextClearRenderTargetView>(ctx, Gfx.SlotContextClearRenderTargetView);
+        var transparent = new D2D1_COLOR_F(0f, 0f, 0f, 0f);
+        clear(ctx, _d3dRtv, ref transparent);
+
+        int segments = CountD3DSegments(dirty);
+        if (segments == 0)
+            return true;
+        int needed = segments * 6;
+        if (!EnsureD3DVertexBuffer(needed))
+            return false;
+
+        var mapped = default(Gfx.D3D11_MAPPED_SUBRESOURCE);
+        var map = Vtbl.Slot<Vtbl.ContextMap>(ctx, Gfx.SlotContextMap);
+        int hr = map(ctx, _d3dVtxBuffer, 0, Gfx.D3D11_MAP_WRITE_DISCARD, 0, ref mapped);
+        if (hr < 0 || mapped.Data == IntPtr.Zero)
+        {
+            Log.Hr("D3D11 Map(顶点缓冲)", hr);
+            return false;
+        }
+
+        int written = 0;
+        float* dst = (float*)mapped.Data;
+        float canvasW = _width, canvasH = _height;
+
+        foreach (InkStroke st in _strokes)
+        {
+            if (st.Bounds.Intersects(dirty))
+                AppendD3DStroke(dst, ref written, needed, st.Points, st.LiveWidths, st.LiveFrom, dirty, canvasW, canvasH);
+        }
+        if (_predictActive && _predictPts.Count >= 2)
+            AppendD3DStroke(dst, ref written, needed, _predictPts, _predictWidths, 0, dirty, canvasW, canvasH);
+        foreach (InkStroke st in _previews.Values)
+        {
+            if (st.Bounds.Intersects(dirty))
+                AppendD3DStroke(dst, ref written, needed, st.Points, null, -1, dirty, canvasW, canvasH);
+        }
+
+        var unmap = Vtbl.Slot<Vtbl.ContextUnmap>(ctx, Gfx.SlotContextUnmap);
+        unmap(ctx, _d3dVtxBuffer, 0);
+
+        var viewport = new Gfx.D3D11_VIEWPORT
+        {
+            TopLeftX = 0f, TopLeftY = 0f, Width = canvasW, Height = canvasH, MinDepth = 0f, MaxDepth = 1f,
+        };
+        Vtbl.Slot<Vtbl.ContextRSSetViewports>(ctx, Gfx.SlotContextRSSetViewports)(ctx, 1, ref viewport);
+
+        IntPtr rtv = _d3dRtv;
+        Vtbl.Slot<Vtbl.ContextOMSetRenderTargets>(ctx, Gfx.SlotContextOMSetRenderTargets)(ctx, 1, ref rtv, IntPtr.Zero);
+        Vtbl.Slot<Vtbl.ContextOMSetBlendState>(ctx, Gfx.SlotContextOMSetBlendState)(ctx, _d3dBlendState, IntPtr.Zero, -1);
+        Vtbl.Slot<Vtbl.ContextRSSetState>(ctx, Gfx.SlotContextRSSetState)(ctx, _d3dRasterState);
+        Vtbl.Slot<Vtbl.ContextIAInputLayout>(ctx, Gfx.SlotContextIASetInputLayout)(ctx, _d3dInputLayout);
+        Vtbl.Slot<Vtbl.ContextIAPrimitiveTopology>(ctx, Gfx.SlotContextIASetPrimitiveTopology)(
+            ctx, Gfx.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        Vtbl.Slot<Vtbl.ContextShader>(ctx, Gfx.SlotContextVSSetShader)(ctx, _d3dVtxShader, IntPtr.Zero, 0);
+        Vtbl.Slot<Vtbl.ContextShader>(ctx, Gfx.SlotContextPSSetShader)(ctx, _d3dPxShader, IntPtr.Zero, 0);
+
+        IntPtr* buffers = stackalloc IntPtr[1];
+        buffers[0] = _d3dVtxBuffer;
+        int* strides = stackalloc int[1];
+        strides[0] = D3D11StrokeShaders.VertexStride;
+        int* offsets = stackalloc int[1];
+        offsets[0] = 0;
+        Vtbl.Slot<Vtbl.ContextIAVertexBuffers>(ctx, Gfx.SlotContextIASetVertexBuffers)(
+            ctx, 0, 1, (IntPtr)buffers, (IntPtr)strides, (IntPtr)offsets);
+
+        Vtbl.Slot<Vtbl.ContextDraw>(ctx, Gfx.SlotContextDraw)(ctx, written, 0);
+        return true;
+    }
+
+    private int CountD3DSegments(RectI region)
+    {
+        int count = 0;
+        foreach (InkStroke st in _strokes)
+        {
+            if (st.Bounds.Intersects(region))
+                count += CountD3DStroke(st.Points, st.LiveWidths, st.LiveFrom, region);
+        }
+        if (_predictActive && _predictPts.Count >= 2)
+            count += CountD3DStroke(_predictPts, _predictWidths, 0, region);
+        foreach (InkStroke st in _previews.Values)
+        {
+            if (st.Bounds.Intersects(region))
+                count += CountD3DStroke(st.Points, null, -1, region);
+        }
+        return count;
+    }
+
+    private static int CountD3DStroke(List<InkSample> pts, float[]? live, int liveFrom, RectI region)
+    {
+        int count = 0;
+        for (int i = 0; i + 1 < pts.Count; i++)
+        {
+            float wa = WidthAt(pts, live, liveFrom, i);
+            float wb = WidthAt(pts, live, liveFrom, i + 1);
+            if (wa <= 0.01f || wb <= 0.01f)
+                continue;
+            if (!D3DSegmentTouches(pts[i].X, pts[i].Y, pts[i + 1].X, pts[i + 1].Y, MathF.Max(wa, wb), region))
+                continue;
+            count++;
+        }
+        return count;
+    }
+
+    private static unsafe void AppendD3DStroke(float* dst, ref int vertexCount, int maxVertices,
+        List<InkSample> pts, float[]? live, int liveFrom, RectI region, float canvasW, float canvasH)
+    {
+        for (int i = 0; i + 1 < pts.Count; i++)
+        {
+            InkSample a = pts[i], b = pts[i + 1];
+            float wa = WidthAt(pts, live, liveFrom, i);
+            float wb = WidthAt(pts, live, liveFrom, i + 1);
+            if (wa <= 0.01f || wb <= 0.01f)
+                continue;
+            if (!D3DSegmentTouches(a.X, a.Y, b.X, b.Y, MathF.Max(wa, wb), region))
+                continue;
+            if (vertexCount + 6 > maxVertices)
+                return;
+
+            // 胶囊包围盒（两端各留 1px 给反锯齿）
+            float pad = MathF.Max(wa, wb) * 0.5f + 1f;
+            float l = MathF.Min(a.X, b.X) - pad, r = MathF.Max(a.X, b.X) + pad;
+            float t = MathF.Min(a.Y, b.Y) - pad, bo = MathF.Max(a.Y, b.Y) + pad;
+            float x0 = l * 2f / canvasW - 1f, x1 = r * 2f / canvasW - 1f;
+            float y0 = 1f - t * 2f / canvasH, y1 = 1f - bo * 2f / canvasH;
+
+            float alpha = a.A / 255f;
+            float cr = a.R / 255f * alpha, cg = a.G / 255f * alpha, cb = a.B / 255f * alpha;
+
+            float* v = dst + vertexCount * 12;
+            Emit(x0, y0); Emit(x1, y0); Emit(x1, y1);
+            Emit(x0, y0); Emit(x1, y1); Emit(x0, y1);
+            vertexCount += 6;
+
+            unsafe void Emit(float px, float py)
+            {
+                v[0] = px; v[1] = py;
+                v[2] = a.X; v[3] = a.Y;
+                v[4] = b.X; v[5] = b.Y;
+                v[6] = wa; v[7] = wb;
+                v[8] = cr; v[9] = cg; v[10] = cb; v[11] = alpha;
+                v += 12;
+            }
+        }
+    }
+
+    /// <summary>线段（含两端圆头）的包围盒是否与更新区相交。</summary>
+    private static bool D3DSegmentTouches(float ax, float ay, float bx, float by, float width, RectI region)
+    {
+        float pad = width * 0.5f + 1f;
+        float l = MathF.Min(ax, bx) - pad, r = MathF.Max(ax, bx) + pad;
+        float t = MathF.Min(ay, by) - pad, bo = MathF.Max(ay, by) + pad;
+        return l < region.R && region.L < r && t < region.B && region.T < bo;
     }
 
     // ================= 命令处理 =================
@@ -877,6 +1581,16 @@ internal sealed class DCompInkLayer : InkLayerBase
                 {
                     _width = Math.Max(1, rs.Width);
                     _height = Math.Max(1, rs.Height);
+                    if (_ulwMode)
+                    {
+                        // ULW 路径重建纹理/DIB；分层窗口本身保持不动。
+                        if (CreateUlwResources())
+                        {
+                            _dirty = new RectI(0, 0, _width, _height);
+                            _previewDirty = new RectI(0, 0, _width, _height);
+                        }
+                        break;
+                    }
                     if (CreateSurface())
                     {
                         var setContent = Vtbl.Slot<Vtbl.D1>(_visual, Gfx.SlotVisualSetContent);
@@ -1101,6 +1815,12 @@ internal sealed class DCompInkLayer : InkLayerBase
         // 屏幕上看到的是"写时满宽、抬手才收细"，形状对不上。
         UpdateLiveTaper();
 
+        if (_ulwMode)
+        {
+            PresentUlw();
+            return;
+        }
+
         if ((_dirty.IsEmpty && _previewDirty.IsEmpty) || _surface == IntPtr.Zero || _device is null)
             return;
 
@@ -1171,7 +1891,7 @@ internal sealed class DCompInkLayer : InkLayerBase
 
             try
             {
-                Draw(renderTarget, update, offset, previewsOnTop);
+                Draw(renderTarget, update, offset, drawBase: !previewsOnTop, drawPreviews: previewsOnTop);
             }
             catch (Exception ex)
             {
@@ -1258,14 +1978,16 @@ internal sealed class DCompInkLayer : InkLayerBase
     // ================= 绘制（全部交给 GPU） =================
 
     /// <summary>
-    /// 在 BeginDraw 换出的临时渲染目标上重画更新区。
+    /// 在渲染目标上重画更新区。
     ///
-    /// <para>两条关键语义（官方文档）：① 这块临时表面<b>不含上一次的内容</b>，必须自己清干净，
-    /// 否则会残留上一帧的像素；② 更新区在表面里的位置由 <paramref name="offset"/> 给出，
-    /// 它不一定等于更新区左上角，所以坐标要按 offset 平移过去。EndDraw 只把更新区回拷到表面，
-    /// 清到区外不会伤到已有墨迹。</para>
+    /// <para>DComp 路径传的是 BeginDraw 换出的临时渲染目标：① 它<b>不含上一次的内容</b>，必须自己清干净；
+    /// ② 更新区在表面里的位置由 <paramref name="offset"/> 给出，不一定等于更新区左上角，
+    /// 所以坐标要按 offset 平移。EndDraw 只把更新区回拷到表面，清到区外不会伤到已有墨迹。</para>
+    ///
+    /// <para>ULW 路径传的是整张离屏纹理的渲染目标，offset 固定为脏区左上角（等价于恒等变换），
+    /// 画完按同一块矩形读回。</para>
     /// </summary>
-    private void Draw(IntPtr renderTarget, RectI update, POINT offset, bool previewsOnTop)
+    private void Draw(IntPtr renderTarget, RectI update, POINT offset, bool drawBase, bool drawPreviews)
     {
         var clear = Vtbl.Slot<Vtbl.Clear>(renderTarget, Gfx.Rt.Clear);
         var transparent = new D2D1_COLOR_F(0f, 0f, 0f, 0f);
@@ -1299,8 +2021,8 @@ internal sealed class DCompInkLayer : InkLayerBase
         var brushes = new Dictionary<uint, IntPtr>();
         try
         {
-            // 墨迹层：正式笔画 + 预测。几何预览在独立图层，不在这里重画。
-            if (!previewsOnTop)
+            // 正式笔画 + 预测：DComp 的墨迹层只画这一半，几何预览在独立图层。
+            if (drawBase)
             {
                 foreach (InkStroke st in _strokes)
                 {
@@ -1308,20 +2030,10 @@ internal sealed class DCompInkLayer : InkLayerBase
                         DrawStroke(renderTarget, st, update, brushes, _strokeStyle, st.PendingErase);
                 }
             }
-            else
-            {
-                // 预览层：和正式笔画走同一条绘制路径，笔刷/宽度/抗锯齿完全一致，
-                // 所以抬手后从预览换成正式笔画时视觉上不会跳。
-                foreach (InkStroke st in _previews.Values)
-                {
-                    if (st.Bounds.Intersects(update))
-                        DrawStroke(renderTarget, st, update, brushes, _strokeStyle, false);
-                }
-            }
 
             // 预测笔尖画在所有真实笔迹之后（它就是最前面那一小段）。
             // 逐段画折线：BuildPrediction 给的是沿圆弧的若干点，单条直线表达不了曲率。
-            if (!previewsOnTop && _predictActive && _predictPts.Count >= 2)
+            if (drawBase && _predictActive && _predictPts.Count >= 2)
             {
                 // 预测段和真实笔迹一样可能是半透明笔色：整段进图层后统一合成，接缝才不会叠深。
                 InkSample predictStyle = _predictPts[0];
@@ -1358,6 +2070,18 @@ internal sealed class DCompInkLayer : InkLayerBase
                 {
                     if (predictLayered)
                         PopOpacityLayer(renderTarget);
+                }
+            }
+
+            // 几何预览：和正式笔画走同一条绘制路径，笔刷/宽度/抗锯齿完全一致，
+            // 所以抬手后从预览换成正式笔画时视觉上不会跳。
+            // 只有 ULW 路径会把它和正式笔画画在同一张纹理里（预览盖在最上面）。
+            if (drawPreviews)
+            {
+                foreach (InkStroke st in _previews.Values)
+                {
+                    if (st.Bounds.Intersects(update))
+                        DrawStroke(renderTarget, st, update, brushes, _strokeStyle, false);
                 }
             }
         }
@@ -1947,6 +2671,7 @@ internal sealed class DCompInkLayer : InkLayerBase
 
     private void ReleaseAll()
     {
+        ReleaseUlwResources();
         Vtbl.Release(_previewSurface);
         Vtbl.Release(_previewVisual);
         Vtbl.Release(_surface);
@@ -1965,6 +2690,10 @@ internal sealed class DCompInkLayer : InkLayerBase
             Vtbl.Release(_device.Ptr);
             _device = null;
         }
+        Vtbl.Release(_d2dFactory);
+        _d2dFactory = IntPtr.Zero;
+        Vtbl.Release(_d3dContext);
+        _d3dContext = IntPtr.Zero;
         Vtbl.Release(_d3dDevice);
         _d3dDevice = IntPtr.Zero;
     }

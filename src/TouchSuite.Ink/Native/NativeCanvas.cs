@@ -129,6 +129,9 @@ internal static class NativeCanvas
     private static extern IntPtr tsink_layer_create_gdi(IntPtr hwnd, int x, int y, int width, int height);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr tsink_layer_create_d2d_ulw(IntPtr hwnd, int x, int y, int width, int height);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_layer_begin(IntPtr layer, int id, float x, float y, float width,
         int r, int g, int b, int a, long ticks, int predict);
 
@@ -253,6 +256,10 @@ internal static class NativeCanvas
 
     internal static IntPtr LayerCreateGdi(IntPtr hwnd, int x, int y, int width, int height)
         => Available ? tsink_layer_create_gdi(hwnd, x, y, width, height) : IntPtr.Zero;
+
+    /// <summary>无 DComp 的 GPU 路径（D2D 纹理渲染 + ULW 脏区提交）。</summary>
+    internal static IntPtr LayerCreateD2DUlw(IntPtr hwnd, int x, int y, int width, int height)
+        => Available ? tsink_layer_create_d2d_ulw(hwnd, x, y, width, height) : IntPtr.Zero;
 
     internal static void LayerBegin(IntPtr layer, int id, InkSample s, bool predict)
         => tsink_layer_begin(layer, id, s.X, s.Y, s.Width, s.R, s.G, s.B, s.A, s.Ticks, predict ? 1 : 0);
@@ -428,18 +435,22 @@ internal sealed class NativeLayer : IInkLayer
     private readonly IntPtr _hwnd;
     private readonly int _x, _y, _width, _height;
     private readonly bool _gdi;
+    private readonly bool _d2dUlw;
     private IntPtr _layer;
 
     public string BackendName { get; private set; } = "AOT 画布（未初始化）";
     public string LastError { get; private set; } = "";
 
-    /// <summary>这个层是不是 DComp 后端（false = ULW/GDI 回退）。</summary>
-    public bool IsDComp => !_gdi;
+    /// <summary>这个层是不是 DComp 后端（false = ULW 回退）。</summary>
+    public bool IsDComp => !_gdi && !_d2dUlw;
 
-    /// <summary>DComp 层是否跑在硬件 D3D11 上（false = WARP 软件光栅或 GDI 回退）。</summary>
+    /// <summary>无 DComp 时的 GPU 路径（D2D 渲染 + ULW 脏区提交）。</summary>
+    public bool IsD2DUlw => _d2dUlw;
+
+    /// <summary>是不是 GPU 层（DComp / D2D+ULW 都算；GDI 回退不算）。</summary>
     public bool IsHardwareGpu { get; private set; }
 
-    public NativeLayer(IntPtr hwnd, int x, int y, int width, int height, bool gdi)
+    public NativeLayer(IntPtr hwnd, int x, int y, int width, int height, bool gdi, bool d2dUlw = false)
     {
         _hwnd = hwnd;
         _x = x;
@@ -447,23 +458,29 @@ internal sealed class NativeLayer : IInkLayer
         _width = width;
         _height = height;
         _gdi = gdi;
+        _d2dUlw = d2dUlw;
     }
 
     public bool Initialize()
     {
-        _layer = _gdi
-            ? NativeCanvas.LayerCreateGdi(_hwnd, _x, _y, _width, _height)
-            : NativeCanvas.LayerCreateDComp(_hwnd, _x, _y, _width, _height);
+        _layer = _d2dUlw
+            ? NativeCanvas.LayerCreateD2DUlw(_hwnd, _x, _y, _width, _height)
+            : _gdi
+                ? NativeCanvas.LayerCreateGdi(_hwnd, _x, _y, _width, _height)
+                : NativeCanvas.LayerCreateDComp(_hwnd, _x, _y, _width, _height);
 
         if (_layer == IntPtr.Zero)
         {
             string detail = NativeCanvas.LastError();
-            LastError = (_gdi ? "AOT ULW 回退层初始化失败" : "AOT DComp 层初始化失败")
+            string which = _d2dUlw ? "AOT D2D+ULW 层" : _gdi ? "AOT ULW 回退层" : "AOT DComp 层";
+            LastError = which + "初始化失败"
                 + (string.IsNullOrEmpty(detail) ? "" : $"：{detail}");
             return false;
         }
 
-        BackendName = _gdi ? "AOT · ULW + GDI+ 回退层" : "AOT · DirectComposition + D2D";
+        BackendName = _d2dUlw ? "AOT · D2D + ULW（无 DComp 的 GPU 路径）"
+            : _gdi ? "AOT · ULW + GDI+ 回退层"
+            : "AOT · DirectComposition + D2D";
         IsHardwareGpu = !_gdi && NativeCanvas.LayerHardwareGpu(_layer);
         return true;
     }

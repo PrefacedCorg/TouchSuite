@@ -79,6 +79,9 @@ public partial class MainWindow : Window, IMouseHost
     /// <summary>原生鼠标路由用过的 pointerId（0=首只鼠标，之后是 -1、-2……）。用来和触摸 id 区分。</summary>
     private readonly HashSet<int> _mousePointers = new();
     private readonly Dictionary<int, FrameworkElement> _mouseCursors = new();
+
+    /// <summary>当前是否"隐藏系统指针 + 每只鼠标一个软件光标"（多鼠标模式）。单鼠标时用真实系统指针。</summary>
+    private bool _softwareCursors;
     private readonly Dictionary<int, FrameworkElement> _toolbarItems = new();
     private bool _cursorPinned;
 
@@ -248,6 +251,10 @@ public partial class MainWindow : Window, IMouseHost
         _vm.StrokeWidth = InkSettings.Width;
         WidthSlider.Value = _vm.StrokeWidth;
         _eraserAreaSize = InkSettings.EraserAreaSize;
+
+        // 启动时设备数还是 0：默认单鼠标系统指针模式，等第二只鼠标真的上报再切软件光标。
+        _softwareCursors = InkSettings.MultiMouse && RawMouseInput.DeviceCount >= 2;
+        RawMouseInput.UseSystemPointerPosition = !_softwareCursors;
         Loaded += OnLoaded;
         Closed += OnClosed;
     }
@@ -301,8 +308,8 @@ public partial class MainWindow : Window, IMouseHost
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
-        // 后端选择顺序与 Inkeys 一致：DComp（GPU 合成）→ ULW（分层窗口 + GDI+）。
-        // 两种后端都是独立的纯 Win32 窗口，WPF 窗口只负责工具栏。
+        // 后端选择顺序：DComp（GPU 合成）→ D2D + ULW（无 DComp 的 GPU 路径）→ GDI+（CPU 回退）。
+        // 三种后端都是独立的纯 Win32 窗口，WPF 窗口只负责工具栏。
         _inkWindow = CreateSurface(layered: false);
 
         IInkLayer? dcomp = null;
@@ -344,17 +351,32 @@ public partial class MainWindow : Window, IMouseHost
             _inkWindow = CreateSurface(layered: true);
             if (_inkWindow.Handle != IntPtr.Zero)
             {
-                IInkLayer? gdi = CreateLayer(_inkWindow, gdi: true);
-                Log.Write($"准备初始化 ULW 回退层（原因：{reason}）……");
-                if (gdi.Initialize())
+                // 先试 GPU 的 D2D + ULW：和 DComp 后端共用同一套绘制代码，
+                // 平滑/笔锋/预测/半透明合成都一样，只是提交换成脏区读回 + ULW。
+                IInkLayer? ulwGpu = CreateLayerUlwGpu(_inkWindow);
+                Log.Write($"准备初始化 D2D+ULW 回退层（原因：{reason}）……");
+                if (ulwGpu.Initialize())
                 {
-                    _layer = gdi;
-                    Log.Write($"墨迹层后端 = {gdi.BackendName}");
+                    _layer = ulwGpu;
+                    Log.Write($"墨迹层后端 = {ulwGpu.BackendName}");
                 }
                 else
                 {
-                    Log.Write($"ULW 回退层初始化失败：{gdi.LastError}");
-                    gdi.Dispose();
+                    Log.Write($"D2D+ULW 回退层初始化失败：{ulwGpu.LastError} → 再退 GDI+");
+                    ulwGpu.Dispose();
+
+                    IInkLayer? gdi = CreateLayer(_inkWindow, gdi: true);
+                    Log.Write("准备初始化 GDI+ 回退层……");
+                    if (gdi.Initialize())
+                    {
+                        _layer = gdi;
+                        Log.Write($"墨迹层后端 = {gdi.BackendName}");
+                    }
+                    else
+                    {
+                        Log.Write($"GDI+ 回退层初始化失败：{gdi.LastError}");
+                        gdi.Dispose();
+                    }
                 }
             }
             else
@@ -379,6 +401,8 @@ public partial class MainWindow : Window, IMouseHost
             _inkWindow.SetMouseHost(this);
             PublishToolbarHits();
             RegisterRawInput(_inkWindow.Handle);
+            Log.Write($"[多鼠标] 初始模式={(_softwareCursors ? "软件光标" : "系统指针")} "
+                    + $"设备={RawMouseInput.DeviceCount} 开关={(InkSettings.MultiMouse ? "开" : "关")}");
         }
 
         if (App.SelfTest)
@@ -403,11 +427,20 @@ public partial class MainWindow : Window, IMouseHost
         return new DCompInkLayer(surface.Handle, x, y, w, h);
     }
 
+    /// <summary>无 DComp 时的 GPU 路径：D2D 渲染到纹理 + ULW 脏区提交。</summary>
+    private static IInkLayer CreateLayerUlwGpu(IInkSurface surface)
+    {
+        int x = surface.X, y = surface.Y, w = surface.Width, h = surface.Height;
+        if (NativeCanvas.Available)
+            return new NativeLayer(surface.Handle, x, y, w, h, gdi: false, d2dUlw: true);
+        return new DCompInkLayer(surface.Handle, x, y, w, h, ulwMode: true);
+    }
+
     /// <summary>当前墨迹层是不是 DComp 后端（原生 P/Invoke 版与宿主托管版都算）。</summary>
     private bool IsDCompLayer => _layer switch
     {
         NativeLayer layer => layer.IsDComp,
-        DCompInkLayer => true,
+        DCompInkLayer layer => !layer.IsUlwGpu,
         _ => false,
     };
 
@@ -610,6 +643,9 @@ public partial class MainWindow : Window, IMouseHost
     /// <summary>软件光标：每只物理鼠标一个系统箭头位图，位置按热点对齐。</summary>
     private void UpdateMouseCursor(int id, Point screen)
     {
+        if (!_softwareCursors)
+            return;   // 单鼠标/关闭多鼠标：显示真实系统指针，不画软件箭头
+
         FrameworkElement? cursor = _mouseCursors.GetValueOrDefault(id);
         if (cursor is null)
         {
@@ -622,6 +658,70 @@ public partial class MainWindow : Window, IMouseHost
         Point local = PointFromScreen(screen);
         Canvas.SetLeft(cursor, local.X - CursorImage.Arrow.HotspotX / scale);
         Canvas.SetTop(cursor, local.Y - CursorImage.Arrow.HotspotY / scale);
+    }
+
+    /// <summary>
+    /// 多鼠标支持根据"实际见过的鼠标数量"动态开关：
+    /// 关闭多鼠标支持 → 永远用系统指针；开启但只见过 1 只 → 也用系统指针；
+    /// 见过 ≥2 只 → 隐藏系统指针，每只鼠标各画一个软件光标。
+    /// </summary>
+    private void UpdateMouseMode()
+    {
+        bool want = InkSettings.MultiMouse && RawMouseInput.DeviceCount >= 2;
+        if (want == _softwareCursors)
+            return;
+
+        _softwareCursors = want;
+        // 两种模式的坐标基准不同（真实系统指针 vs 裸计数累计），切换时把手上的鼠标笔画作废，避免跳笔。
+        CancelMouseStrokes();
+
+        if (want)
+        {
+            RawMouseInput.UseSystemPointerPosition = false;
+            RawMouseInput.ReseedPositionsFromSystem();
+            Log.Write($"[多鼠标] 软件光标模式（已见设备 {RawMouseInput.DeviceCount} 只）");
+            if (_vm.Annotating)
+                PinSystemCursor();
+            foreach ((int id, int px, int py) in RawMouseInput.SnapshotPositions())
+                UpdateMouseCursor(id, new Point(px, py));
+        }
+        else
+        {
+            RawMouseInput.UseSystemPointerPosition = true;
+            ClearMouseCursors();
+            UnpinSystemCursor();   // 真实指针重新可见
+            Log.Write($"[多鼠标] 系统指针模式（开关={(InkSettings.MultiMouse ? "开" : "关")}，"
+                    + $"已见设备 {RawMouseInput.DeviceCount} 只）");
+        }
+
+        UpdateStatus();
+    }
+
+    /// <summary>模式切换时取消所有鼠标正在写的笔画和几何预览。</summary>
+    private void CancelMouseStrokes()
+    {
+        foreach (int id in _mousePointers)
+        {
+            if (_strokeOfPointer.Remove(id, out int stroke) && stroke > 0)
+                _layer?.Cancel(stroke);
+            if (_shapeAnchors.Remove(id))
+            {
+                _layer?.ShapePreviewCancel(id);
+                _shapePreviewIds.Remove(id);
+            }
+            _lastPointOf.Remove(id);
+        }
+        _mouseDown.Clear();
+        RawMouseInput.ResetButtons();
+        StopRawMouseWatch();
+    }
+
+    /// <summary>收掉所有软件光标（切回系统指针时用）。</summary>
+    private void ClearMouseCursors()
+    {
+        foreach (FrameworkElement cursor in _mouseCursors.Values)
+            CursorLayer.Children.Remove(cursor);
+        _mouseCursors.Clear();
     }
 
     /// <summary>指针方案变了：把已经建好的软件光标全部换成新位图。</summary>
@@ -681,7 +781,8 @@ public partial class MainWindow : Window, IMouseHost
     public void MouseCursor(int pointerId, float x, float y, bool down, bool visible)
     {
         _mousePointers.Add(pointerId);
-        if (visible)
+        UpdateMouseMode();   // 第二只鼠标首次上报会在这一帧切到软件光标模式
+        if (_softwareCursors && visible)
             UpdateMouseCursor(pointerId, new Point(x, y));
     }
 
@@ -691,6 +792,16 @@ public partial class MainWindow : Window, IMouseHost
     bool IMouseHost.Annotating => _vm.Annotating;
 
     bool IMouseHost.SystemCursorActive => _systemCursor || _settingsOpen;
+
+    /// <summary>单鼠标/关闭多鼠标支持：鼠标就是真实系统指针，工具栏点击交给 WPF。</summary>
+    bool IMouseHost.SystemPointerMode => !_softwareCursors;
+
+    /// <summary>菜单/弹层/设置对话框开着：鼠标事件是在操作 UI，不能落笔。</summary>
+    bool IMouseHost.MouseInputSuppressed =>
+        _shapeMenu is { IsOpen: true } || PenMenu is { IsOpen: true }
+        || _openCombo?.IsDropDownOpen == true
+        || CmbEraserMode?.IsDropDownOpen == true || CmbTwoFinger?.IsDropDownOpen == true
+        || _settingsOpen;
 
     /// <summary>
     /// 普通按钮直接执行点击；滑块/下拉框把系统光标交还给 WPF，拖动与弹层选择走系统鼠标原生逻辑。
@@ -877,6 +988,12 @@ public partial class MainWindow : Window, IMouseHost
     {
         if (_systemCursor)
             return;   // 交还给 WPF 期间不能把指针藏起来
+        if (!_softwareCursors)
+        {
+            // 单鼠标/关闭多鼠标支持：系统指针就是唯一指针，保持可见、不裁剪、不画软件光标。
+            UnpinSystemCursor();
+            return;
+        }
         // 每次钉住都顺手确认一次全局隐藏，防止别的地方把指针又露出来。
         HideSystemCursor();
         if (_cursorPinned)
@@ -2709,6 +2826,7 @@ public partial class MainWindow : Window, IMouseHost
         _eraserAreaSize = InkSettings.EraserAreaSize;
         // AOT 核心有自己的一份 InkSettings 静态状态，必须显式让它重读文件。
         NativeCanvas.ReloadSettings();
+        UpdateMouseMode();   // 多鼠标开关可能变了：立即在系统指针/软件光标之间切换
         UpdateStatus();
     }
 
@@ -2799,16 +2917,34 @@ public partial class MainWindow : Window, IMouseHost
 
         string backend = _layer?.BackendName ?? "尚未初始化";
 
+        // 实验渲染开关只对 ULW 回退层生效；DComp 后端始终是 D2D。调试浮层里把这条说清楚。
+        bool ulwGpuLayer = _layer is NativeLayer { IsD2DUlw: true } or DCompInkLayer { IsUlwGpu: true };
+        if (InkSettings.D3DRender)
+        {
+            if (ulwGpuLayer)
+                backend += " · 纯 D3D11 渲染";
+            else if (IsDCompLayer)
+                backend += " · 纯 D3D11 设置未生效（DComp 只能用 D2D）";
+        }
+
         string dcomp = IsDCompLayer
             ? "DComp：启用成功"
             : "DComp：未启用" + (string.IsNullOrEmpty(_backendReason) ? "" : $"（{_backendReason}）");
 
         string gpu = _layer switch
         {
+            NativeLayer { IsD2DUlw: true, IsHardwareGpu: true } =>
+                InkSettings.D3DRender ? "GPU：是（纯 D3D11 渲染 + ULW 脏区提交）" : "GPU：是（D2D 渲染 + ULW 脏区提交）",
+            NativeLayer { IsD2DUlw: true } =>
+                InkSettings.D3DRender ? "GPU：否（D3D11/WARP 软件光栅 + ULW）" : "GPU：否（D2D/WARP 软件光栅 + ULW）",
             NativeLayer { IsDComp: false } => "GPU：否（GDI+ CPU 软件绘制）",
             NativeLayer { IsHardwareGpu: true } => "GPU：是（纯 GPU：硬件 D3D11 + D2D）",
             NativeLayer => "GPU：否（WARP 软件光栅）",
             GdiInkLayer => "GPU：否（GDI+ CPU 软件绘制）",
+            DCompInkLayer { IsUlwGpu: true, IsHardwareGpu: true } =>
+                InkSettings.D3DRender ? "GPU：是（纯 D3D11 渲染 + ULW 脏区提交）" : "GPU：是（D2D 渲染 + ULW 脏区提交）",
+            DCompInkLayer { IsUlwGpu: true } =>
+                InkSettings.D3DRender ? "GPU：否（D3D11/WARP 软件光栅 + ULW）" : "GPU：否（D2D/WARP 软件光栅 + ULW）",
             DCompInkLayer { IsHardwareGpu: true } => "GPU：是（纯 GPU：硬件 D3D11 + D2D）",
             DCompInkLayer => "GPU：否（WARP 软件光栅）",
             _ => "GPU：—",
@@ -2817,7 +2953,10 @@ public partial class MainWindow : Window, IMouseHost
         string touch = _touchRawOk
             ? $"触摸 RawInput：已启用（HID 设备 {_touchDeviceCount}）"
             : "触摸 RawInput：未启用";
-        string mouse = _mouseRawOk ? "鼠标 RawInput：已启用（RAWMOUSE）" : "鼠标 RawInput：未启用";
+        string mouseMode = InkSettings.MultiMouse
+            ? (_softwareCursors ? $"多鼠标·软件光标（{RawMouseInput.DeviceCount} 只）" : "单鼠标·系统指针")
+            : "系统指针（多鼠标支持已关）";
+        string mouse = _mouseRawOk ? $"鼠标 RawInput：已启用（RAWMOUSE · {mouseMode}）" : "鼠标 RawInput：未启用";
 
         string hint = _vm.Annotating ? "批注模式（可落笔）" : "鼠标模式（点击穿透）";
         string gestures = $"手掌擦={(_vm.PalmEraseEnabled ? "开" : "关")} 双指={TwoFingerName(_vm.TwoFingerMode)}";

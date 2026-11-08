@@ -28,6 +28,7 @@ internal static class Gfx
         0xB100, // 11_1
         0xB000, // 11_0
         0xA100, // 10_1
+        0xA000, // 10_0：Win7 上只有 FL10.0 显卡的机器也能拿到 D3D11 设备（D2D 也支持 FL10.0）
     };
 
     [DllImport("d3d11.dll", ExactSpelling = true)]
@@ -113,6 +114,150 @@ internal static class Gfx
         Opacity = opacity,
         LayerOptions = 0,
     };
+
+    // ================= D3D11 纹理（无 DComp 的 ULW GPU 路径用） =================
+
+    public const int D3D11_USAGE_DEFAULT = 0;
+    public const int D3D11_USAGE_STAGING = 3;
+    public const int D3D11_BIND_RENDER_TARGET = 0x20;
+    public const int D3D11_CPU_ACCESS_READ = 0x20000;
+    public const int D3D11_MAP_READ = 1;
+
+    /// <summary>D3D11_TEXTURE2D_DESC（d3d11.h 原样，全部 4 字节字段）。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_TEXTURE2D_DESC
+    {
+        public int Width, Height;
+        public int MipLevels, ArraySize;
+        public int Format;
+        public int SampleCount, SampleQuality;
+        public int Usage;
+        public int BindFlags, CPUAccessFlags, MiscFlags;
+    }
+
+    /// <summary>D3D11_BOX：CopySubresourceRegion 的源区域。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_BOX
+    {
+        public int Left, Top, Front, Right, Bottom, Back;
+    }
+
+    /// <summary>D3D11_MAPPED_SUBRESOURCE：Map 返回的行间距与首地址。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_MAPPED_SUBRESOURCE
+    {
+        public IntPtr Data;
+        public int RowPitch;
+        public int DepthPitch;
+    }
+
+    /// <summary>
+    /// D2D1_RENDER_TARGET_PROPERTIES（d2d1.h 原样）。像素格式拆成 Format + AlphaMode 两个字段，
+    /// 和 C 里的嵌套结构布局一致，免得再定义一个 D2D1_PIXEL_FORMAT。
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D2D1_RENDER_TARGET_PROPERTIES
+    {
+        public int Type;        // 0 = DEFAULT
+        public int Format;      // DXGI_FORMAT
+        public int AlphaMode;   // 1 = PREMULTIPLIED
+        public float DpiX, DpiY;
+        public int Usage;       // 0 = NONE
+        public int MinLevel;    // 0 = DEFAULT
+    }
+
+    public static readonly Guid IID_IDXGISurface = new("cafcb56c-6ac3-4889-bf47-9e23bbd260ec");
+
+    // ================= 纯 D3D11 绘制流水线（实验渲染） =================
+
+    public const int D3D11_USAGE_DYNAMIC = 2;
+    public const int D3D11_BIND_VERTEX_BUFFER = 0x8;
+    public const int D3D11_CPU_ACCESS_WRITE = 0x10000;
+    public const int D3D11_MAP_WRITE_DISCARD = 4;
+    public const int D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4;
+    public const int D3D11_BLEND_ONE = 2;
+    public const int D3D11_BLEND_INV_SRC_ALPHA = 6;
+    public const int D3D11_BLEND_OP_ADD = 1;
+    public const int D3D11_FILL_SOLID = 3;
+    public const int D3D11_CULL_NONE = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_BUFFER_DESC
+    {
+        public int ByteWidth;
+        public int Usage;
+        public int BindFlags;
+        public int CPUAccessFlags;
+        public int MiscFlags;
+        public int StructureByteStride;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_INPUT_ELEMENT_DESC
+    {
+        public IntPtr SemanticName;
+        public int SemanticIndex;
+        public int Format;
+        public int InputSlot;
+        public int AlignedByteOffset;
+        public int InputSlotClass;      // 0 = PER_VERTEX_DATA
+        public int InstanceDataStepRate;
+    }
+
+    /// <summary>D3D11_RENDER_TARGET_BLEND_DESC（C 里是 28 字节 + 1 字节掩码，按 4 字节对齐）。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_RENDER_TARGET_BLEND_DESC
+    {
+        public int BlendEnable;
+        public int SrcBlend;
+        public int DestBlend;
+        public int BlendOp;
+        public int SrcBlendAlpha;
+        public int DestBlendAlpha;
+        public int BlendOpAlpha;
+        public byte RenderTargetWriteMask;
+    }
+
+    /// <summary>D3D11_BLEND_DESC：8 个渲染目标槽位，这里只用第 0 个。</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_BLEND_DESC
+    {
+        public int AlphaToCoverageEnable;
+        public int IndependentBlendEnable;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt0;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt1;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt2;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt3;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt4;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt5;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt6;
+        public D3D11_RENDER_TARGET_BLEND_DESC Rt7;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_RASTERIZER_DESC
+    {
+        public int FillMode;
+        public int CullMode;
+        public int FrontCounterClockwise;
+        public int DepthBias;
+        public float DepthBiasClamp;
+        public float SlopeScaledDepthBias;
+        public int DepthClipEnable;
+        public int ScissorEnable;
+        public int MultisampleEnable;
+        public int AntialiasedLineEnable;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_VIEWPORT
+    {
+        public float TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth;
+    }
+
+    /// <summary>DXGI_FORMAT：R32G32_FLOAT=16、R32G32B32A32_FLOAT=2（取自 dxgiformat.h）。</summary>
+    public const int DXGI_FORMAT_R32G32_FLOAT = 16;
+    public const int DXGI_FORMAT_R32G32B32A32_FLOAT = 2;
 
     // ================= D2D1 IID（取自 d2d1.h / d2d1_1.h 原文）=================
 
@@ -287,4 +432,41 @@ internal static class Gfx
     public const int SlotVisualAddVisual = 16;
     public const int SlotSurfaceBeginDraw = 3;
     public const int SlotSurfaceEndDraw = 4;
+
+    // ================= D3D11 / D2D 槽位（均已用真实设备实测过） =================
+
+    /// <summary>ID3D11Device::CreateTexture2D。设备接口的 vtable 前三个是 IUnknown，CreateBuffer=3、CreateTexture1D=4、CreateTexture2D=5。</summary>
+    public const int SlotDeviceCreateTexture2D = 5;
+
+    /// <summary>ID3D11DeviceContext::CopySubresourceRegion（返回 void）。Map=14、Unmap=15。</summary>
+    public const int SlotContextCopySubresourceRegion = 46;
+    public const int SlotContextMap = 14;
+    public const int SlotContextUnmap = 15;
+
+    /// <summary>ID2D1Factory::CreateDxgiSurfaceRenderTarget（CreateStrokeStyle=11 之后的第五个）。</summary>
+    public const int SlotFactoryCreateDxgiSurfaceRenderTarget = 15;
+
+    // ---- 纯 D3D11 绘制（设备/上下文槽位，同样实测核对过）----
+
+    /// <summary>设备：CreateBuffer=3，之后按声明顺序；CreateRenderTargetView=9、CreateInputLayout=11、CreateVertexShader=12、CreatePixelShader=15、CreateBlendState=20、CreateRasterizerState=22。</summary>
+    public const int SlotDeviceCreateBuffer = 3;
+    public const int SlotDeviceCreateRenderTargetView = 9;
+    public const int SlotDeviceCreateInputLayout = 11;
+    public const int SlotDeviceCreateVertexShader = 12;
+    public const int SlotDeviceCreatePixelShader = 15;
+    public const int SlotDeviceCreateBlendState = 20;
+    public const int SlotDeviceCreateRasterizerState = 22;
+
+    /// <summary>上下文：Draw=13、PSSetShader=9、VSSetShader=11、IASetInputLayout=17、IASetVertexBuffers=18、IASetPrimitiveTopology=24、OMSetRenderTargets=33、OMSetBlendState=35、RSSetState=43、RSSetViewports=44、ClearRenderTargetView=50。</summary>
+    public const int SlotContextDraw = 13;
+    public const int SlotContextPSSetShader = 9;
+    public const int SlotContextVSSetShader = 11;
+    public const int SlotContextIASetInputLayout = 17;
+    public const int SlotContextIASetVertexBuffers = 18;
+    public const int SlotContextIASetPrimitiveTopology = 24;
+    public const int SlotContextOMSetRenderTargets = 33;
+    public const int SlotContextOMSetBlendState = 35;
+    public const int SlotContextRSSetState = 43;
+    public const int SlotContextRSSetViewports = 44;
+    public const int SlotContextClearRenderTargetView = 50;
 }

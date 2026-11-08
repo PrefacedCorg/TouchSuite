@@ -72,6 +72,78 @@ internal static class Vtbl
     /// <summary>ID2D1Factory1::CreateDevice（返回 HRESULT）。</summary>
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int FactoryCreateDevice(IntPtr self, IntPtr dxgiDevice, out IntPtr d2dDevice);
 
+    /// <summary>ID2D1Factory::CreateDxgiSurfaceRenderTarget：把 D3D11 纹理包成 D2D 渲染目标（CPU 不参与的 GPU 绘制）。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int FactoryCreateDxgiSurfaceRenderTarget(IntPtr self, IntPtr dxgiSurface,
+        ref Gfx.D2D1_RENDER_TARGET_PROPERTIES props, out IntPtr renderTarget);
+
+    /// <summary>ID3D11Device::CreateTexture2D。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int DeviceCreateTexture2D(IntPtr self, ref Gfx.D3D11_TEXTURE2D_DESC desc,
+        IntPtr initialData, out IntPtr texture);
+
+    /// <summary>ID3D11DeviceContext::CopySubresourceRegion（返回 void）。srcBox 必须非空。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void ContextCopySubresourceRegion(IntPtr self, IntPtr dstResource, int dstSubresource,
+        int dstX, int dstY, int dstZ, IntPtr srcResource, int srcSubresource, ref Gfx.D3D11_BOX srcBox);
+
+    /// <summary>ID3D11DeviceContext::Map（返回 HRESULT）。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int ContextMap(IntPtr self, IntPtr resource, int subresource, int mapType,
+        int mapFlags, ref Gfx.D3D11_MAPPED_SUBRESOURCE mapped);
+
+    /// <summary>ID3D11DeviceContext::Unmap（返回 void）。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextUnmap(IntPtr self, IntPtr resource, int subresource);
+
+    /// <summary>ID2D1RenderTarget::EndDraw（两个 tag 都可空）。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int RtEndDraw(IntPtr self, IntPtr tag1, IntPtr tag2);
+
+    // ---- 纯 D3D11 实验渲染用 ----
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int DeviceCreateBuffer(IntPtr self, ref Gfx.D3D11_BUFFER_DESC desc,
+        IntPtr initialData, out IntPtr buffer);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int DeviceCreateRenderTargetView(IntPtr self, IntPtr resource, IntPtr desc, out IntPtr rtv);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int DeviceCreateInputLayout(IntPtr self, IntPtr elements, int count,
+        IntPtr shaderByteCode, IntPtr byteCodeLength, out IntPtr layout);
+
+    /// <summary>CreateVertexShader / CreatePixelShader（签名相同）。长度是 SIZE_T，按 IntPtr 传。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int DeviceCreateShader(IntPtr self, IntPtr byteCode, IntPtr byteCodeLength,
+        IntPtr classLinkage, out IntPtr shader);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int DeviceCreateBlendState(IntPtr self, ref Gfx.D3D11_BLEND_DESC desc, out IntPtr state);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int DeviceCreateRasterizerState(IntPtr self, ref Gfx.D3D11_RASTERIZER_DESC desc, out IntPtr state);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextIAInputLayout(IntPtr self, IntPtr layout);
+
+    /// <summary>IASetVertexBuffers：buffers / strides / offsets 都是数组指针。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void ContextIAVertexBuffers(IntPtr self, int startSlot, int numBuffers,
+        IntPtr buffers, IntPtr strides, IntPtr offsets);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextIAPrimitiveTopology(IntPtr self, int topology);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextShader(IntPtr self, IntPtr shader, IntPtr classInstances, int count);
+
+    /// <summary>OMSetRenderTargets：rtv 传 ref 即"只有一个元素的数组"。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void ContextOMSetRenderTargets(IntPtr self, int numViews, ref IntPtr rtv, IntPtr dsv);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void ContextOMSetBlendState(IntPtr self, IntPtr state, IntPtr blendFactor, int sampleMask);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextRSSetState(IntPtr self, IntPtr state);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextRSSetViewports(IntPtr self, int count, ref Gfx.D3D11_VIEWPORT viewport);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextDraw(IntPtr self, int vertexCount, int startVertex);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void ContextClearRenderTargetView(IntPtr self, IntPtr rtv, ref Gfx.D2D1_COLOR_F color);
+
     /// <summary>IUnknown::QueryInterface（槽位 0）。</summary>
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int QueryInterface(IntPtr self, ref Guid iid, out IntPtr ppv);
 

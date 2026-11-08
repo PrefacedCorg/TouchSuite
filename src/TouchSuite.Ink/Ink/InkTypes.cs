@@ -178,6 +178,15 @@ internal interface IMouseHost
     bool SystemCursorActive { get; }
 
     /// <summary>
+    /// 系统指针模式（单鼠标，或关闭了多鼠标支持）：鼠标就是真实系统指针，工具栏点击交给 WPF 处理，
+    /// 路由不再重复执行点击。
+    /// </summary>
+    bool SystemPointerMode { get; }
+
+    /// <summary>菜单/弹层/设置对话框打开期间返回 true：路由不得把鼠标移动和点击当成落笔。</summary>
+    bool MouseInputSuppressed { get; }
+
+    /// <summary>
     /// 工具栏按下：普通按钮由宿主直接执行点击；滑块/下拉框返回 true 表示宿主接管系统光标，
     /// 后续移动与抬起交给 WPF 原生逻辑处理（拖动、弹层选择都走系统鼠标）。
     /// </summary>
