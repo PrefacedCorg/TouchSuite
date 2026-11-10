@@ -63,6 +63,17 @@ internal sealed class ContactTracker
     /// <summary>CID 跳变判定的位移下限（px），覆盖 30ms 以内的正常报点间隔。</summary>
     public float CidJumpFloorPx { get; set; } = 40f;
 
+    /// <summary>
+    /// 同一根手指在相邻两帧之间的最大合理位移速度（px/ms）。
+    /// <para>多指同时落下时，槽位（LinkCollection）会被设备轮流复用：如果只按"距离最近"匹配，
+    /// 刚借到槽位的那根手指可能抢走别人的轨道，画出来就是两根手指的落笔点被连成一条线。
+    /// 这里按"距上次见到这根轨道过了多久 × 合理速度"给匹配距离封顶，明显跳不过去的就不许匹配。</para>
+    /// </summary>
+    public float MaxMoveSpeedPxPerMs { get; set; } = 4f;
+
+    /// <summary>位移合理性的下限（px）：报点间隔可能只有几毫秒，计时粒度也粗。</summary>
+    public float MinMovePx { get; set; } = 64f;
+
     /// <summary>CID 跳变的绝对上限（px）。静默再久也不允许超过这个位移，避免长静默把阈值放大。</summary>
     public float CidJumpMaxPx { get; set; } = 200f;
 
@@ -244,9 +255,9 @@ internal sealed class ContactTracker
                 float dx = t.X - c.X, dy = t.Y - c.Y;
                 Trace?.Invoke($"pendingLift sid={t.StableId} dist={MathF.Sqrt(dx * dx + dy * dy):0.0} "
                             + $"resumeRadius={ResumeRadiusPx:0.0}");
-                // 只有多条轨道时才怀疑“挂起后远处出现的是另一根手指”；
-                // 单指挂起后远处出现只能是同一根手指快速滑动，继续原轨道。
-                if (_byStable.Count > 1 && dx * dx + dy * dy > ResumeRadiusPx * ResumeRadiusPx)
+                // 这里不能再加"只有多条轨道才拆"的限制：单指快速连写时，上一笔的抬笔点和
+                // 下一笔的落笔点会被并进同一条轨道，画出来就是两笔被一条直线连起来。
+                if (dx * dx + dy * dy > ResumeRadiusPx * ResumeRadiusPx)
                 {
                     outEvents.Add(Event(t, Kind.Up));
                     matched.Add(t.StableId);
@@ -474,17 +485,47 @@ internal sealed class ContactTracker
         float radius = Radius * (relaxed ? 1.6f : 1f);
         Track? best = null;
         float bestScore = float.MaxValue;
+
+        // 这根触点能不能用 CID 当身份（本帧这个 CID 只有一个触点才算有效）。
+        bool cidIdentity = CidReliable && c.HasCid && !dupCids.Contains(c.ContactId);
+
         foreach (KeyValuePair<int, Track> kv in _byStable)
         {
             Track t = kv.Value;
             if (!usable(t))
                 continue;
+
+            // CID 是可信身份：两根手指的 CID 不同，就绝不可能是同一根。
+            // 少了这一条，新手指（CID 还没绑定过）会按"离得最近"抢走旁边手指的轨道，
+            // 表现就是五指同时落下时有两根手指的落笔点被连成一条线。
+            if (cidIdentity && t.HasCid && t.Cid != c.ContactId)
+            {
+                Trace?.Invoke($"matchSkip sid={t.StableId} cidTrack={t.Cid} cidIn={c.ContactId}");
+                continue;
+            }
+
             float dx = t.X - c.X, dy = t.Y - c.Y;
             float dist = MathF.Sqrt(dx * dx + dy * dy);
             if (dist > radius)
                 continue;
-            // CID 可信时槽位只是弱证据；CID 不可信时（真实屏 6~10 槽位只有 1 位 CID）
-            // 槽位连续性比距离更可靠，权重压到 0.5。
+            // 位置合理性封顶：静默越久允许移动越远，但不能超过"合理速度 × 时间"。
+            // 抬手补位帧（relaxed）不做这个限制 —— 那一帧本来就是紧跟最后一次按压的。
+            if (!relaxed)
+            {
+                float silent = MathF.Max(0f, now - t.LastSeenMs);
+                float plausible = MathF.Min(radius, MathF.Max(MinMovePx, silent * MaxMoveSpeedPxPerMs));
+                if (dist > plausible)
+                {
+                    Trace?.Invoke($"matchFar sid={t.StableId} dist={dist:0.0} plausible={plausible:0.0} "
+                                + $"silent={silent:0}ms");
+                    continue;
+                }
+            }
+
+            // 槽位只做**弱**证据（同槽位略优先），绝不能压过距离：
+            // 6 通道 7 指的屏会把第 7 根手指轮流塞进某个槽位，权重太大它就会
+            // 抢走该槽原来那根手指的轨道 —— 表现为两根手指被连成一条线、画出实心图形。
+            // 没有可信 CID 的屏（如 Microsoft HID RID）槽位连续性比距离可靠，压到 0.5。
             float score = dist * (t.Transport == c.Transport ? (CidReliable ? 0.9f : 0.5f) : 1f);
             if (score < bestScore)
             {
