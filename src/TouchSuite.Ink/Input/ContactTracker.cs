@@ -302,6 +302,8 @@ internal sealed class ContactTracker
                         + $"at=({c.X:0.0},{c.Y:0.0}) match={(t is null ? "none" : $"sid={t.StableId}")}");
             if (t is null)
                 continue;
+            // 能走到这里说明 Match 已经用与按下帧相同的规则核对过身份和位移合理性，
+            // 所以补位是安全的。
             if (!t.LiftSent && c.X != 0 && c.Y != 0)
             {
                 t.X = c.X;
@@ -509,17 +511,15 @@ internal sealed class ContactTracker
             if (dist > radius)
                 continue;
             // 位置合理性封顶：静默越久允许移动越远，但不能超过"合理速度 × 时间"。
-            // 抬手补位帧（relaxed）不做这个限制 —— 那一帧本来就是紧跟最后一次按压的。
-            if (!relaxed)
+            // 按下帧和抬手帧用同一条规则 —— 抬手帧的补位坐标也可能来自残留的旧槽位，
+            // 放宽它就等于允许轨道被拖到旁边那根手指上。
+            float silent = MathF.Max(0f, now - t.LastSeenMs);
+            float plausible = MathF.Min(radius, MathF.Max(MinMovePx, silent * MaxMoveSpeedPxPerMs));
+            if (dist > plausible)
             {
-                float silent = MathF.Max(0f, now - t.LastSeenMs);
-                float plausible = MathF.Min(radius, MathF.Max(MinMovePx, silent * MaxMoveSpeedPxPerMs));
-                if (dist > plausible)
-                {
-                    Trace?.Invoke($"matchFar sid={t.StableId} dist={dist:0.0} plausible={plausible:0.0} "
-                                + $"silent={silent:0}ms");
-                    continue;
-                }
+                Trace?.Invoke($"matchFar sid={t.StableId} dist={dist:0.0} plausible={plausible:0.0} "
+                            + $"silent={silent:0}ms{(relaxed ? " lift" : "")}");
+                continue;
             }
 
             // 槽位只做**弱**证据（同槽位略优先），绝不能压过距离：

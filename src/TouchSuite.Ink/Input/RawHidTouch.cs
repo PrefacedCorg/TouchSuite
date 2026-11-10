@@ -693,9 +693,11 @@ internal static class RawHidTouch
             bool hasX = xc is not null && Get(0x01, link, 0x30, out xv);
             bool hasY = yc is not null && Get(0x01, link, 0x31, out yv);
 
-            // 抬手补位只按位置匹配：槽位在 6 通道屏上会被交替复用，LastValues 里那个 CID
+            // 抬手补位默认只按位置匹配：槽位在 6 通道屏上会被交替复用，LastValues 里那个 CID
             // 可能属于"刚借用过这个槽位的另一根手指"，按它匹配会把 Up 挂到错的轨道上。
-            list.Add(new RawContact(link, HasCid: false, last.ContactId, Down: false,
+            // 但 CID 可信（槽位 ≥ 手指数，不存在借用）时仍要带上，否则四指同时抬手只能按最近
+            // 距离配对，残留坐标会把别的轨道的尾端拖过去（表现为几根手指的尾巴连成一条线）。
+            list.Add(new RawContact(link, HasCid: ctx.CidReliable, last.ContactId, Down: false,
                 hasX && xv > 0 ? (int)xv : last.XLogical,
                 hasY && yv > 0 ? (int)yv : last.YLogical,
                 last.XLogMax, last.YLogMax, last.WLogical, last.HLogical, last.Pressure01));
