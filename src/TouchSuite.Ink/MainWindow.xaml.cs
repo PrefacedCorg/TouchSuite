@@ -214,12 +214,6 @@ public partial class MainWindow : Window, IMouseHost
     /// <summary>网格磁吸半径：只有离交点这么近才对齐，其余位置保留手指原样，画起来才不顺拐。</summary>
     private const double ShapeSnapRadiusPx = 12.0;
 
-    /// <summary>松手/停手超过这么久，才认为用户是在"定点"，此时才允许吸附。</summary>
-    private const long ShapeSnapHoldMs = 180;
-
-    /// <summary>几何拖动每根手指最后一次移动的时刻：只要还在动就绝不吸附。</summary>
-    private readonly Dictionary<int, long> _shapeMoveTicks = new();
-
 
 
     /// <summary>边长标签的复用池（拖动时每帧更新文字与位置，不反复创建控件）。</summary>
@@ -1891,13 +1885,13 @@ public partial class MainWindow : Window, IMouseHost
         {
             if (_shapeAnchors.ContainsKey(pointerId))
                 return;
-            Point anchor = screenPx;
+            // 起点在按下那一刻就对一次网格：之后拖动全程跟手，不会在途中被格子拽走。
+            Point anchor = SnapPoint(screenPx);
             _shapeAnchors[pointerId] = anchor;
             _strokeOfPointer[pointerId] = 0;
             _lastPointOf[pointerId] = screenPx;
-            TrackShapeMove(pointerId);
-            // 同一个触点号可能被复用：先清掉上次残留的预览（如果有）。
-            _layer.ShapePreviewCancel(pointerId);
+            // 同一个触点号可能被复用：先清掉上次残留的预览（可能有多个子路径槽）。
+            RemoveShapePreview(pointerId);
             return;
         }
 
@@ -1996,7 +1990,6 @@ public partial class MainWindow : Window, IMouseHost
         if (_shapeAnchors.TryGetValue(pointerId, out Point shapeAnchor))
         {
             _lastPointOf[pointerId] = screenPx;
-            TrackShapeMove(pointerId);
             UpdateShapePreview(pointerId, shapeAnchor, screenPx);
             return;
         }
@@ -2066,11 +2059,10 @@ public partial class MainWindow : Window, IMouseHost
             Point shapeEnd = _lastPointOf.TryGetValue(pointerId, out Point shapeLast) ? shapeLast : shapeAnchor;
             _strokeOfPointer.Remove(pointerId);
             _lastPointOf.Remove(pointerId);
-            // 只有停手够久才吸附（和拖动中的预览保持同一套判定），甩手划过去不会被格子拽走。
-            bool snap = ShapeEndpointStill(pointerId);
-            Point a = snap ? SnapPoint(shapeAnchor) : shapeAnchor;
-            Point b = snap ? SnapPoint(shapeEnd) : shapeEnd;
-            _shapeMoveTicks.Remove(pointerId);
+            // 起点在按下时已经吸过一次；松开时再对终点吸一次。拖动过程本身完全不吸附，
+            // 所以不会出现"手指经过格子就被拽走"的顿挫感。
+            Point a = shapeAnchor;
+            Point b = SnapPoint(shapeEnd);
             HideShapeLabels();
             // 先提交正式笔迹、再撤预览：反过来会有一帧既没有预览也没有笔迹，看起来就是"闪一下"。
             DrawShapeDrag(a, b, _vm.ShapeTool);
@@ -2395,11 +2387,8 @@ public partial class MainWindow : Window, IMouseHost
     /// </summary>
     private void UpdateShapePreview(int pointerId, Point anchorPx, Point endPx)
     {
-        // 停手 300ms 才吸附；拖动过程中按手指原样，避免"每挪一下都被格子拽走"。
-        bool snap = ShapeEndpointStill(pointerId);
-        Point a = snap ? SnapPoint(anchorPx) : anchorPx;
-        Point b = snap ? SnapPoint(endPx) : endPx;
-        List<ShapePath> paths = ShapeBuilder.Build(_vm.ShapeTool, a, b);
+        // 预览全程按手指真实位置画（起点在按下时已吸附过），拖动中不再二次吸附。
+        List<ShapePath> paths = ShapeBuilder.Build(_vm.ShapeTool, anchorPx, endPx);
         UpdateShapeLabels(paths);
         if (paths.Count == 0)
         {
@@ -2426,7 +2415,7 @@ public partial class MainWindow : Window, IMouseHost
         }
 
         // 上一帧多出来的槽位要收掉，否则旧子路径会留在预览层上。
-        if (_shapePreviewIds.TryGetValue(pointerId, out int[] oldIds))
+        if (_shapePreviewIds.TryGetValue(pointerId, out int[]? oldIds))
         {
             foreach (int stale in oldIds)
             {
@@ -2436,25 +2425,6 @@ public partial class MainWindow : Window, IMouseHost
         }
         _shapePreviewIds[pointerId] = ids.ToArray();
     }
-
-    /// <summary>记下这根手指最后一次移动的时刻；只要还在移动，就不允许吸附。</summary>
-    private void TrackShapeMove(int pointerId) => _shapeMoveTicks[pointerId] = Stopwatch.GetTimestamp();
-
-    /// <summary>
-    /// 停手超过 <see cref="ShapeSnapHoldMs"/> 才算"定点"，此时才允许吸附到网格交点。
-    /// 拖动过程中每来一个 PointerMove 都会刷新时刻，所以连续拖动（哪怕很慢）永远不会被吸走。
-    /// </summary>
-    private bool ShapeEndpointStill(int pointerId)
-    {
-        if (!_shapeMoveTicks.TryGetValue(pointerId, out long last))
-            return false;
-        return Stopwatch.GetTimestamp() - last >= MsToTicks(ShapeSnapHoldMs);
-    }
-
-    private static long MsToTicks(double ms) => (long)(ms * Stopwatch.Frequency / 1000.0);
-
-
-
 
     /// <summary>直角直线图形才有"每边长度"可言；曲线和立体图形不标。</summary>
     private static bool HasEdgeLabels(ShapeToolKind kind) => kind is
@@ -2552,7 +2522,7 @@ public partial class MainWindow : Window, IMouseHost
 
     private void RemoveShapePreview(int pointerId)
     {
-        if (_shapePreviewIds.TryGetValue(pointerId, out int[] ids))
+        if (_shapePreviewIds.TryGetValue(pointerId, out int[]? ids))
         {
             foreach (int id in ids)
                 _layer?.ShapePreviewCancel(id);
@@ -2792,7 +2762,6 @@ public partial class MainWindow : Window, IMouseHost
         _vm.ShapeTool = kind;
         SetShapeGrid(kind != ShapeToolKind.None);
         HideShapeLabels();
-        _shapeMoveTicks.Clear();
         if (kind == ShapeToolKind.None)
         {
             ClearShapePreviews();
