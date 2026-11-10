@@ -146,9 +146,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # App 是 net6.0-windows;net10.0-windows 双目标，publish 必须用 -f 指定 TFM，
+      # 否则报 NETSDK1129（Publish 不能在没有目标框架时执行）
       - name: Publish（自包含单文件 win-x64）
         run: >
-          dotnet publish src/TouchSuite.App/TouchSuite.App.csproj -c Release -r win-x64
+          dotnet publish src/TouchSuite.App/TouchSuite.App.csproj -c Release -f net10.0-windows -r win-x64
           --self-contained true
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
@@ -182,9 +184,10 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # 同 App，多目标项目必须指定 TFM
       - name: Publish（自包含单文件 win-x64）
         run: >
-          dotnet publish src/TouchSuite.App.old/TouchSuite.App.old.csproj -c Release -r win-x64
+          dotnet publish src/TouchSuite.App.old/TouchSuite.App.old.csproj -c Release -f net10.0-windows -r win-x64
           --self-contained true
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
@@ -220,7 +223,7 @@ jobs:
 
       - name: Publish（自包含单文件 win-x64）
         run: >
-          dotnet publish src/TouchSuite.Receiver/TouchSuite.Receiver.csproj -c Release -r win-x64
+          dotnet publish src/TouchSuite.Receiver/TouchSuite.Receiver.csproj -c Release -f net10.0-windows -r win-x64
           --self-contained true
           -p:PublishSingleFile=true
           -p:IncludeNativeLibrariesForSelfExtract=true
