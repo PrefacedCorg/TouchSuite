@@ -288,6 +288,14 @@ internal static class RawMouseInput
             if ((extra & 0xFFFFFF00) == 0xFF515700)
                 return false;
 
+            // 还有一类提升鼠标不带 0xFF515700 标记（部分触摸屏驱动直接合成绝对坐标鼠标）：
+            // hDevice 为空（系统合成，没有设备句柄）+ 绝对坐标模式（真实鼠标永远报相对位移）。
+            // 它和 HID 触摸是同一根手指的两份报告，而且搬到独立输入线程后是攒批投递的，
+            // 落笔时取到的指针位置可能已经晚了十几毫秒 —— 多出来的这一笔会从上一笔的尾部
+            // 斜穿到当前落笔点，看起来就是"两笔被一条直线连起来"。
+            if (headerData.hDevice == IntPtr.Zero && (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0)
+                return false;
+
             DeviceState st = GetDevice(headerData.hDevice);
             UpdatePosition(st, mouse);
 
