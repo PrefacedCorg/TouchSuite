@@ -2086,6 +2086,7 @@ public partial class MainWindow : Window, IMouseHost
             else
             {
                 RememberRegularEndpoints(pointerId);
+                DumpStrokeTail(pointerId, strokeId);
                 CleanupStrokeTracking(pointerId);
                 _layer.End(strokeId);
             }
@@ -2097,6 +2098,37 @@ public partial class MainWindow : Window, IMouseHost
             if (_lineErasePointers.Remove(pointerId) && _lineErasePointers.Count == 0)
                 _layer.EraseCommit();
         }
+    }
+
+    /// <summary>
+    /// 诊断（--inputtrace）：抬手时打印一笔的尾部原始采样。
+    /// <para>用来区分"末尾跳一下"是输入侧（最后一两个采样点突然远离）还是渲染侧（收尾补点）。</para>
+    /// </summary>
+    private void DumpStrokeTail(int pointerId, int strokeId)
+    {
+        if (Environment.GetEnvironmentVariable("TSINK_INPUT_TRACE") != "1")
+            return;
+        if (!_strokeSamples.TryGetValue(pointerId, out List<InkSample>? list) || list.Count < 2)
+            return;
+
+        // 只看最后 12 个采样：末尾跳一定出现在这里。
+        int from = Math.Max(1, list.Count - 12);
+        float worst = 0;
+        int worstAt = -1;
+        for (int i = from; i < list.Count; i++)
+        {
+            float dx = list[i].X - list[i - 1].X;
+            float dy = list[i].Y - list[i - 1].Y;
+            float d = MathF.Sqrt(dx * dx + dy * dy);
+            if (d > worst) { worst = d; worstAt = i; }
+        }
+
+        InkSample first = list[0];
+        InkSample last = list[^1];
+        double ms = (last.Ticks - first.Ticks) / (double)Stopwatch.Frequency * 1000.0;
+        Log.Write($"[收笔] 笔画={strokeId} 采样={list.Count} 时长={ms:0}ms "
+                + $"起=({first.X:0.#},{first.Y:0.#}) 末=({last.X:0.#},{last.Y:0.#}) "
+                + $"尾段最大间隔={worst:0.0}px@{(worstAt < 0 ? "-" : worstAt.ToString())}");
     }
 
     private void TrackStrokeSample(int pointerId, InkSample sample, Point screenPx)

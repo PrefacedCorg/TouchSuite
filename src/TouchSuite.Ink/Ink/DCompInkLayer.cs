@@ -1298,10 +1298,20 @@ internal sealed class DCompInkLayer : InkLayerBase
                         _modeled.Clear();
                         if (modeler.Finish(done.Last, _modeled) > 0)
                         {
+                            InkSample tail = done.Points[^1];
                             InkSample terminal = _modeled[^1] with { Width = done.Points[^1].Width };
                             done.Points.Add(terminal);
                             done.Bounds = RectI.Union(done.Bounds, terminal.BoundsAt());
                             endChanged = terminal.BoundsAt();
+                            // 诊断：抬手瞬间把笔尖从"平滑滞后位置"直线补到最后原始采样，
+                            // 补的距离越大，视觉上"末尾跳一下"越明显。
+                            if (Environment.GetEnvironmentVariable("TSINK_INPUT_TRACE") == "1")
+                            {
+                                float gx = terminal.X - tail.X, gy = terminal.Y - tail.Y;
+                                Log.Write($"[收尾] 笔画={end.Id} 点数={done.Points.Count} 补点={_modeled.Count} "
+                                        + $"补齐={MathF.Sqrt(gx * gx + gy * gy):0.0}px "
+                                        + $"平滑末点=({tail.X:0.#},{tail.Y:0.#}) 原始末点=({terminal.X:0.#},{terminal.Y:0.#})");
+                            }
                         }
                     }
 
