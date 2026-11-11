@@ -82,6 +82,12 @@ public partial class MainWindow : Window, IMouseHost
 
     /// <summary>当前是否"隐藏系统指针 + 每只鼠标一个软件光标"（多鼠标模式）。单鼠标时用真实系统指针。</summary>
     private bool _softwareCursors;
+
+    /// <summary>
+    /// 已经确认过"两只鼠标同时在使用"，只在<b>批注模式内</b>保持。
+    /// 一旦退出批注就清掉：点回批注仍是单鼠标（系统指针），必须重新满足"≥2 只同时动"才回到多鼠标。
+    /// </summary>
+    private bool _multiMouseLatched;
     private readonly Dictionary<int, FrameworkElement> _toolbarItems = new();
     private bool _cursorPinned;
 
@@ -246,8 +252,9 @@ public partial class MainWindow : Window, IMouseHost
         WidthSlider.Value = _vm.StrokeWidth;
         _eraserAreaSize = InkSettings.EraserAreaSize;
 
-        // 启动时设备数还是 0：默认单鼠标系统指针模式，等第二只鼠标真的上报再切软件光标。
-        _softwareCursors = InkSettings.MultiMouse && RawMouseInput.DeviceCount >= 2;
+        // 启动时还没有鼠标上报：默认单鼠标系统指针模式。
+        _multiMouseLatched = false;
+        _softwareCursors = false;
         RawMouseInput.UseSystemPointerPosition = !_softwareCursors;
         Loaded += OnLoaded;
         Closed += OnClosed;
@@ -388,10 +395,9 @@ public partial class MainWindow : Window, IMouseHost
 
         SetAnnotating(true);
 
-        // RawInput 挂到画布窗口：输入报文不再经过 WPF 的 HwndSource 钩子。
+        // 输入统一挂在独立的输入线程上：HID 触摸与 RAWMOUSE 共用同一个消息循环。
         if (_inkWindow is not null)
         {
-            _inkWindow.RawInputReceived += OnSurfaceRawInput;
             _inkWindow.SetMouseHost(this);
             PublishToolbarHits();
             RegisterRawInput(_inkWindow.Handle);
@@ -467,11 +473,7 @@ public partial class MainWindow : Window, IMouseHost
 
     private void OnClosed(object? sender, EventArgs e)
     {
-        RawMouseInputThread.Stop();
-        RawHidTouch.Unregister();
-        RawMouseInput.Unregister();
-        if (_inkWindow is not null)
-            _inkWindow.RawInputReceived -= OnSurfaceRawInput;
+        InputThread.Stop();
         _layer?.Dispose();
         _inkWindow?.Dispose();
         Log.Write("MainWindow 已关闭");
@@ -480,15 +482,13 @@ public partial class MainWindow : Window, IMouseHost
     // ================= 输入：RawInput（触摸 HID + 鼠标 RAWMOUSE） =================
 
     /// <summary>
-    /// 探针模式还没有画布窗口，WM_INPUT 仍从 WPF 窗口进；正常模式下 RawInput 注册在画布窗口上，
-    /// 这里不会再收到报文（见 <see cref="OnSurfaceRawInput"/>）。
+    /// WPF 窗口不再收 WM_INPUT：RawInput 全部注册在输入线程的窗口上。
+    /// 这里只保留设置变化（指针方案切换）。
     /// </summary>
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
-        if (msg == Win32.WM_INPUT)
-            DispatchRawInput(lParam);
-        else if (msg == RawMouseInputThread.WakeMessage)
-            DrainMouseInput();
+        if (msg == InputThread.WakeMessage)
+            DrainInput();
         else if (msg == Win32.WM_SETTINGCHANGE)
         {
             // 用户可能在"鼠标指针"设置里换了指针方案，软件光标要跟着换。
@@ -498,60 +498,38 @@ public partial class MainWindow : Window, IMouseHost
         return IntPtr.Zero;
     }
 
-    /// <summary>画布窗口转发的 WM_INPUT：输入的主路径，不再经过 WPF 的 HwndSource 钩子。</summary>
-    private void OnSurfaceRawInput(IntPtr lParam) => DispatchRawInput(lParam);
+    private readonly List<InputItem> _inputBatch = new();
 
-    /// <summary>独立输入线程投递过来的一批鼠标报文（按键全保留，移动每只鼠标最多 4 条）。</summary>
-    private readonly List<RawMouseInput.Event> _mouseBatch = new();
-
-    /// <summary>UI 线程取走输入线程归并好的鼠标事件，再交给和 WM_INPUT 完全相同的路由。</summary>
-    private void DrainMouseInput()
+    /// <summary>
+    /// 输入线程一次性投递过来的积压：按到达顺序逐项还原成触摸帧 / 鼠标报文。
+    /// 触摸帧仍走原来的「一帧一条 WM_INPUT」处理，鼠标报文直接交给原生路由。
+    /// </summary>
+    private void DrainInput()
     {
-        if (!RawMouseInputThread.Drain(_mouseBatch))
+        if (!InputThread.Drain(_inputBatch))
             return;
 
-        // 每条报文带着输入线程记下的真实时刻：批量处理时如果都用"处理时刻"，
-        // 一批事件会拿到同一个 dt=0，笔迹建模直接失效（退化成原始折线）。
         try
         {
-            foreach (RawMouseInput.Event e in _mouseBatch)
+            foreach (InputItem item in _inputBatch)
             {
-                _pendingSampleTicks = e.Ticks;
-                if (_inkWindow is not null)
-                    _inkWindow.MouseEvent(e);
+                if (item.IsMouse)
+                {
+                    if (_inkWindow is not null)
+                        _inkWindow.HandleMouse(item.Mouse);
+                    else
+                        OnRawMouse(item.Mouse);
+                }
                 else
-                    OnRawMouse(e);
+                {
+                    OnHidFrames(item.Frames!, item.Ticks);
+                }
             }
         }
         finally
         {
-            _pendingSampleTicks = 0;
-            _mouseBatch.Clear();
+            _inputBatch.Clear();
         }
-    }
-
-    private void DispatchRawInput(IntPtr lParam)
-    {
-        if (InputTrace.Enabled)
-        {
-            long now = Stopwatch.GetTimestamp();
-            double dt = _lastTraceTicks == 0 ? 0 : (now - _lastTraceTicks) * 1000.0 / Stopwatch.Frequency;
-            _lastTraceTicks = now;
-            InputTrace.Messages++;
-            InputTrace.Write($"M seq={_traceSeq++} dt={dt:0.00}ms annot={(_vm.Annotating ? 1 : 0)} "
-                           + $"lparam=0x{lParam.ToInt64():X}");
-        }
-
-        _rawWmInputCount++;
-        if (!_vm.Annotating)
-            return;
-
-        // 正常路径：鼠标已被画布窗口里的 NativeMouseRouter 消费，这里只处理触摸。
-        // 只有探针模式（没有画布窗口）才回退到宿主解析鼠标。
-        if (_inkWindow is null && RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
-            OnRawMouse(mouse);
-        else
-            OnRawInput(lParam);
     }
 
     /// <summary>屏幕坐标是否落在工具栏上。只在落笔时调用一次，不在每个移动事件上做视觉树命中。</summary>
@@ -612,6 +590,10 @@ public partial class MainWindow : Window, IMouseHost
     /// <summary>鼠标 RAWMOUSE：每只物理鼠标独立 pointerId / 虚拟光标 / 按键状态。</summary>
     private void OnRawMouse(RawMouseInput.Event mouse)
     {
+        // 触摸提升副本：HID 接触已经画了同一路输入（探针模式没有画布路由，只能在这里挡）。
+        if (mouse.Promoted)
+            return;
+
         int id = mouse.PointerId;
         _mousePointers.Add(id);
         var screen = new Point(mouse.X, mouse.Y);
@@ -624,18 +606,17 @@ public partial class MainWindow : Window, IMouseHost
         if (_shapeMenu is { IsOpen: true })
             return;
 
-        // 触摸被系统提升成鼠标时，Raw HID 触摸与 RawMouse 会同时上报同一根手指；
-        // 手势进行中或已有触摸手指时，鼠标通道不得再建/续笔画。
-        if (_gestureActive || _strokeOfPointer.Keys.Any(k => k > 0))
+        bool wasDown = _mouseDown.Contains(id);
+        bool down = mouse.Down || (mouse.LeftDown && !wasDown);
+        bool up = mouse.Up || (!mouse.LeftDown && wasDown);
+
+        // 双指手势期间鼠标不落墨；触摸提升副本已在 RawMouseInput 源头丢弃。
+        if (_gestureActive)
             return;
 
         Point local = PointFromScreen(screen);
         if (local.X < 0 || local.Y < 0 || local.X > ActualWidth || local.Y > ActualHeight)
             return;
-
-        bool wasDown = _mouseDown.Contains(id);
-        bool down = mouse.Down || (mouse.LeftDown && !wasDown);
-        bool up = mouse.Up || (!mouse.LeftDown && wasDown);
 
         if (down && !wasDown)
         {
@@ -687,13 +668,27 @@ public partial class MainWindow : Window, IMouseHost
     }
 
     /// <summary>
-    /// 多鼠标支持根据"实际见过的鼠标数量"动态开关：
-    /// 关闭多鼠标支持 → 永远用系统指针；开启但只见过 1 只 → 也用系统指针；
-    /// 见过 ≥2 只 → 隐藏系统指针，每只鼠标各画一个软件光标。
+    /// 同时移动窗口：两只鼠标都在这个时间窗内有过真实移动/按键，才算"同时在用"。
+    /// 一条轨迹的报点间隔通常 1~20ms，1.5s 足够覆盖两只手交替落笔的节奏，
+    /// 又不会把"先用一只、十秒后换另一只"误判成多鼠标。
+    /// </summary>
+    private const double MultiMouseConcurrentSeconds = 1.5;
+
+    /// <summary>
+    /// 多鼠标模式的判定：
+    /// ① 开关打开；② 在批注模式内；③ 至少两只鼠标在
+    /// <see cref="MultiMouseConcurrentSeconds"/> 内都动过（确认过就在本次批注里保持，避免写到一半掉回单鼠标）。
+    /// <para>退出批注 → 立刻回到系统指针，并清掉"已确认"标记；
+    /// 点回批注仍是单鼠标，要重新出现"两只同时动"才会再进多鼠标模式。</para>
     /// </summary>
     private void UpdateMouseMode()
     {
-        bool want = InkSettings.MultiMouse && RawMouseInput.DeviceCount >= 2;
+        if (!_vm.Annotating || !InkSettings.MultiMouse)
+            _multiMouseLatched = false;
+        else if (RawMouseInput.ConcurrentActiveCount(MultiMouseConcurrentSeconds) >= 2)
+            _multiMouseLatched = true;
+
+        bool want = InkSettings.MultiMouse && _multiMouseLatched && _vm.Annotating;
         if (want == _softwareCursors)
             return;
 
@@ -705,7 +700,8 @@ public partial class MainWindow : Window, IMouseHost
         {
             RawMouseInput.UseSystemPointerPosition = false;
             RawMouseInput.ReseedPositionsFromSystem();
-            Log.Write($"[多鼠标] 软件光标模式（已见设备 {RawMouseInput.DeviceCount} 只）");
+            Log.Write($"[多鼠标] 软件光标模式（设备 {RawMouseInput.DeviceCount} 只，"
+                    + $"同时活动 {RawMouseInput.ConcurrentActiveCount(MultiMouseConcurrentSeconds)} 只）");
             if (_vm.Annotating)
                 PinSystemCursor();
             foreach ((int id, int px, int py) in RawMouseInput.SnapshotPositions())
@@ -717,7 +713,8 @@ public partial class MainWindow : Window, IMouseHost
             ClearMouseCursors();
             UnpinSystemCursor();   // 真实指针重新可见
             Log.Write($"[多鼠标] 系统指针模式（开关={(InkSettings.MultiMouse ? "开" : "关")}，"
-                    + $"已见设备 {RawMouseInput.DeviceCount} 只）");
+                    + $"批注={_vm.Annotating} 锁存={_multiMouseLatched} "
+                    + $"设备 {RawMouseInput.DeviceCount} 只）");
         }
 
         UpdateStatus();
@@ -1162,16 +1159,29 @@ public partial class MainWindow : Window, IMouseHost
     }
 
     /// <summary>
-    /// 触摸 RawInput 一帧：一条 WM_INPUT 里可能带**多份子报文**（等于多份历史采样），
-    /// 逐份按"一帧"回放，绝不合并取最后一条（Android 端踩过这个坑）。
+    /// 触摸的一批子帧（输入线程解析好的一条 WM_INPUT）。
+    /// 一条 WM_INPUT 里可能带**多份子报文**（等于多份历史采样），逐份按"一帧"回放，
+    /// 绝不合并取最后一条（Android 端踩过这个坑）。
     /// </summary>
-    private void OnRawInput(IntPtr lParam)
+    /// <param name="frames">这一条 WM_INPUT 解出的全部子帧。</param>
+    /// <param name="batchNow">输入线程收到它的 QPC 时刻。</param>
+    private void OnHidFrames(IReadOnlyList<RawHidTouch.RawFrame> frames, long batchNow)
     {
-        if (!RawHidTouch.TryReadFrames(lParam, out List<RawHidTouch.RawFrame> frames) || frames.Count == 0)
-        {
-            TryRescanForDevice();
+        if (frames.Count == 0)
             return;
+
+        if (InputTrace.Enabled)
+        {
+            double dt = _lastTraceTicks == 0 ? 0 : (batchNow - _lastTraceTicks) * 1000.0 / Stopwatch.Frequency;
+            _lastTraceTicks = batchNow;
+            InputTrace.Messages++;
+            InputTrace.Write($"M seq={_traceSeq++} dt={dt:0.00}ms annot={(_vm.Annotating ? 1 : 0)} "
+                           + $"frames={frames.Count}");
         }
+
+        _rawWmInputCount++;
+        if (!_vm.Annotating)
+            return;
 
         _probeFrames++;
         _probeSubReports += frames.Count;
@@ -1181,7 +1191,6 @@ public partial class MainWindow : Window, IMouseHost
         // 一批 WM_INPUT 里可能挤着多个子帧（等于多份历史采样）。它们的真实采样时刻是均匀分布的，
         // 只是"到得晚"。按子帧数把本批的消息间隔均摊回去，让模型看到的时间轴保持真实
         // —— 否则同一批所有子帧共用"处理时刻"，dt≈0 的点会被模型直接跳过（退化成未平滑点）。
-        long batchNow = Stopwatch.GetTimestamp();
         long span = _lastRawBatchTicks == 0 ? 0 : batchNow - _lastRawBatchTicks;
         _lastRawBatchTicks = batchNow;
         if (span < 0 || span > Stopwatch.Frequency / 4)
@@ -1281,20 +1290,6 @@ public partial class MainWindow : Window, IMouseHost
                 InputTrace.Write($"S frames={_probeFrames} {_tracker.Describe()}");
             UpdateStatus();
         }
-    }
-
-    /// <summary>
-    /// 报文里的设备不在表里（例如启动后才出现的 user32 合成指针设备）→ 限流重扫把设备补进表。
-    /// 不重扫的话这批报文会被静默丢掉，而"启动后就出现的设备"会一直收不到。
-    /// </summary>
-    private void TryRescanForDevice()
-    {
-        if (RawHidTouch.LastUnknownDevice == IntPtr.Zero || !RawHidTouch.TryBeginAutoRescan())
-            return;
-        IntPtr unknown = RawHidTouch.LastUnknownDevice;
-        RawHidTouch.LastUnknownDevice = IntPtr.Zero;
-        List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
-        Log.Write($"[RawInput] 未登记设备 0x{unknown.ToInt64():X} → 重扫，设备数={devices.Count}");
     }
 
     /// <summary>原始 HID 量纲 → 屏幕像素：按虚拟屏换算，再裁剪进墨迹层（层只铺主屏）。</summary>
@@ -1749,8 +1744,8 @@ public partial class MainWindow : Window, IMouseHost
     }
 
     /// <summary>
-    /// 注册 RawInput：触摸 HID（WM_INPUT 自解析）+ 鼠标 RAWMOUSE。
-    /// <paramref name="target"/> 是接收 WM_INPUT 的窗口：正常模式是画布窗口，探针模式是 WPF 窗口。
+    /// 启动唯一的输入线程：HID 触摸（WM_INPUT 自解析）+ 鼠标 RAWMOUSE 都注册在它的窗口上，
+    /// 解析完按到达顺序投给本窗口（<see cref="InputThread.WakeMessage"/>）。
     /// 注册失败不静默，状态栏会显示实际生效情况；鼠标注册失败时鼠标不能落笔。
     /// </summary>
     private void RegisterRawInput(IntPtr target)
@@ -1763,51 +1758,37 @@ public partial class MainWindow : Window, IMouseHost
         _hasScanTime = false;
         StopRawMouseWatch();
         _mouseDown.Clear();
+        RawMouseInput.ResetTouchShadow();
 
-        if (target == IntPtr.Zero)
+        if (!InputThread.Start(_hwnd, out string detail, out List<RawHidTouch.HidDeviceInfo> devices))
         {
-            _rawInfo = "画布窗口句柄为空";
-        }
-        else if (!RawHidTouch.Register(target, out int win32Error))
-        {
-            _rawInfo = $"RawInput 注册失败 err={win32Error}";
-            Log.Write($"[输入源] RawInput 注册失败 err={win32Error}");
-        }
-        else
-        {
-            List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
-            _touchRawOk = true;
-            _touchDeviceCount = devices.Count;
-            _rawInfo = $"HID 0x0D RIDEV_INPUTSINK 设备 {devices.Count}";
-            _probeFrames = _probeSubReports = _probeContacts = 0;
-            foreach (RawHidTouch.HidDeviceInfo d in devices)
-            {
-                Log.Write($"[输入源] 设备 0x{d.UsagePage:X2}:0x{d.Usage:X2} 槽={d.LinkCount} "
-                        + $"CID={d.HasContactId} Tip={d.HasTipSwitch} Count={d.HasContactCount} "
-                        + $"宽高={d.HasWidth}/{d.HasHeight} 压感={d.HasPressure}  {d.Name}");
-            }
-            if (devices.Count == 0)
-                Log.Write("[输入源] 提示：没枚举到触摸/数字化器 HID 集合，RawInput 收不到报文");
-            else if (!devices.TrueForAll(d => d.HasContactId))
-                Log.Write("[输入源] 提示：设备未声明 Contact Identifier(0x0D:0x51)，手指身份走最近邻跟踪");
-            if (!devices.Exists(d => d.HasPressure))
-                Log.Write("[输入源] 提示：本机设备未声明压感(0x0D:0x30)，笔宽按满压感");
-            if (!devices.Exists(d => d.HasWidth && d.HasHeight))
-                Log.Write("[输入源] 提示：本机设备未声明接触宽高(0x0D:0x48/0x49)，接触尺寸拿不到");
-
-            if (RawMouseInputThread.Start(_hwnd))
-            {
-                _mouseRawOk = true;
-                _rawInfo += " + 鼠标 RAWMOUSE(独立线程)";
-                Log.Write("[输入源] 鼠标 RawInput 已在独立输入线程注册（RAWMOUSE）");
-            }
-            else
-            {
-                Log.Write("[输入源] 鼠标输入线程启动失败，鼠标无法落笔");
-            }
+            _rawInfo = string.IsNullOrEmpty(detail) ? "输入线程启动失败" : $"输入线程启动失败：{detail}";
+            Log.Write($"[输入源] {_rawInfo}");
+            UpdateStatus();
+            return;
         }
 
-        Log.Write($"[输入源] RawInput：{_rawInfo} target=0x{target.ToInt64():X}");
+        _touchRawOk = true;
+        _mouseRawOk = true;
+        _touchDeviceCount = devices.Count;
+        _rawInfo = $"HID 0x0D + 鼠标 RAWMOUSE 同一输入线程，设备 {devices.Count}";
+        _probeFrames = _probeSubReports = _probeContacts = 0;
+        foreach (RawHidTouch.HidDeviceInfo d in devices)
+        {
+            Log.Write($"[输入源] 设备 0x{d.UsagePage:X2}:0x{d.Usage:X2} 槽={d.LinkCount} "
+                    + $"CID={d.HasContactId} Tip={d.HasTipSwitch} Count={d.HasContactCount} "
+                    + $"宽高={d.HasWidth}/{d.HasHeight} 压感={d.HasPressure}  {d.Name}");
+        }
+        if (devices.Count == 0)
+            Log.Write("[输入源] 提示：没枚举到触摸/数字化器 HID 集合，RawInput 收不到报文");
+        else if (!devices.TrueForAll(d => d.HasContactId))
+            Log.Write("[输入源] 提示：设备未声明 Contact Identifier(0x0D:0x51)，手指身份走最近邻跟踪");
+        if (!devices.Exists(d => d.HasPressure))
+            Log.Write("[输入源] 提示：本机设备未声明压感(0x0D:0x30)，笔宽按满压感");
+        if (!devices.Exists(d => d.HasWidth && d.HasHeight))
+            Log.Write("[输入源] 提示：本机设备未声明接触宽高(0x0D:0x48/0x49)，接触尺寸拿不到");
+
+        Log.Write($"[输入源] {_rawInfo} 画布=0x{target.ToInt64():X}");
         UpdateStatus();
     }
 
@@ -1864,6 +1845,9 @@ public partial class MainWindow : Window, IMouseHost
                 : Visibility.Collapsed;
 
         RaiseWpfAboveInk();
+
+        // 多鼠标模式只在批注模式里成立：切到鼠标模式立刻回到系统指针（锁存保留，切回来就恢复）。
+        UpdateMouseMode();
 
         if (on)
             PinSystemCursor();
@@ -1937,7 +1921,9 @@ public partial class MainWindow : Window, IMouseHost
         int strokeId = ++_strokeSeq;
         _strokeOfPointer[pointerId] = strokeId;
         _lastPointOf[pointerId] = screenPx;
-        var firstSample = MakeSample(screenPx, pressure, contactWpx, contactHpx);
+        // 新的一笔：速度→宽度的跟随状态必须从这一笔重新起算，不能沿用上一笔的末值。
+        _widthState.Remove(pointerId);
+        var firstSample = MakeSample(pointerId, screenPx, pressure, contactWpx, contactHpx);
         _strokeSamples[pointerId] = new List<InkSample> { firstSample };
         _strokeStart[pointerId] = screenPx;
         _strokeDownTicks[pointerId] = Environment.TickCount64;
@@ -1961,7 +1947,7 @@ public partial class MainWindow : Window, IMouseHost
 
     /// <summary>
     /// 同一位置（&lt;3px）有另一条来源不同的在场笔画 → 记 WARN 并拒绝这一笔。
-    /// 典型场景：触摸被系统提升成鼠标时，RawMouse 与 Raw HID 报的是同一根手指。
+    /// 兜底用：触摸提升副本已在 RawMouseInput 源头按接触坐标丢弃，正常不会走到这里。
     /// </summary>
     private bool CheckDoubleDraw(int pointerId, Point screenPx)
     {
@@ -2024,7 +2010,7 @@ public partial class MainWindow : Window, IMouseHost
             ShowEraserCursor(pointerId, screenPx, radius);
             return;
         }
-        var moveSample = MakeSample(screenPx, pressure, contactWpx, contactHpx);
+        var moveSample = MakeSample(pointerId, screenPx, pressure, contactWpx, contactHpx);
         _layer.Extend(strokeId, moveSample);
         TrackStrokeSample(pointerId, moveSample, screenPx);
     }
@@ -2032,6 +2018,7 @@ public partial class MainWindow : Window, IMouseHost
     private void PointerUp(int pointerId)
     {
         _predictionHeld.Remove(_strokeOfPointer.GetValueOrDefault(pointerId, -1));
+        _widthState.Remove(pointerId);
 
         if (InputTrace.Enabled)
             InputTrace.Write($"SU id={pointerId} stroke={_strokeOfPointer.GetValueOrDefault(pointerId, -1)} "
@@ -2581,7 +2568,13 @@ public partial class MainWindow : Window, IMouseHost
         _layer?.ShapePreviewClear();
     }
 
-    private InkSample MakeSample(Point screenPx, float pressure, float contactWpx = 0, float contactHpx = 0)
+    /// <summary>
+    /// 一条采样。笔宽 = 基准宽度 × 压感系数；软笔模式下再乘"速度→宽度"（Inkeys 的
+    /// <c>StrokeWidthEstimator</c>）：慢写变粗、快写变细，配合收锋才是完整的软笔，
+    /// 缺了它慢写就只有恒定粗细，看起来跟硬笔一样。
+    /// </summary>
+    private InkSample MakeSample(int pointerId, Point screenPx, float pressure,
+        float contactWpx = 0, float contactHpx = 0)
     {
         float t = Math.Clamp(pressure, 0f, 1f);
         double baseWidth = _vm.StrokeWidth;
@@ -2590,11 +2583,88 @@ public partial class MainWindow : Window, IMouseHost
         else if (_widthMode == 2)
             baseWidth = Math.Max(contactWpx, contactHpx) * _widthScale;
         double pressureFactor = 1.0 - _pressureInfluence + _pressureInfluence * (0.35 + 0.65 * t);
-        float w = (float)Math.Clamp(baseWidth * pressureFactor, 0.5, 64.0);
+        double width = baseWidth * pressureFactor;
         // 优先用调用方给的**真实采样时刻**（RawInput 子帧回推），
         // 都没有才退化成"处理时刻"。QPC 时间戳：TickCount 只有 15.6ms 粒度，估不准速度。
         long ticks = _pendingSampleTicks != 0 ? _pendingSampleTicks : Stopwatch.GetTimestamp();
+        if (_widthMode == 0 && InkSettings.Taper)
+            width = ApplySimulatedWidth(pointerId, baseWidth, width, screenPx, ticks);
+        float w = (float)Math.Clamp(width, 0.5, 64.0);
         return new InkSample((float)screenPx.X, (float)screenPx.Y, w, _vm.PenColor.R, _vm.PenColor.G, _vm.PenColor.B, _vm.PenColor.A, ticks);
+    }
+
+    // ---- 速度→宽度（Inkeys 的 StrokeWidthEstimator，SimulatedPressure 路径） ----
+
+    /// <summary>参考速度（px/s）：到它时笔宽取最小值。Inkeys 用 500×DPI 缩放。</summary>
+    private const double SimulatedExpectedSpeed = 500.0;
+
+    /// <summary>慢写（速度 0）时的笔径比例。</summary>
+    private const double SimulatedSlowScale = 1.4;
+
+    /// <summary>快写（达到参考速度）时的笔径比例。</summary>
+    private const double SimulatedFastScale = 0.8;
+
+    /// <summary>每根触点/鼠标的笔宽跟随状态（按下建、抬起删）。</summary>
+    private sealed class SimulatedWidth
+    {
+        public double Current;
+        public long LastTicks;
+        public double LastX, LastY;
+    }
+
+    private readonly Dictionary<int, SimulatedWidth> _widthState = new();
+
+    /// <summary>
+    /// 按输入速度调整笔径：慢写 1.4×、快写 0.8×，中间按 smoothstep 过渡。
+    /// 跟随用一阶低通（时间常数 60ms），再做时间/空间双重限速，
+    /// 保证相邻采样的半径差不至于让胶囊失去公切线（与 Inkeys 完全同一套常数）。
+    /// </summary>
+    private double ApplySimulatedWidth(int pointerId, double baseDiameter, double width,
+        Point pos, long ticks)
+    {
+        if (!_widthState.TryGetValue(pointerId, out SimulatedWidth? state))
+        {
+            // 起笔保持基准宽度：第一帧没有可靠的速度信息。
+            _widthState[pointerId] = new SimulatedWidth
+            {
+                Current = width, LastTicks = ticks, LastX = pos.X, LastY = pos.Y,
+            };
+            return width;
+        }
+
+        double dt = (ticks - state.LastTicks) / (double)Stopwatch.Frequency;
+        if (dt < 0)
+            dt = 0;
+        double dx = pos.X - state.LastX, dy = pos.Y - state.LastY;
+        double dist = Math.Sqrt(dx * dx + dy * dy);
+
+        // 同一批子帧、或同一时刻重复报点：没有可用速度，保持上一帧宽度。
+        if (dt >= 0.0005)
+        {
+            double speed = dist / dt;
+            double target = baseDiameter
+                * (SimulatedSlowScale + (SimulatedFastScale - SimulatedSlowScale)
+                   * SmoothStep01((float)(speed / SimulatedExpectedSpeed)));
+            double alpha = Math.Clamp(1.0 - Math.Exp(-dt / 0.060), 0.02, 0.35);
+            double desired = state.Current + (target - state.Current) * alpha;
+
+            // 时间限速 3×基准笔径/秒，空间限速 0.35 半径/像素；取更严的一侧。
+            double maxDeltaByTime = 0.5 * baseDiameter * 3.0 * dt;
+            double maxDeltaByDistance = 0.35 * dist;
+            double maxDelta = Math.Min(maxDeltaByTime, maxDeltaByDistance);
+            state.Current += Math.Clamp(desired - state.Current, -maxDelta, maxDelta);
+        }
+
+        state.LastTicks = ticks;
+        state.LastX = pos.X;
+        state.LastY = pos.Y;
+        return state.Current;
+    }
+
+    private static float SmoothStep01(float x)
+    {
+        x = Math.Clamp(x, 0f, 1f);
+        return x * x * (3f - 2f * x);
     }
 
     // ================= 工具栏 =================

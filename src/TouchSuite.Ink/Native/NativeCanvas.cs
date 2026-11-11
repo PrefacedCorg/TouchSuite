@@ -319,16 +319,12 @@ internal static class NativeCanvas
 internal sealed class NativeSurface : IInkSurface
 {
     private IntPtr _surface;
-    private SurfaceWndProcSubclass? _inputHook;
     private NativeMouseRouter? _mouseRouter;
-
     public IntPtr Handle { get; private set; }
     public int X => 0;
     public int Y => 0;
     public int Width { get; }
     public int Height { get; }
-
-    public event Action<IntPtr>? RawInputReceived;
 
     public void SetMouseHost(IMouseHost host)
     {
@@ -337,8 +333,8 @@ internal sealed class NativeSurface : IInkSurface
     }
     public void SetToolbarHits(IReadOnlyList<ToolbarHit> hits) => _mouseRouter?.SetToolbarHits(hits);
 
-    /// <summary>独立输入线程投递来的鼠标报文：和窗口过程里的 WM_INPUT 走同一套路由。</summary>
-    public void MouseEvent(RawMouseInput.Event e) => _mouseRouter?.TryHandle(e);
+    /// <summary>输入线程解析好的鼠标报文：直接交给原生路由，不再经过本窗口的 WM_INPUT。</summary>
+    public void HandleMouse(RawMouseInput.Event e) => _mouseRouter?.TryHandle(e);
 
     public NativeSurface(bool layered = false)
     {
@@ -348,15 +344,6 @@ internal sealed class NativeSurface : IInkSurface
         _surface = NativeCanvas.SurfaceCreate(layered);
         if (_surface != IntPtr.Zero)
             Handle = NativeCanvas.SurfaceHwnd(_surface);
-
-        // 窗口由 AOT 核心创建，类过程不可直接改；用子类化把 WM_INPUT 转回宿主。
-        if (Handle != IntPtr.Zero)
-            _inputHook = new SurfaceWndProcSubclass(Handle, lParam =>
-            {
-                bool mouse = _mouseRouter?.TryHandle(lParam) == true;
-                if (!mouse)
-                    RawInputReceived?.Invoke(lParam);
-            });
     }
 
     public void SetVisible(bool visible)
@@ -370,65 +357,9 @@ internal sealed class NativeSurface : IInkSurface
         if (_surface == IntPtr.Zero)
             return;
 
-        // 先摘掉子类化，再让核心销毁窗口，避免窗口过程指向已释放的委托。
-        _inputHook?.Dispose();
-        _inputHook = null;
-
         NativeCanvas.SurfaceDestroy(_surface);
         _surface = IntPtr.Zero;
         Handle = IntPtr.Zero;
-    }
-}
-
-/// <summary>
-/// 给非托管/AOT 创建的画布窗口挂一个托管窗口过程，只截 WM_INPUT，其余转给原过程。
-/// </summary>
-internal sealed class SurfaceWndProcSubclass : IDisposable
-{
-    private readonly IntPtr _hwnd;
-    private readonly Win32.WndProc _hook;   // 必须存字段，否则委托被 GC 后回调悬空
-    private IntPtr _prevProc;
-    private readonly Action<IntPtr> _onRawInput;
-
-    public SurfaceWndProcSubclass(IntPtr hwnd, Action<IntPtr> onRawInput)
-    {
-        _hwnd = hwnd;
-        _onRawInput = onRawInput;
-        _hook = Hook;
-
-        IntPtr prev = Win32.SetWindowLongPtr(hwnd, Win32.GWLP_WNDPROC,
-            Marshal.GetFunctionPointerForDelegate(_hook));
-        _prevProc = prev;
-        Log.Write($"[Subclass] hwnd=0x{hwnd.ToInt64():X} prev=0x{prev.ToInt64():X} "
-                + $"visible={Win32.IsWindowVisible(hwnd)} "
-                + $"thread={Win32.GetWindowThreadProcessId(hwnd, IntPtr.Zero)} cur={Environment.CurrentManagedThreadId}");
-    }
-
-    private IntPtr Hook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
-    {
-        if (msg == Win32.WM_INPUT)
-        {
-            try
-            {
-                _onRawInput(lParam);
-            }
-            catch (Exception ex)
-            {
-                // 这是从非托管窗口过程进托管代码的边界，异常逃出去会直接终结进程，必须自己吞掉。
-                Log.Write($"[Subclass] 输入回调异常：{ex}");
-            }
-            // 文档要求处理完 WM_INPUT 后仍交给 DefWindowProc 做系统清理。
-            return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
-        }
-        return Win32.CallWindowProc(_prevProc, hwnd, msg, wParam, lParam);
-    }
-
-    public void Dispose()
-    {
-        if (_prevProc == IntPtr.Zero)
-            return;
-        Win32.SetWindowLongPtr(_hwnd, Win32.GWLP_WNDPROC, _prevProc);
-        _prevProc = IntPtr.Zero;
     }
 }
 

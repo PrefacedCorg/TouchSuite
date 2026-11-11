@@ -572,33 +572,69 @@ internal sealed class StrokeModeler
     }
 
     /// <summary>
-    /// 抬笔收尾：锚点不再前进，让弹簧把笔尖"追到"最后一次输入的位置
-    /// （否则模型笔尖会比真实抬笔点短一截）。最多 20 步，位移小于 0.01px 就停。
+    /// 抬笔收尾：锚点固定在最后一次原始输入，继续用同一套弹簧积分把笔尖追过去，
+    /// 但只接受"离终点越来越近"的点 —— 弹簧一旦开始回头（过冲）立即停。
+    ///
+    /// <para><b>为什么不直接连直线</b>：平滑笔尖在弯道内侧滞后，直线补到真实末点会在最尾部
+    /// 折出一个横向小勾（收锋把笔尖收细之后尤其明显）。继续积分弹簧保留了末端切线，
+    /// 补出来的尾段与前面笔迹同向连续；单调收敛门又挡住了欠阻尼弹簧的来回摆。</para>
     /// </summary>
     public int Finish(InkSample last, List<InkSample> output)
     {
         // wobble 均值滞后半个窗口（500px/s 时可达 20px）、弹簧再滞后约 12px，
         // 所以末端一定要补到**最后一个原始采样**，否则笔画短一截。
-        double fromX = _tipX, fromY = _tipY;
-        double dx = _rawX - fromX, dy = _rawY - fromY;
+        double targetX = _rawX, targetY = _rawY;
+        double dx = targetX - _tipX, dy = targetY - _tipY;
         double dist = Math.Sqrt(dx * dx + dy * dy);
         if (dist < 0.5)
             return 0;
 
-        // 用直线补齐而不是继续积分弹簧：欠阻尼弹簧会绕目标来回摆，末端会画出一个小勾
-        int steps = Math.Clamp((int)Math.Ceiling(dist / 2.0), 1, 24);   // 每 ≈2px 一个点
         float w = MathF.Max(0.5f, _lastWidth);
-        for (int i = 1; i <= steps; i++)
+        double x = _tipX, y = _tipY, vx = _velX, vy = _velY;
+        double prevDist = dist;
+        double stepDt = 1.0 / MinOutputRate;
+        int added = 0;
+        const int maxSteps = 24;   // ≈67ms @360Hz：够追上常见滞后，又不会无限收敛
+
+        for (int i = 0; i < maxSteps; i++)
         {
-            double u = (double)i / steps;
-            output.Add(new InkSample((float)(fromX + dx * u), (float)(fromY + dy * u),
-                w, last.R, last.G, last.B, last.A, last.Ticks));
+            double accX = (targetX - x) / SpringMass - Drag * vx;
+            double accY = (targetY - y) / SpringMass - Drag * vy;
+            vx += accX * stepDt;
+            vy += accY * stepDt;
+            double nx = x + vx * stepDt;
+            double ny = y + vy * stepDt;
+
+            double d = Math.Sqrt((targetX - nx) * (targetX - nx) + (targetY - ny) * (targetY - ny));
+            if (!(d < prevDist - 0.01))
+                break;   // 开始过冲/回头：到此为止，不把回勾画出来
+
+            output.Add(new InkSample((float)nx, (float)ny, w, last.R, last.G, last.B, last.A, last.Ticks));
+            x = nx;
+            y = ny;
+            prevDist = d;
+            added++;
+
+            if (d < 0.05)
+                break;
         }
 
-        _tipX = _rawX;
-        _tipY = _rawY;
+        // 补最后那个原始点：只有已经顺着来向追上来才补。
+        // 若第一步就朝反方向（抬笔时手往回带），补上就是倒钩 —— 宁可短一两像素。
+        bool aligned = added > 0 || dist < 0.75;
+        if (aligned && prevDist > 0.05)
+        {
+            output.Add(new InkSample((float)targetX, (float)targetY, w,
+                last.R, last.G, last.B, last.A, last.Ticks));
+            added++;
+            x = targetX;
+            y = targetY;
+        }
+
+        _tipX = x;
+        _tipY = y;
         _velX = _velY = 0;
-        return steps;
+        return added;
     }
 
     /// <summary>笔宽中值滤波（窗口 5）：去掉单点尖峰，保留真实的压感升降。固定数组 + 插入排序，不分配。</summary>

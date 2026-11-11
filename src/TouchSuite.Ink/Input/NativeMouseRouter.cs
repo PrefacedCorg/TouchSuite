@@ -19,24 +19,25 @@ internal sealed class NativeMouseRouter
 
     public void SetToolbarHits(IReadOnlyList<ToolbarHit> hits) => _hits = hits;
 
-    /// <summary>处理 WM_INPUT；返回 true 表示这是鼠标报文（触摸报文返回 false）。</summary>
+    /// <summary>处理一条已经解析好的鼠标报文（输入线程解析，UI 线程路由）。</summary>
     private int _traceCount;
     private int _pausedTrace;
+    private int _promotedTrace;
 
-    public bool TryHandle(IntPtr lParam)
-    {
-        if (!RawMouseInput.TryRead(lParam, out RawMouseInput.Event e, out _))
-            return false;
-        TryHandle(e);
-        return true;
-    }
-
-    /// <summary>处理一条已经解析好的鼠标报文（独立输入线程归并后，在 UI 线程调用）。</summary>
     public bool TryHandle(RawMouseInput.Event e)
     {
         // 软件合成的事件（工具栏接管时补的按下）不再当物理输入。
         if (e.Injected)
             return true;
+
+        // 触摸被系统提升出来的鼠标副本：HID 接触已经画了同一路输入，这里只吞掉。
+        if (e.Promoted)
+        {
+            if (_promotedTrace++ < 10)
+                Log.Write($"[MouseRouter] 提升副本已丢弃 dev=0x{e.Device.ToInt64():X} "
+                        + $"raw=({e.RawX},{e.RawY}) flags=0x{e.Flags:X} btn=0x{e.ButtonFlags:X}");
+            return true;
+        }
 
         // 鼠标模式：让点击穿到桌面去，也不显示软件光标。
         if (!_host.Annotating)
@@ -63,6 +64,10 @@ internal sealed class NativeMouseRouter
             Log.Write($"[MouseRouter] dev=0x{e.Device.ToInt64():X} id={e.PointerId} "
                     + $"x={e.X} y={e.Y} raw=({e.RawX},{e.RawY}) flags=0x{e.Flags:X} btn=0x{e.ButtonFlags:X} "
                     + $"down={e.Down} up={e.Up} move={e.Move} hits={_hits.Count}");
+
+        // 先登记"这是鼠标"，再处理按键：否则第一条按下会以"未知来源"进 PointerDown，
+        // 被当成触摸（来源判定、双指手势过滤都会错）。位置/光标可见性照旧每次更新。
+        _host.MouseCursor(e.PointerId, e.X, e.Y, e.LeftDown, true);
 
         bool wasDown = _down.Contains(e.PointerId);
         if (e.Down && !wasDown)
@@ -94,7 +99,6 @@ internal sealed class NativeMouseRouter
             _host.MouseMove(e.PointerId, e.X, e.Y);
         }
 
-        _host.MouseCursor(e.PointerId, e.X, e.Y, e.LeftDown, true);
         return true;
     }
 

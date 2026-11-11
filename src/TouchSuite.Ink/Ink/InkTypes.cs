@@ -211,17 +211,8 @@ internal interface IInkSurface : IDisposable
     void SetMouseHost(IMouseHost host);
     void SetToolbarHits(IReadOnlyList<ToolbarHit> hits);
 
-    /// <summary>
-    /// 已经在独立输入线程解析好的一条鼠标报文（高回报率下由它归并后投递到 UI 线程）。
-    /// 宿主转给这里，和窗口过程收到的 WM_INPUT 走同一套路由逻辑。
-    /// </summary>
-    void MouseEvent(RawMouseInput.Event e);
-
-    /// <summary>
-    /// 画布窗口收到的 WM_INPUT（RawInput）报文。参数是 WM_INPUT 的 lParam。
-    /// 输入注册到画布而不是 WPF 窗口后，由画布的窗口过程转发到这里。
-    /// </summary>
-    event Action<IntPtr>? RawInputReceived;
+    /// <summary>输入线程解析好的一条鼠标报文：和落笔/工具栏走同一套原生路由。</summary>
+    void HandleMouse(RawMouseInput.Event e);
 
     void SetVisible(bool visible);
 }

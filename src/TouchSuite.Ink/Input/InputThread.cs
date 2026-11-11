@@ -1,0 +1,300 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace TouchSuite.Ink;
+
+/// <summary>
+/// 输入线程投递的一项：一次 WM_INPUT（触摸的那一份可能带多个子帧）或一条鼠标报文。
+/// <para>整个队列按到达顺序排列，触摸与鼠标共用同一个顺序，所以"同一根手指的两份报告"
+/// 不会再因为两条线程的时钟不同而错位。</para>
+/// </summary>
+internal readonly struct InputItem
+{
+    /// <summary>触摸：一条 WM_INPUT 解出的全部子帧（null 表示这是鼠标项）。</summary>
+    public readonly IReadOnlyList<RawHidTouch.RawFrame>? Frames;
+
+    /// <summary>鼠标：已解析好的报文。</summary>
+    public readonly RawMouseInput.Event Mouse;
+
+    /// <summary>输入线程收到这条 WM_INPUT 的时刻（QPC）。</summary>
+    public readonly long Ticks;
+
+    public bool IsMouse => Frames is null;
+
+    public InputItem(IReadOnlyList<RawHidTouch.RawFrame> frames, long ticks)
+    {
+        Frames = frames;
+        Mouse = default;
+        Ticks = ticks;
+    }
+
+    public InputItem(RawMouseInput.Event mouse, long ticks)
+    {
+        Frames = null;
+        Mouse = mouse;
+        Ticks = ticks;
+    }
+}
+
+/// <summary>
+/// 唯一的输入线程：HID 触摸和 RAWMOUSE 一起注册到它自己的窗口，在同一个消息循环里
+/// 按系统到达顺序解析，再整批投给 UI 线程。
+///
+/// <para>为什么要合成一条线程：解析（hid.dll 取能力值、多点报文拆解）很贵，放在 UI 线程会被
+/// WPF 渲染挤掉；但两条独立的输入线程各有自己的消息队列，触摸和鼠标的先后关系就丢了，
+/// 触摸屏把同一路接触再报一份鼠标时，"谁先到"完全不可预测。合成一条线程后，
+/// 顺序即到达顺序，判重只依赖状态，不依赖猜测。</para>
+///
+/// <para>线程只做解析，不做业务：坐标换算、<see cref="ContactTracker"/>、工具栏命中、
+/// 手势判定都留在 UI 线程，保持既有语义不变。</para>
+/// </summary>
+internal static class InputThread
+{
+    private const string ClassName = "TouchSuiteInput";
+    private const int MaxQueue = 512;
+
+    /// <summary>输入线程有新数据时 Post 给 UI 线程的消息。</summary>
+    public static readonly int WakeMessage = RegisterWakeMessage();
+
+    private static int RegisterWakeMessage()
+    {
+        int id = Win32.RegisterWindowMessageW("TouchSuite.Input.Wake");
+        return id != 0 ? id : 0x8000 + 0x5A2;
+    }
+
+    private static readonly object Gate = new();
+    private static readonly List<InputItem> Queue = new();
+    private static bool _wakeQueued;
+
+    private static Thread? _thread;
+    private static IntPtr _uiHwnd;
+    private static IntPtr _hwnd;
+    private static uint _threadId;
+    private static volatile bool _stopping;
+    private static ManualResetEventSlim? _startSignal;
+    private static bool _startOk;
+    private static string _startDetail = "";
+    private static List<RawHidTouch.HidDeviceInfo> _devices = new();
+
+    /// <summary>
+    /// 启动输入线程并等它完成注册。
+    /// <paramref name="devices"/> 是它在自己线程上枚举出来的 HID 设备（放在同一条线程里扫，
+    /// 避免和报文解析并发改设备表）。
+    /// </summary>
+    public static bool Start(IntPtr uiHwnd, out string detail, out List<RawHidTouch.HidDeviceInfo> devices)
+    {
+        ManualResetEventSlim signal;
+        lock (Gate)
+        {
+            if (_thread is { IsAlive: true })
+            {
+                detail = _startDetail;
+                devices = new List<RawHidTouch.HidDeviceInfo>(_devices);
+                return _startOk;
+            }
+            _uiHwnd = uiHwnd;
+            _stopping = false;
+            _startOk = false;
+            _startDetail = "";
+            _devices = new List<RawHidTouch.HidDeviceInfo>();
+            signal = new ManualResetEventSlim(false);
+            _startSignal = signal;
+            _thread = new Thread(ThreadProc) { IsBackground = true, Name = "TouchSuite Input" };
+            _thread.Start();
+        }
+
+        bool signalled = signal.Wait(1000);
+        lock (Gate)
+        {
+            _startSignal = null;
+            if (!signalled)
+                _startDetail = "输入线程启动超时";
+            detail = _startDetail;
+            devices = new List<RawHidTouch.HidDeviceInfo>(_devices);
+        }
+        return signalled && _startOk;
+    }
+
+    public static void Stop()
+    {
+        Thread? thread;
+        lock (Gate)
+        {
+            thread = _thread;
+            if (thread is null)
+                return;
+            _stopping = true;
+        }
+
+        _ = Win32.PostThreadMessageW(_threadId, 0x0012 /* WM_QUIT */, IntPtr.Zero, IntPtr.Zero);
+        thread.Join(500);
+
+        lock (Gate)
+        {
+            _thread = null;
+            _threadId = 0;
+            _hwnd = IntPtr.Zero;
+            Queue.Clear();
+            _wakeQueued = false;
+        }
+    }
+
+    /// <summary>UI 线程取走当前积压（保持到达顺序）。</summary>
+    public static bool Drain(List<InputItem> output)
+    {
+        lock (Gate)
+        {
+            if (Queue.Count == 0)
+            {
+                _wakeQueued = false;
+                return false;
+            }
+            output.AddRange(Queue);
+            Queue.Clear();
+            _wakeQueued = false;
+            return true;
+        }
+    }
+
+    private static void Enqueue(InputItem item)
+    {
+        bool wake;
+        lock (Gate)
+        {
+            // 极端情况下 UI 线程长时间被占满：丢最旧的触摸帧没有意义（会断笔），
+            // 所以只在上限之上丢最旧的，正常绝不会触发。
+            if (Queue.Count >= MaxQueue)
+                Queue.RemoveAt(0);
+            Queue.Add(item);
+            wake = !_wakeQueued;
+            _wakeQueued = true;
+        }
+        if (wake && _uiHwnd != IntPtr.Zero)
+            _ = Win32.PostMessageW(_uiHwnd, (uint)WakeMessage, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    private static void ThreadProc()
+    {
+        _threadId = Win32.GetCurrentThreadId();
+        IntPtr instance = Win32.GetModuleHandleW(null);
+        string detail;
+        bool ok;
+
+        var wc = new Win32.WNDCLASS
+        {
+            lpfnWndProc = System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(StaticWndProc),
+            hInstance = instance,
+            lpszClassName = ClassName,
+        };
+        if (Win32.RegisterClassW(ref wc) == 0)
+        {
+            // 类名冲突不致命：重复启动时窗口仍能创建。
+            Log.Write($"[输入线程] RegisterClass err={Marshal.GetLastWin32Error()}（继续尝试建窗口）");
+        }
+
+        // 普通隐藏窗口：RawInput 的 WM_INPUT 需要一个真实顶层窗口，
+        // message-only 窗口在部分系统上收不到报文。
+        _hwnd = Win32.CreateWindowExW(0, ClassName, "TouchSuite Input", Win32.WS_POPUP,
+            0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
+
+        if (_hwnd == IntPtr.Zero)
+        {
+            detail = $"输入窗口创建失败 err={Marshal.GetLastWin32Error()}";
+            ok = false;
+        }
+        else
+        {
+            bool hid = RawHidTouch.Register(_hwnd, out int hidError);
+            bool mouse = RawMouseInput.Register(_hwnd, out int mouseError);
+            detail = hid
+                ? (mouse ? "" : $"鼠标注册失败 err={mouseError}")
+                : $"触摸注册失败 err={hidError}";
+            ok = hid && mouse;
+            // 设备表必须在输入线程上扫描：解析报文时也在用它，跨线程改就是数据竞争。
+            List<RawHidTouch.HidDeviceInfo> devices = hid ? RawHidTouch.Scan() : new();
+            lock (Gate)
+                _devices = devices;
+            Log.Write($"[输入线程] 窗口=0x{_hwnd.ToInt64():X} 触摸={hid} 鼠标={mouse} {detail}");
+        }
+
+        lock (Gate)
+        {
+            _startOk = ok;
+            _startDetail = detail;
+        }
+        _startSignal?.Set();
+
+        if (!ok)
+            return;
+
+        while (!_stopping)
+        {
+            int ret = Win32.GetMessageW(out Win32.MSG msg, IntPtr.Zero, 0, 0);
+            if (ret <= 0)
+                break;
+            if (msg.message == Win32.WM_INPUT)
+                HandleRawInput(msg.lParam);
+            else
+            {
+                _ = Win32.TranslateMessage(ref msg);
+                _ = Win32.DispatchMessageW(ref msg);
+            }
+        }
+
+        RawMouseInput.Unregister();
+        RawHidTouch.Unregister();
+        if (_hwnd != IntPtr.Zero)
+        {
+            _ = Win32.DestroyWindow(_hwnd);
+            _hwnd = IntPtr.Zero;
+        }
+    }
+
+    private static void HandleRawInput(IntPtr lParam)
+    {
+        long ticks = Stopwatch.GetTimestamp();
+        try
+        {
+            // 先按鼠标解：RAWMOUSE 与 HID 报文在同一个 WM_INPUT 通路上，靠 dwType 区分。
+            if (RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
+            {
+                Enqueue(new InputItem(mouse, ticks));
+                return;
+            }
+
+            if (RawHidTouch.TryReadFrames(lParam, out List<RawHidTouch.RawFrame> frames) && frames.Count > 0)
+            {
+                // 触摸屏随后会把同一路接触再报一份绝对鼠标，先把坐标记下来供判重。
+                RawMouseInput.NoteTouchContacts(frames);
+                Enqueue(new InputItem(frames, ticks));
+                return;
+            }
+
+            RescanForDevice();
+        }
+        catch (Exception ex)
+        {
+            // 非托管窗口过程的边界：异常不能逃出去。
+            Log.Write($"[输入线程] WM_INPUT 解析异常：{ex}");
+        }
+    }
+
+    /// <summary>报文里的设备不在表里（例如启动后才出现的合成指针设备）→ 限流重扫补进表。</summary>
+    private static void RescanForDevice()
+    {
+        if (RawHidTouch.LastUnknownDevice == IntPtr.Zero || !RawHidTouch.TryBeginAutoRescan())
+            return;
+        IntPtr unknown = RawHidTouch.LastUnknownDevice;
+        RawHidTouch.LastUnknownDevice = IntPtr.Zero;
+        List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
+        Log.Write($"[输入线程] 未登记设备 0x{unknown.ToInt64():X} → 重扫，设备数={devices.Count}");
+    }
+
+    private static readonly Win32.WndProc StaticWndProc = WindowProc;
+
+    private static IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
+    {
+        // 消息循环自己处理 WM_INPUT，这里不会被用到；其余交回系统。
+        return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}

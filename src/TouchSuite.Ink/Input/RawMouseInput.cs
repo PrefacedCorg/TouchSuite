@@ -7,6 +7,11 @@ namespace TouchSuite.Ink;
 /// <summary>
 /// 鼠标 RawInput（预解析）：不自己解 HID 报告，直接用系统给的 RAWMOUSE。
 /// 按 hDevice 区分物理鼠标，每只鼠标独立累计虚拟光标位置和按键状态。
+/// <para>
+/// 与 HID 触摸注册在<b>同一个画布窗口</b>、同一个消息队列里，按系统到达顺序处理。
+/// 触摸被系统提升出来的鼠标副本在这里按“HID 接触坐标影子”识别并吞掉，
+/// 物理鼠标（相对位移）不受影响。
+/// </para>
 /// </summary>
 internal static class RawMouseInput
 {
@@ -27,13 +32,14 @@ internal static class RawMouseInput
     public const uint InjectedMarker = 0x54534D31;
 
     /// <summary>
-    /// 一条已解析的鼠标报文。<c>Ticks</c> 是解析时刻的 QPC：独立输入线程一收到就记，
-    /// UI 线程批量处理时用它还原真实采样间隔，否则一批事件会拿到同一个时刻、建模整个失效。
+    /// 一条已解析的鼠标报文。
+    /// <para><see cref="Promoted"/> 表示这是触摸被系统提升出来的鼠标副本：报文本身合法，
+    /// 但画布已经通过 HID 收到了同一路接触，必须由路由吞掉，不能落墨。</para>
     /// </summary>
     public readonly record struct Event(IntPtr Device, int PointerId,
         int X, int Y, bool Down, bool Up, bool Move,
         ushort ButtonFlags, uint Extra, bool LeftDown,
-        ushort Flags = 0, int RawX = 0, int RawY = 0, bool Injected = false, long Ticks = 0);
+        ushort Flags = 0, int RawX = 0, int RawY = 0, bool Injected = false, bool Promoted = false);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICE
@@ -94,11 +100,17 @@ internal static class RawMouseInput
         public int Y;
         public bool LeftDown;
         public bool Seeded;
+
+        /// <summary>是否真的上报过移动/按键。只有这种设备才算"一只鼠标"。</summary>
+        public bool Moved;
+
+        /// <summary>最后一次真正上报移动/按键的 QPC 时刻，用来判断"有没有同时在动"。</summary>
+        public long LastActivityTicks;
     }
 
     private static readonly Dictionary<IntPtr, DeviceState> _devices = new();
 
-    /// <summary>_devices 跨线程访问（输入线程解析 / UI 线程查询），所有访问都走这把锁。</summary>
+    /// <summary>_devices 由画布窗口在 UI 线程访问；锁保留给探针/关闭路径的并发调用。</summary>
     private static readonly object DeviceGate = new();
     private static int _nextPointerId;
     private static bool _registered;
@@ -106,11 +118,10 @@ internal static class RawMouseInput
     /// <summary>
     /// GetRawInputData 的复用缓冲：高回报率鼠标（800~1000Hz）每秒上千条报文，
     /// 每条都 AllocHGlobal/FreeHGlobal 会把线程拖慢，这里只增不减。
-    /// <para>鼠标在独立输入线程解析、触摸在 UI 线程解析，两边的窗口过程都会调 TryRead，
-    /// 所以缓冲必须是<b>每线程</b>一份，否则两个线程会写同一块内存。</para>
+    /// <para>鼠标与触摸现在都由画布窗口在 UI 线程解析，只有一份缓冲。</para>
     /// </summary>
-    [ThreadStatic] private static IntPtr _buffer;
-    [ThreadStatic] private static int _bufferSize;
+    private static IntPtr _buffer;
+    private static int _bufferSize;
 
     public static bool IsLeftButtonDown => (GetAsyncKeyState(0x01) & 0x8000) != 0;
 
@@ -150,6 +161,25 @@ internal static class RawMouseInput
         {
             lock (DeviceGate)
                 return _devices.Count;
+        }
+    }
+
+    /// <summary>
+    /// 最近 <paramref name="windowSeconds"/> 秒内真的有移动/按键的鼠标数量。
+    /// <para>多鼠标模式要的是"两只手同时在用"：只见过两个设备不算（远程桌面/虚拟鼠标会注册
+    /// 一堆只发空报文的设备），两只要在同一段时间里都动过才算。</para>
+    /// </summary>
+    public static int ConcurrentActiveCount(double windowSeconds)
+    {
+        long now = Stopwatch.GetTimestamp();
+        long window = (long)(Math.Max(0.0, windowSeconds) * Stopwatch.Frequency);
+        lock (DeviceGate)
+        {
+            int n = 0;
+            foreach (DeviceState st in _devices.Values)
+                if (st.Moved && now - st.LastActivityTicks <= window)
+                    n++;
+            return n;
         }
     }
 
@@ -239,6 +269,135 @@ internal static class RawMouseInput
         _registered = false;
     }
 
+    // ---- 触摸提升副本识别 ----
+    // 触摸屏会把主触点再报一份 RAWMOUSE：hDevice=0、绝对坐标、ulExtraInformation 不带
+    // 0xFF515700，原始坐标与 HID 接触是同一个屏幕点。本机物理鼠标同样可能是 hDevice=0，
+    // 因此不能按句柄判；唯一稳定的依据是"这份绝对坐标来自刚见过的某个 HID 接触"。
+    //
+    // 两边单位完全不同：HID 接触是设备的逻辑量纲（0..XLogMax，可能是 32767，也可能是像素），
+    // 鼠标绝对坐标固定 0..65535。**必须都归一到 0..1 再比**——直接拿原始值相减会在大范围内
+    // 误判成提升副本，表现就是"某些区域怎么画都不出墨"。
+    private static readonly List<(double NX, double NY)> _touchShadow = new();
+    private const int TouchShadowSize = 24;
+
+    /// <summary>
+    /// 提升鼠标与 HID 接触的允许偏差（屏幕像素）。提升报文取的是系统最新触点位置，
+    /// HID 驱动可能晚一两帧才报上来（实测差 38px），所以不能要求完全重合。
+    /// </summary>
+    private const int TouchShadowRadiusPx = 48;
+    private static bool _promotedDown;
+
+    // 触摸提升时系统指针会被挪到触点上。记下这个位置：指针还停在那里时，
+    // GetCursorPos 反映的是手指而不是鼠标，不能拿来落笔。
+    private static int _promotedCursorX, _promotedCursorY;
+    private static bool _promotedCursorKnown;
+
+    /// <summary>已经按下、但位置还不可信（等鼠标先动一下）的落笔。</summary>
+    private static bool _downPending;
+
+    private static void NotePromotedCursor()
+    {
+        if (GetCursorPos(out POINT p))
+        {
+            _promotedCursorX = p.X;
+            _promotedCursorY = p.Y;
+            _promotedCursorKnown = true;
+        }
+    }
+
+    /// <summary>HID 帧到达时登记接触位置（归一化），供随后的提升鼠标比对。</summary>
+    public static void NoteTouchContacts(IReadOnlyList<RawHidTouch.RawFrame> frames)
+    {
+        foreach (RawHidTouch.RawFrame frame in frames)
+        {
+            // CountZero = 设备明确报了"接触数 0"且本帧没有按下的触点 = 整屏抬手。
+            // 这一轮的提升报文随之结束，影子必须清掉，否则之后用真正的绝对坐标鼠标
+            //（如远程桌面的虚拟鼠标）会被残留影子误吞，表现为"某些区域怎么画都不出墨"。
+            if (frame.CountZero)
+            {
+                _touchShadow.Clear();
+                _promotedDown = false;
+                continue;
+            }
+            foreach (RawHidTouch.RawContact c in frame.Contacts)
+                NoteTouchPosition(c);
+        }
+    }
+
+    private static void NoteTouchPosition(RawHidTouch.RawContact c)
+    {
+        if (c.XLogMax <= 0 || c.YLogMax <= 0)
+            return;
+        double nx = (double)c.XLogical / c.XLogMax;
+        double ny = (double)c.YLogical / c.YLogMax;
+        if (nx < 0 || nx > 1 || ny < 0 || ny > 1)
+            return;
+        if (_touchShadow.Count > 0)
+        {
+            (double px, double py) = _touchShadow[^1];
+            if (Math.Abs(px - nx) <= 0.0005 && Math.Abs(py - ny) <= 0.0005)
+                return;
+        }
+        _touchShadow.Add((nx, ny));
+        if (_touchShadow.Count > TouchShadowSize)
+            _touchShadow.RemoveAt(0);
+    }
+
+    /// <summary>重置设备/重注册输入源时清掉旧坐标，避免把历史接触当成当前提升。</summary>
+    public static void ResetTouchShadow()
+    {
+        _touchShadow.Clear();
+        _promotedDown = false;
+        _promotedCursorKnown = false;
+        _downPending = false;
+    }
+
+    /// <summary>
+    /// 这份绝对鼠标坐标是否落在最近的 HID 接触附近（两边都换算到同一个屏幕比例再比）。
+    /// </summary>
+    private static bool IsTouchShadow(int rawX, int rawY)
+    {
+        if (_touchShadow.Count == 0)
+            return false;
+        int w = GetSystemMetrics(0), h = GetSystemMetrics(1);
+        if (w <= 0 || h <= 0)
+            return false;
+
+        double mx = rawX / 65535.0;
+        double my = rawY / 65535.0;
+        double rx = (double)TouchShadowRadiusPx / w;
+        double ry = (double)TouchShadowRadiusPx / h;
+        if (rx <= 0 || ry <= 0)
+            return false;
+
+        foreach ((double nx, double ny) in _touchShadow)
+        {
+            // 按屏幕宽高分别归一，椭圆内即"同一块屏幕像素范围"。
+            double dx = (nx - mx) / rx;
+            double dy = (ny - my) / ry;
+            if (dx * dx + dy * dy <= 1.0)
+                return true;
+        }
+        return false;
+    }
+
+    private static Event PromotedEvent(IntPtr device, RAWMOUSE mouse)
+    {
+        int id = 0, x = 0, y = 0;
+        lock (DeviceGate)
+        {
+            if (_devices.TryGetValue(device, out DeviceState? st))
+            {
+                id = st.PointerId;
+                x = st.X;
+                y = st.Y;
+            }
+        }
+        return new Event(device, id, x, y, false, false, false,
+            mouse.usButtonFlags, mouse.ulExtraInformation, false,
+            mouse.usFlags, mouse.lLastX, mouse.lLastY, false, true);
+    }
+
     /// <summary>只处理鼠标报文；返回 false 表示不是鼠标（交给触摸 HID 解析）。</summary>
     public static bool TryRead(IntPtr lParam, out Event ev, out int error)
     {
@@ -276,31 +435,69 @@ internal static class RawMouseInput
             var mouse = Marshal.PtrToStructure<RAWMOUSE>(buf + (int)header);
 
             uint extra = mouse.ulExtraInformation;
-            long ticks = Stopwatch.GetTimestamp();
             if (extra == InjectedMarker)
             {
                 // 软件合成点击：标记出来交给路由丢弃；不能返回 false，否则会被当成触摸报文。
                 ev = new Event(headerData.hDevice, 0, 0, 0, false, false, false,
-                    mouse.usButtonFlags, extra, false, mouse.usFlags, mouse.lLastX, mouse.lLastY, true, ticks);
+                    mouse.usButtonFlags, extra, false, mouse.usFlags, mouse.lLastX, mouse.lLastY, true);
                 return true;
             }
-            // 触摸提升出来的鼠标报文不要，否则 RawInput 触摸 + 提升鼠标会画两遍。
-            if ((extra & 0xFFFFFF00) == 0xFF515700)
-                return false;
 
-            // 还有一类提升鼠标不带 0xFF515700 标记（部分触摸屏驱动直接合成绝对坐标鼠标）：
-            // hDevice 为空（系统合成，没有设备句柄）+ 绝对坐标模式（真实鼠标永远报相对位移）。
-            // 它和 HID 触摸是同一根手指的两份报告，而且搬到独立输入线程后是攒批投递的，
-            // 落笔时取到的指针位置可能已经晚了十几毫秒 —— 多出来的这一笔会从上一笔的尾部
-            // 斜穿到当前落笔点，看起来就是"两笔被一条直线连起来"。
-            if (headerData.hDevice == IntPtr.Zero && (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0)
-                return false;
+            // 触摸提升出来的鼠标报文不要，否则 RawInput 触摸 + 提升鼠标会画两遍。
+            // 标准触摸注入带 0xFF515700；本机驱动的提升报文不带这个标记，靠下面的坐标影子识别。
+            // 注意必须返回 true：返回 false 会被画布当成 HID 触摸报文去解析、触发设备重扫。
+            if ((extra & 0xFFFFFF00) == 0xFF515700)
+            {
+                NotePromotedCursor();
+                ev = PromotedEvent(headerData.hDevice, mouse);
+                return true;
+            }
+
+            bool promotedDown = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
+            bool promotedUp = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) != 0;
+            bool absolute = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
+
+            // 本机的触摸提升副本有一个稳定标记：usFlags 多出 0x10（实测 0x13 = 绝对 + 虚拟桌面 + 0x10），
+            // 而且 lLastX/lLastY 填的是**屏幕像素**。真正的绝对鼠标是 0x3 + 0..65535 归一值，
+            // 两者的原始坐标量纲差了 17 倍 —— 之前直接比原始坐标，就把鼠标在左上角那一小块
+            // （数值正好落在某个触点的像素坐标附近）误判成提升副本，表现就是"那里画不出墨"。
+            bool promotedMark = absolute && (mouse.usFlags & 0x10) != 0;
+
+            // 提升副本：绝对坐标 + 与近期 HID 接触落在同一个屏幕位置（归一后比较）。
+            // 物理鼠标报相对位移，不会命中这里；一旦认出按下，就锁到这次提升的抬起。
+            if (promotedMark || (absolute && (_promotedDown || IsTouchShadow(mouse.lLastX, mouse.lLastY))))
+            {
+                if (promotedDown)
+                    _promotedDown = true;
+                else if (promotedUp)
+                    _promotedDown = false;
+                NotePromotedCursor();
+                ev = PromotedEvent(headerData.hDevice, mouse);
+                return true;
+            }
+            // 提升的抬起偶尔是相对报文：清掉锁，但事件本身按真实鼠标继续走（抬起本身无害）。
+            if (_promotedDown && promotedUp)
+                _promotedDown = false;
 
             DeviceState st = GetDevice(headerData.hDevice);
-            UpdatePosition(st, mouse);
+
+            // 触摸提升时 Windows 会把系统指针挪到触点上。指针还停在那儿时，
+            // GetCursorPos 给的是"手指最后一次的位置"，不是鼠标的位置：
+            // 用它落笔就会把新笔画的起点拽到上一笔触摸的尾部（用户看到的就是"两笔首尾相连"）。
+            bool staleCursor = false;
+            if (GetCursorPos(out POINT cursorNow))
+                staleCursor = _promotedCursorKnown
+                    && cursorNow.X == _promotedCursorX && cursorNow.Y == _promotedCursorY;
+
+            // 鼠标自己真的动过 = 指针位置已经由鼠标产生，不再是触摸留下的。
+            bool moved = mouse.lLastX != 0 || mouse.lLastY != 0;
+            bool posValid = moved || !staleCursor;
+
+            UpdatePosition(st, mouse, staleCursor);
 
             // 系统指针模式：墨迹必须跟着真实光标，不能用裸计数累计（系统加速会导致两者漂移）。
-            if (UseSystemPointerPosition && GetCursorPos(out POINT systemPoint))
+            // 只有"指针可信"时才采用它：停在触点上的那个坐标属于触摸，不属于鼠标。
+            if (UseSystemPointerPosition && !staleCursor && GetCursorPos(out POINT systemPoint))
             {
                 st.X = systemPoint.X;
                 st.Y = systemPoint.Y;
@@ -311,9 +508,37 @@ internal static class RawMouseInput
             if (down) st.LeftDown = true;
             else if (up) st.LeftDown = false;
 
+            // 按下了但位置不可信（鼠标压在触摸留下的指针位置上、自己还没动过）：
+            // 先记账不落笔，等第一个可信位置再补这次落笔 —— 宁可晚一帧，也不能从上一笔的尾部起笔。
+            if (_downPending)
+            {
+                if (posValid && !up)
+                {
+                    _downPending = false;
+                    down = true;
+                }
+                else
+                {
+                    if (up || !st.LeftDown)
+                        _downPending = false;
+                    ev = new Event(headerData.hDevice, st.PointerId, st.X, st.Y, false, false, false,
+                        mouse.usButtonFlags, extra, st.LeftDown,
+                        mouse.usFlags, mouse.lLastX, mouse.lLastY, false);
+                    return true;
+                }
+            }
+            else if (down && !posValid)
+            {
+                _downPending = true;
+                ev = new Event(headerData.hDevice, st.PointerId, st.X, st.Y, false, false, false,
+                    mouse.usButtonFlags, extra, st.LeftDown,
+                    mouse.usFlags, mouse.lLastX, mouse.lLastY, false);
+                return true;
+            }
+
             ev = new Event(headerData.hDevice, st.PointerId, st.X, st.Y,
                 down, up, !down && !up, mouse.usButtonFlags, extra, st.LeftDown,
-                mouse.usFlags, mouse.lLastX, mouse.lLastY, false, ticks);
+                mouse.usFlags, mouse.lLastX, mouse.lLastY, false);
             return true;
         }
         catch (Exception ex)
@@ -342,9 +567,15 @@ internal static class RawMouseInput
         }
     }
 
-    private static void UpdatePosition(DeviceState st, RAWMOUSE mouse)
+    private static void UpdatePosition(DeviceState st, RAWMOUSE mouse, bool staleCursor)
     {
         bool absolute = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
+        bool carried = mouse.lLastX != 0 || mouse.lLastY != 0 || mouse.usButtonFlags != 0;
+        if (carried)
+        {
+            st.Moved = true;
+            st.LastActivityTicks = Stopwatch.GetTimestamp();
+        }
 
         // 相对设备先定起点再叠加本次增量，否则第一帧的位移会被起点覆盖掉。
         if (!st.Seeded)
@@ -369,6 +600,19 @@ internal static class RawMouseInput
 
         if (absolute)
         {
+            if (mouse.lLastX == 0 && mouse.lLastY == 0)
+            {
+                // 绝对设备的 (0,0) 是"本次没有有效坐标"的空报文（UU 远程等虚拟鼠标就只发这个），
+                // 不能当成真的左上角：否则位置被钉在原点，只能在屏幕左上角那一小块里落墨。
+                // 指针刚被触摸挪到触点上时同样不能用它 —— 那属于手指，不属于鼠标。
+                if (!staleCursor && GetCursorPos(out POINT real))
+                {
+                    st.X = real.X;
+                    st.Y = real.Y;
+                }
+                return;
+            }
+
             int ox = 0, oy = 0, w = GetSystemMetrics(0), h = GetSystemMetrics(1);
             if ((mouse.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0)
             {
