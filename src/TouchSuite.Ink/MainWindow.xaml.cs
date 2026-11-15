@@ -110,6 +110,16 @@ public partial class MainWindow : Window, IMouseHost
     private HwndSource? _hwndSrc;
     private HwndSourceHook? _wndProcHook;    // 必须存字段，否则委托被 GC 后回调悬空
     private ContactTracker? _tracker;
+    /// <summary>笔/手指的 WM_POINTER 通道（鼠标仍走 RawInput）。</summary>
+    private readonly PointerInput _pointerInput = new();
+    /// <summary>Win7 的触摸通道（WM_TOUCH）。</summary>
+    private readonly WmTouchInput _wmTouchInput = new();
+
+    // ---- 输入源诊断计数：状态栏里直接看"这条路上有没有报文"，不用翻日志 ----
+    private int _pointerMsgCount, _pointerDownCount;
+    private int _touchMsgCount, _touchDownCount;
+    /// <summary>接收 WM_POINTER 的全屏覆盖窗口（批注时去掉 WS_EX_TRANSPARENT 才开始收 pointer）。</summary>
+    private IntPtr _pointerHwnd = IntPtr.Zero;
 
     /// <summary>跟踪日志用的消息序号与上一消息时刻（--inputtrace）。</summary>
     private long _traceSeq;
@@ -398,6 +408,8 @@ public partial class MainWindow : Window, IMouseHost
         // 输入统一挂在独立的输入线程上：HID 触摸与 RAWMOUSE 共用同一个消息循环。
         if (_inkWindow is not null)
         {
+            // 墨迹层在最上层：触摸/笔消息会先落到它身上，必须由它转给这条 UI 线程。
+            _inkWindow.RelayTarget = _hwnd;
             _inkWindow.SetMouseHost(this);
             PublishToolbarHits();
             RegisterRawInput(_inkWindow.Handle);
@@ -451,17 +463,28 @@ public partial class MainWindow : Window, IMouseHost
             return;
 
         int id = ++_strokeSeq;
-        _layer.Begin(id, new InkSample(300, 300, 9, 26, 111, 235, 255), false);
-        for (int i = 0; i < 60; i++)
+        // 带真实时间戳：收锋（按时间窗取弧长）和速度→笔宽都要 ticks 才生效，
+        // 没有 ticks 的自检笔画会绕过这两条通路，看不出观感差异。
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+        long dt = System.Diagnostics.Stopwatch.Frequency / 120;   // 120Hz 采样
+        // 粗笔 + 强烈变宽：逐段 DrawLine 的"圆头反复合成"和"平头子线拼楔形"
+        // 在这个尺度下才会明显露出来，细笔看不出来。
+        float baseW = App.SelfTestThick ? 34f : 9f;
+        float wobble = App.SelfTestThick ? 22f : 0f;
+        _layer.Begin(id, new InkSample(300, 340, baseW, 26, 111, 235, 255, t0), false);
+        for (int i = 1; i <= 120; i++)
         {
-            float x = 300 + i * 12f;
-            float y = 300 + 80f * MathF.Sin(i / 8f);
-            _layer.Extend(id, new InkSample(x, y, 4 + (i % 5), 26, 111, 235, 255));
+            // 先加速后减速，收尾那段减速正好考验收锋窗口
+            float speed = 6f + 14f * MathF.Sin(MathF.PI * i / 120f);
+            float x = 300 + i * speed;
+            float y = 340 + 90f * MathF.Sin(i / 14f);
+            float w = baseW + wobble * MathF.Sin(i / 6f);
+            _layer.Extend(id, new InkSample(x, y, w, 26, 111, 235, 255, t0 + i * dt));
         }
         _layer.End(id);
         Log.Write("[自检] 已推入测试笔画");
 
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(App.SelfTestHold ? 12 : 2.5) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
@@ -487,6 +510,59 @@ public partial class MainWindow : Window, IMouseHost
     /// </summary>
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        // 墨迹层转发过来的触摸/笔：还原成原始消息，走和直接投递时完全相同的分支。
+        if (msg == InkSurfaceWindow.RelayMessage)
+        {
+            HandleRelayedTouch(wParam, lParam);
+            handled = true;
+            return IntPtr.Zero;
+        }
+
+        // 笔/手指：按 InputSource 三选一（Auto 已按系统版本展开）。
+        // 鼠标永远走 RawInput —— WM_POINTER 对鼠标要开进程级 EnableMouseInPointer，
+        // 那会把 WPF 的 WM_MOUSEMOVE/LBUTTONDOWN 全部变成 WM_POINTER，工具栏当场失灵。
+        switch (InkSettings.ResolvedInputSource)
+        {
+            case InkInputSource.Pointer:
+                if (_pointerEventsBuffer is not null)
+                {
+                    _pointerEventsBuffer.Clear();
+                    if (_pointerInput.HandleMessage(hwnd, msg, wParam, lParam,
+                            _pointerEventsBuffer, _vm.Annotating))
+                    {
+                        _pointerMsgCount++;
+                        foreach (ContactTracker.ContactEvent ce in _pointerEventsBuffer)
+                            if (ce.Kind == ContactTracker.Kind.Down) _pointerDownCount++;
+                        if (_pointerEventsBuffer.Count > 0)
+                            DispatchPointerEvents(_pointerEventsBuffer);
+                        handled = true;
+                        return IntPtr.Zero;
+                    }
+                }
+                break;
+
+            case InkInputSource.WmTouch:
+                if (_wmTouchInput.Enabled && _pointerEventsBuffer is not null)
+                {
+                    _pointerEventsBuffer.Clear();
+                    if (_wmTouchInput.HandleMessage(hwnd, msg, wParam, lParam, _pointerEventsBuffer))
+                    {
+                        _touchMsgCount++;
+                        foreach (ContactTracker.ContactEvent ce in _pointerEventsBuffer)
+                            if (ce.Kind == ContactTracker.Kind.Down) _touchDownCount++;
+                        if (_pointerEventsBuffer.Count > 0)
+                            DispatchPointerEvents(_pointerEventsBuffer);
+                        handled = true;
+                        return IntPtr.Zero;
+                    }
+                }
+                break;
+
+            default:
+                // RawInput：由独立输入线程收全量报文，这里什么也不做。
+                break;
+        }
+
         if (msg == InputThread.WakeMessage)
             DrainInput();
         else if (msg == Win32.WM_SETTINGCHANGE)
@@ -499,6 +575,79 @@ public partial class MainWindow : Window, IMouseHost
     }
 
     private readonly List<InputItem> _inputBatch = new();
+
+    /// <summary>WM_POINTER 解码结果（复用，避免每条消息分配）。</summary>
+    private readonly List<ContactTracker.ContactEvent> _pointerEventsBuffer = new();
+
+    /// <summary>
+    /// 处理墨迹层转发过来的触摸/笔消息。
+    /// <para>这里是关键：墨迹层（置顶全屏窗）会先拿到 WM_TOUCH / WM_POINTER，
+    /// 它把 wParam/lParam 原样 PostMessage 过来，我们在这条 UI 线程上按原消息号解码。</para>
+    /// </summary>
+    private void HandleRelayedTouch(IntPtr wParam, IntPtr lParam)
+    {
+        if (_pointerEventsBuffer is null)
+            return;
+        _pointerEventsBuffer.Clear();
+
+        switch (InkSettings.ResolvedInputSource)
+        {
+            case InkInputSource.WmTouch:
+                if (!_wmTouchInput.Enabled)
+                    _wmTouchInput.Enable(_hwnd);   // 转发目标就是它自己，确保已注册
+                if (_wmTouchInput.HandleMessage(_hwnd, Win32.WM_TOUCH, wParam, lParam, _pointerEventsBuffer))
+                {
+                    _touchMsgCount++;
+                    foreach (ContactTracker.ContactEvent ce in _pointerEventsBuffer)
+                        if (ce.Kind == ContactTracker.Kind.Down) _touchDownCount++;
+                    if (_pointerEventsBuffer.Count > 0)
+                        DispatchPointerEvents(_pointerEventsBuffer);
+                }
+                break;
+
+            case InkInputSource.Pointer:
+                // 转发的 pointer 消息里，wParam 低 16 位还是 pointerId；
+                // 具体是哪个子消息由 lParam 无关，这里按 UPDATE 处理即可
+                // （DOWN/UP 由 pointerId 的内部状态决定）。
+                _pointerInput.Enable();
+                if (_pointerInput.HandleMessage(_hwnd, Win32.WM_POINTERUPDATE, wParam, lParam,
+                        _pointerEventsBuffer, _vm.Annotating))
+                {
+                    _pointerMsgCount++;
+                    foreach (ContactTracker.ContactEvent ce in _pointerEventsBuffer)
+                        if (ce.Kind == ContactTracker.Kind.Down) _pointerDownCount++;
+                    if (_pointerEventsBuffer.Count > 0)
+                        DispatchPointerEvents(_pointerEventsBuffer);
+                }
+                break;
+        }
+
+        UpdateStatus();
+    }
+
+    /// <summary>把 pointer 事件喂给既有的落笔/移动/抬笔通路，不做第二套绘制逻辑。</summary>
+    private void DispatchPointerEvents(List<ContactTracker.ContactEvent> events)
+    {
+        foreach (ContactTracker.ContactEvent e in events)
+        {
+            var p = new Point(e.X, e.Y);
+            // 图形拖动 / 手势 / 线擦都在 PointerDown/Move/Up 内部判定，
+            // 和 RawInput 路径共用同一套业务逻辑，这里不分叉。
+            switch (e.Kind)
+            {
+                case ContactTracker.Kind.Down:
+                    if (!_strokeOfPointer.ContainsKey(e.StableId))
+                        PointerDown(e.StableId, p, e.Pressure01, e.W, e.H);
+                    break;
+                case ContactTracker.Kind.Move:
+                    PointerMove(e.StableId, p, e.Pressure01, e.W, e.H);
+                    break;
+                case ContactTracker.Kind.Up:
+                    PointerUp(e.StableId);
+                    break;
+            }
+        }
+    }
 
     /// <summary>
     /// 输入线程一次性投递过来的积压：按到达顺序逐项还原成触摸帧 / 鼠标报文。
@@ -520,8 +669,10 @@ public partial class MainWindow : Window, IMouseHost
                     else
                         OnRawMouse(item.Mouse);
                 }
-                else
+                else if (InkSettings.ResolvedInputSource == InkInputSource.RawInput)
                 {
+                    // 只有 RawInput 才是触摸的权威来源；Pointer/WmTouch 那两条路上
+                    // 这里再喂一遍会让同一根手指画两条笔迹。
                     OnHidFrames(item.Frames!, item.Ticks);
                 }
             }
@@ -1789,6 +1940,25 @@ public partial class MainWindow : Window, IMouseHost
             Log.Write("[输入源] 提示：本机设备未声明接触宽高(0x0D:0x48/0x49)，接触尺寸拿不到");
 
         Log.Write($"[输入源] {_rawInfo} 画布=0x{target.ToInt64():X}");
+
+        // 笔/手指通道：按解析后的输入源启用。
+        _wmTouchInput.Disable();
+        _pointerInput.Reset();
+        switch (InkSettings.ResolvedInputSource)
+        {
+            case InkInputSource.Pointer:
+                _pointerInput.Enable();
+                Log.Write($"[输入源] 笔/手指 = WM_POINTER（{_pointerInput.Describe()}）；鼠标 = RawInput");
+                break;
+            case InkInputSource.WmTouch:
+                _wmTouchInput.Reset();
+                _wmTouchInput.Enable(_hwnd);
+                Log.Write($"[输入源] 笔/手指 = WM_TOUCH（RegisterTouchWindow={( _wmTouchInput.Enabled ? "成功" : "失败")}）；鼠标 = RawInput");
+                break;
+            default:
+                Log.Write("[输入源] 笔/手指 = RawInput HID 自解析；鼠标 = RawInput");
+                break;
+        }
         UpdateStatus();
     }
 
@@ -2587,8 +2757,10 @@ public partial class MainWindow : Window, IMouseHost
         // 优先用调用方给的**真实采样时刻**（RawInput 子帧回推），
         // 都没有才退化成"处理时刻"。QPC 时间戳：TickCount 只有 15.6ms 粒度，估不准速度。
         long ticks = _pendingSampleTicks != 0 ? _pendingSampleTicks : Stopwatch.GetTimestamp();
-        if (_widthMode == 0 && InkSettings.Taper)
-            width = ApplySimulatedWidth(pointerId, baseWidth, width, screenPx, ticks);
+        // 速度→宽度已经下沉到 Ink.StrokeModeler（按模型输出点算，和位置同相位）。
+        // 这里只保留"手施加的压力 / 接触尺寸"这一层，否则会叠加两次速度系数：
+        // 慢写被乘 1.4×1.4、快写被乘 0.8×0.8，笔迹粗细会夸张到失真。
+        _ = _widthState;   // 旧的 WPF 侧估计器保留字段，便于 A/B 时临时改回。
         float w = (float)Math.Clamp(width, 0.5, 64.0);
         return new InkSample((float)screenPx.X, (float)screenPx.Y, w, _vm.PenColor.R, _vm.PenColor.G, _vm.PenColor.B, _vm.PenColor.A, ticks);
     }
@@ -2920,6 +3092,34 @@ public partial class MainWindow : Window, IMouseHost
     };
 
     /// <summary>设置窗口改动后重新读入粗细策略；不重建墨迹层。</summary>
+    /// <summary>
+    /// 重新注册触摸/笔输入源（设置里改 InputSource 时调用，立即生效）。
+    /// RawInput 挂在输入线程上，WM_TOUCH 要在 WPF 窗口上 RegisterTouchWindow，
+    /// 所以两条路都要按新选择重新走一遍注册。
+    /// </summary>
+    internal void ReRegisterInput()
+    {
+        if (_inkWindow is null)
+            return;
+
+        _wmTouchInput.Disable();
+        _pointerInput.Reset();
+        _wmTouchInput.Reset();
+
+        switch (InkSettings.ResolvedInputSource)
+        {
+            case InkInputSource.Pointer:
+                _pointerInput.Enable();
+                break;
+            case InkInputSource.WmTouch:
+                _wmTouchInput.Enable(_hwnd);
+                break;
+        }
+        RegisterRawInput(_inkWindow.Handle);
+        Log.Write($"[输入源] 切换为 {InkSettings.ResolvedInputSource}（设置页）");
+        UpdateStatus();
+    }
+
     internal void ApplyInkSettings()
     {
         _vm.StrokeWidth = InkSettings.Width;
@@ -2930,6 +3130,7 @@ public partial class MainWindow : Window, IMouseHost
         // AOT 核心有自己的一份 InkSettings 静态状态，必须显式让它重读文件。
         NativeCanvas.ReloadSettings();
         UpdateMouseMode();   // 多鼠标开关可能变了：立即在系统指针/软件光标之间切换
+        _pointerMsgCount = _pointerDownCount = _touchMsgCount = _touchDownCount = 0;
         UpdateStatus();
     }
 
@@ -3053,9 +3254,21 @@ public partial class MainWindow : Window, IMouseHost
             _ => "GPU：—",
         };
 
-        string touch = _touchRawOk
-            ? $"触摸 RawInput：已启用（HID 设备 {_touchDeviceCount}）"
-            : "触摸 RawInput：未启用";
+        // 显示"实际生效的输入源"，而不是永远写 RawInput：用户需要一眼看出
+        // 现在到底是哪条路在收触摸，画不出来时才知道该切哪个。
+        // 显示"实际生效的输入源 + 收到的报文数"，而不是永远写已启用：
+        // 用户需要一眼看出这条路上到底有没有报文进来，才知道该不该切换。
+        InkInputSource src = InkSettings.ResolvedInputSource;
+        string touch = src switch
+        {
+            InkInputSource.Pointer =>
+                $"笔/手指：WM_POINTER（pointer 消息 {_pointerMsgCount}，落笔 {_pointerDownCount}）",
+            InkInputSource.WmTouch =>
+                $"笔/手指：WM_TOUCH（注册={(_wmTouchInput.Enabled ? "成功" : "失败")}，消息 {_touchMsgCount}，落笔 {_touchDownCount}）",
+            _ => _touchRawOk
+                ? $"笔/手指：RawInput（HID 设备 {_touchDeviceCount}，帧 {_rawWmInputCount}）"
+                : "笔/手指：RawInput 未启用",
+        };
         string mouseMode = InkSettings.MultiMouse
             ? (_softwareCursors ? $"多鼠标·软件光标（{RawMouseInput.DeviceCount} 只）" : "单鼠标·系统指针")
             : "系统指针（多鼠标支持已关）";

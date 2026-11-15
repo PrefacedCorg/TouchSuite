@@ -25,6 +25,7 @@
     <Compile Include="..\TouchSuite.Ink\Ink\D3D11StrokeShaders.cs" Link="Ink\D3D11StrokeShaders.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\StrokeModeler.cs" Link="Ink\StrokeModeler.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\GdiInkLayer.cs" Link="Ink\GdiInkLayer.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\StrokeOutline.cs" Link="Ink\StrokeOutline.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\DCompInkLayer.cs" Link="Ink\DCompInkLayer.cs" />
     <Compile Include="..\TouchSuite.Ink\InkSurfaceWindow.cs" Link="InkSurfaceWindow.cs" />
     <Compile Include="..\TouchSuite.Ink\Log.cs" Link="Log.cs" />
@@ -36,6 +37,8 @@
     <Compile Include="..\TouchSuite.Ink\Input\RawHidTouch.cs" Link="Input\RawHidTouch.cs" />
     <Compile Include="..\TouchSuite.Ink\Input\RawMouseInput.cs" Link="Input\RawMouseInput.cs" />
     <Compile Include="..\TouchSuite.Ink\Input\NativeMouseRouter.cs" Link="Input\NativeMouseRouter.cs" />
+    <Compile Include="..\TouchSuite.Ink\Input\PointerInput.cs" Link="Input\PointerInput.cs" />
+    <Compile Include="..\TouchSuite.Ink\Input\WmTouchInput.cs" Link="Input\WmTouchInput.cs" />
   </ItemGroup>
 
 </Project>

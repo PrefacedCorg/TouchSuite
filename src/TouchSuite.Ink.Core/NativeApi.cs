@@ -37,6 +37,15 @@ internal static class NativeApi
     public static IntPtr SurfaceHwnd(IntPtr surface)
         => surface == IntPtr.Zero ? IntPtr.Zero : Get<InkSurfaceWindow>(surface).Handle;
 
+    /// <summary>设置触摸/笔消息的转发目标（宿主 UI 窗口）；0 = 关闭。</summary>
+    [UnmanagedCallersOnly(EntryPoint = "tsink_surface_set_relay")]
+    public static void SurfaceSetRelay(IntPtr surface, IntPtr target)
+    {
+        if (surface == IntPtr.Zero)
+            return;
+        Get<InkSurfaceWindow>(surface).RelayTarget = target;
+    }
+
     [UnmanagedCallersOnly(EntryPoint = "tsink_surface_show")]
     public static void SurfaceShow(IntPtr surface, int visible)
         => Get<InkSurfaceWindow>(surface).SetVisible(visible != 0);

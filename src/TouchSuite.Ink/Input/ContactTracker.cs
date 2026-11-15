@@ -51,7 +51,12 @@ internal sealed class ContactTracker
     /// 窗口内又收到同一位置的触点（设备误报零接触的抖动）就撤销挂起继续原轨道；
     /// 窗口内再收不到任何报文才真抬手（由宿主定时器 <see cref="FlushPendingLifts"/> 补齐）。
     /// </summary>
-    public int LiftConfirmMs { get; set; } = 80;
+    /// <remarks>
+    /// 只在"证据不足"时才生效（设备在按住时报了零接触、或抬手过渡帧）。
+    /// 设备明确报整体零接触的抬手走 <see cref="Sync"/> 里的立即结束分支，不受这个窗口影响。
+    /// 从 80 收到 45：即使走确认路径，也不该让人感觉"抬手有延迟"。
+    /// </remarks>
+    public int LiftConfirmMs { get; set; } = 45;
 
     /// <summary>
     /// CID 匹配的最大位移速度（px/ms）。4 槽位设备在 5 指快速落抬时会把刚释放的 CID
@@ -287,9 +292,9 @@ internal sealed class ContactTracker
             matched.Add(t.StableId);
         }
 
-        // ② 抬手过渡帧（设备把 TipSwitch 清零但坐标/尺寸还在）：先补一个 Move 把末点画出来，
-        //    但**不立刻结束轨道** —— 先挂起，等确认窗口里真的没有后续报文再说（这台虚拟设备会
-        //    按住不动时间歇报"零接触"，立刻 Up 会把正在拖的几何图形当场固定）。
+        // ② 抬手过渡帧（设备把 TipSwitch 清零但坐标/尺寸还在）：补一个 Move 把末点画到真实位置，
+        //    然后立即结束轨道 —— 这一帧本身就是"哪根手指抬了"的明确证据。
+        //    （旧实现在这里挂起等确认窗口，是造成"抬手要等 80ms+"的主因之一。）
         foreach (TrackIn c in lift)
         {
             Track? t = Match(c, matched, dupCids, relaxed: true);
@@ -307,9 +312,16 @@ internal sealed class ContactTracker
                 outEvents.Add(Event(t, Kind.Move));   // 末点补位：画到真实抬手位置
                 t.LiftSent = true;
             }
-            t.PendingLift = true;
-            t.PendingLiftMs = now;
+
+            // 设备已经用「TipSwitch 清零 + 坐标还在」明确点名这根手指抬了，
+            // 这就是确凿证据，不必再等确认窗口 —— 直接结束轨道，抬手零延迟。
+            //
+            // 确认窗口原本要防的是"触摸通道整体误报零接触"，那种情况不会有
+            // 带坐标的抬手指点（走的是下面 countZero 分支），与这里互不干扰。
+            outEvents.Add(Event(t, Kind.Up));
+            t.PendingLift = false;
             matched.Add(t.StableId);
+            Trace?.Invoke($"liftFrame sid={t.StableId} immediateUp");
         }
 
         // ③ 这一帧没被匹配到的轨道：先挂起（countZero 抖动）/ 超过容忍窗口才真抬手
@@ -321,10 +333,27 @@ internal sealed class ContactTracker
                 continue;
 
             t.MissingFrames++;
+
+            // 设备明确报「接触数 == 0」且这一帧一根按下的触点都没有 = 真抬手。
+            //
+            // ⚠ 这里原来和"误报抖动"走同一条挂起路径，于是每次抬手都要等
+            // LiftConfirmMs(80ms) + 10ms 定时器轮询，用户感觉"抬手确认太久"。
+            // 但确认窗口本来只为两种情况准备：
+            //   ① 设备在按住不动时偶尔误报一帧零接触（见 lift 分支的注释）；
+            //   ② 抬手过渡帧（TipSwitch 清零但坐标还在）。
+            // 这两种都发生在<h4>收到过该触点</h4>的帧里，而不是"整帧零接触"。
+            // 所以整帧零接触可以直接结束轨道，不必再等确认。
+            if (countZero && live.Count == 0 && lift.Count == 0)
+            {
+                Trace?.Invoke($"unmatched sid={t.StableId} miss={t.MissingFrames} countZero=immediateUp");
+                outEvents.Add(Event(t, Kind.Up));
+                toRemove.Add(t.StableId);
+                continue;
+            }
             if (countZero)
             {
-                // 整帧报「零接触」但这一帧没带抬手触点：同样先挂起，
-                // 素材/几何拖动期间不能因为一帧误报就把笔画结束掉。
+                // 零接触帧里还带着别的抬手指点：说明是多指场景里某一根走了，
+                // 保守起见仍走挂起确认，避免误伤正在拖动的另一根。
                 t.PendingLift = true;
                 t.PendingLiftMs = now;
                 Trace?.Invoke($"unmatched sid={t.StableId} miss={t.MissingFrames} suspend=countZero");

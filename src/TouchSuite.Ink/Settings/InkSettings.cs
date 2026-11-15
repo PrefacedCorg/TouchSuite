@@ -12,6 +12,21 @@ internal sealed class InkSettingsData
     public bool PredictionMouse { get; set; } = true; // 鼠标笔迹预测（外推笔尖）
     public bool Smoothing { get; set; } = true;    // 二次贝塞尔平滑
     public bool Taper { get; set; } = true;        // 笔锋（收笔渐细）
+    /// <summary>笔迹用"整条轮廓一次填充"渲染，而不是逐段 DrawLine 拼圆头。</summary>
+    public bool OutlineFill { get; set; } = true;
+    /// <summary>速度→笔宽（慢写粗、快写细）；关掉则笔宽只由压力/固定宽度决定。</summary>
+    public bool SimulatedWidth { get; set; } = true;
+    /// <summary>
+    /// 笔/手指输入源：true = WM_POINTER（真实时间戳、系统稳定 pointerId），
+    /// false = 原来的 RawInput HID 自解析。鼠标始终走 RawInput。
+    /// </summary>
+    public bool PointerInput { get; set; } = true;
+
+    /// <summary>
+    /// 笔/手指输入源。Auto = 按系统版本选（Win8+ Pointer / Win7 WmTouch / 更早 RawInput）；
+    /// 也可手动固定，用于在任意系统上回归某一条路径。
+    /// </summary>
+    public int InputSource { get; set; } = 0;
     /// <summary>实验：D2D+ULW 回退层改用纯 D3D11 三角形渲染（DComp 后端不受影响）。</summary>
     public bool D3DRender { get; set; }
 
@@ -81,6 +96,39 @@ internal static class InkSettings
         set => _data.Taper = value;
     }
 
+    public static bool OutlineFill
+    {
+        get => BoolOverride(nameof(InkSettingsData.OutlineFill), _data.OutlineFill);
+        set => _data.OutlineFill = value;
+    }
+
+    public static bool SimulatedWidth
+    {
+        get => BoolOverride(nameof(InkSettingsData.SimulatedWidth), _data.SimulatedWidth);
+        set => _data.SimulatedWidth = value;
+    }
+
+    public static bool PointerInput
+    {
+        get => BoolOverride(nameof(InkSettingsData.PointerInput), _data.PointerInput);
+        set => _data.PointerInput = value;
+    }
+
+    public static int InputSource
+    {
+        get => IntOverride(nameof(InkSettingsData.InputSource), _data.InputSource);
+        set => _data.InputSource = Math.Clamp(value, 0, 3);
+    }
+
+    /// <summary>解析后的实际输入源（Auto 已按系统版本展开）。</summary>
+    public static InkInputSource ResolvedInputSource => InputSource switch
+    {
+        1 => InkInputSource.Pointer,
+        2 => InkInputSource.WmTouch,
+        3 => InkInputSource.RawInput,
+        _ => WmTouchInput.ResolveAuto(),
+    };
+
     public static bool D3DRender
     {
         get => _data.D3DRender;
@@ -133,6 +181,31 @@ internal static class InkSettings
     /// 读配置。这里刻意不用 <c>System.Text.Json</c> 的反射序列化：Core 是 NativeAOT 发布的，
     /// 反射路径在 AOT 下会直接失效（编译期还会报 IL2026 / IL3050）。字段就这么几个，手写扫描足够。
     /// </summary>
+    /// <summary>
+    /// 命令行强制值（--segments / --no-simwidth 等）。Load 读完盘要再套一遍，
+    /// 否则命令行开关会被 settings.json 里的旧值覆盖掉 —— 这个坑实际踩过一次。
+    /// </summary>
+    /// <summary>
+    /// 命令行覆盖：只作用在<b>读取</b>这一侧，绝不写回 <c>_data</c>。
+    /// <para>踩过的坑：一开始是直接给 static 属性赋值，结果 <see cref="Save"/> 把调试用的
+    /// <c>--segments</c> 假值写进了 settings.json，之后每次启动都变成逐段渲染，
+    /// 排查了半天才发现"轮廓填充"其实一直在生效、只是被配置关掉了。</para>
+    /// </summary>
+    private static readonly Dictionary<string, bool> _cliBool = new();
+    private static readonly Dictionary<string, int> _cliInt = new();
+
+    /// <summary>登记一个命令行布尔覆盖（本次运行有效，不落盘）。</summary>
+    public static void ForceBool(string name, bool value) => _cliBool[name] = value;
+
+    /// <summary>登记一个命令行整数覆盖（本次运行有效，不落盘）。</summary>
+    public static void ForceInt(string name, int value) => _cliInt[name] = value;
+
+    private static bool BoolOverride(string name, bool fallback) =>
+        _cliBool.TryGetValue(name, out bool v) ? v : fallback;
+
+    private static int IntOverride(string name, int fallback) =>
+        _cliInt.TryGetValue(name, out int v) ? v : fallback;
+
     public static void Load()
     {
         try
@@ -148,6 +221,10 @@ internal static class InkSettings
             PredictionMouse = ReadBool(json, nameof(InkSettingsData.PredictionMouse), legacyPrediction);
             Smoothing = ReadBool(json, nameof(InkSettingsData.Smoothing), Smoothing);
             Taper = ReadBool(json, nameof(InkSettingsData.Taper), Taper);
+            OutlineFill = ReadBool(json, nameof(InkSettingsData.OutlineFill), OutlineFill);
+            SimulatedWidth = ReadBool(json, nameof(InkSettingsData.SimulatedWidth), SimulatedWidth);
+            PointerInput = ReadBool(json, nameof(InkSettingsData.PointerInput), PointerInput);
+            InputSource = (int)ReadNumber(json, nameof(InkSettingsData.InputSource), InputSource);
             D3DRender = ReadBool(json, nameof(InkSettingsData.D3DRender), D3DRender);
             MultiMouse = ReadBool(json, nameof(InkSettingsData.MultiMouse), MultiMouse);
             WidthMode = (int)ReadNumber(json, nameof(InkSettingsData.WidthMode), WidthMode);
@@ -175,6 +252,12 @@ internal static class InkSettings
             sb.Append("  \"PredictionMouse\": ").Append(Bool(PredictionMouse)).Append(",\n");
             sb.Append("  \"Smoothing\": ").Append(Bool(Smoothing)).Append(",\n");
             sb.Append("  \"Taper\": ").Append(Bool(Taper)).Append(",\n");
+            // Save 必须写 _data 原值：走 static getter 会把命令行的临时覆盖一起落盘，
+            // 下次启动就变成"配置被调试开关改坏了"。
+            sb.Append("  \"OutlineFill\": ").Append(Bool(_data.OutlineFill)).Append(",\n");
+            sb.Append("  \"SimulatedWidth\": ").Append(Bool(_data.SimulatedWidth)).Append(",\n");
+            sb.Append("  \"PointerInput\": ").Append(Bool(_data.PointerInput)).Append(",\n");
+            sb.Append("  \"InputSource\": ").Append(_data.InputSource).Append(",\n");
             sb.Append("  \"D3DRender\": ").Append(Bool(D3DRender)).Append(",\n");
             sb.Append("  \"MultiMouse\": ").Append(Bool(MultiMouse)).Append(",\n");
             sb.Append("  \"WidthMode\": ").Append(WidthMode.ToString(CultureInfo.InvariantCulture)).Append(",\n");

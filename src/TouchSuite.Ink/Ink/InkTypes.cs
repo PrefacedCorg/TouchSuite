@@ -199,9 +199,20 @@ internal readonly record struct ToolbarHit(int Id, int Left, int Top, int Right,
     public bool Contains(int x, int y) => x >= Left && y >= Top && x < Right && y < Bottom;
 }
 
+/// <remarks>
+/// 触摸/笔消息的转发：墨迹层是覆盖全屏的置顶窗口，WM_POINTER / WM_TOUCH 会先投递到它，
+/// 所以它需要一个转发目标（UI 线程的 WPF 窗口）。不需要转发的实现留空即可。
+/// </remarks>
 internal interface IInkSurface : IDisposable
 {
     IntPtr Handle { get; }
+
+    /// <summary>
+    /// 触摸/笔消息的转发目标（UI 线程的 WPF 窗口句柄）。
+    /// 墨迹层是覆盖全屏的置顶窗口，WM_POINTER / WM_TOUCH 会先投递到它，
+    /// 由它把这些消息原样转发给 WPF 窗口再解码。IntPtr.Zero = 不转发。
+    /// </summary>
+    IntPtr RelayTarget { get; set; }
     int X { get; }
     int Y { get; }
     int Width { get; }

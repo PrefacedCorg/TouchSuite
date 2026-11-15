@@ -1,0 +1,239 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+namespace TouchSuite.Ink;
+
+/// <summary>
+/// 把一条带宽度折线转成"填充轮廓"，交给 ID2D1RenderTarget::FillGeometry 一次画完。
+///
+/// <para><b>为什么不是逐段 DrawLine</b>：每段单独画时，相邻线段的圆头在同一像素上反复合成，
+/// 接缝处覆盖率被叠成接近全不透明，边缘梯度塌陷 → 斜线和粗笔上能看到台阶；
+/// 变宽段还要切成平头子线拼楔形，末端补圆。整条轮廓一次填充后，
+/// 一条笔画只被光栅化一次，抗锯齿和 alpha 都是对的。</para>
+///
+/// <para><b>轮廓怎么来</b>：沿折线按点法线做左侧/右侧偏移，得到两条边；两端各补一个半圆
+/// （用 8 段折线近似，半径 ≥2px 时肉眼看不出多边形）。宽度渐变时左右偏移量按各自点的宽度取，
+/// 两条边长度不同也不影响——D2D 会按填充规则处理自交。</para>
+///
+/// <para><b>退化情况</b>：单点画成圆；零宽点是"断笔"标记，遇到就断开成两条独立轮廓。</para>
+/// </summary>
+internal static class StrokeOutline
+{
+    /// <summary>半圆近似的段数（每端）。半径大时适当加段，避免粗笔端头看出棱角。</summary>
+    private const int ArcSegmentsMin = 6;
+    private const int ArcSegmentsMax = 18;
+
+    /// <summary>一次提交给 D2D SinkAddLines 的点数上限，避免超长笔画撑爆临时数组。</summary>
+    private const int ChunkSize = 4096;
+
+    /// <summary>
+    /// 生成轮廓点（屏幕物理像素）。返回 null 表示这条笔迹没有可画的段。
+    /// <para>输出用一个"外环"表达：顺时针走左侧边 → 终点半圆 → 逆时针走右侧边 → 起点半圆。
+    /// 这样 WINDING 填充规则下自交区域（急转弯）也只会被填一次。</para>
+    /// </summary>
+    public static List<Gfx.D2D1_POINT_2F>? Build(List<InkSample> points, float[]? widths, int widthFrom, RectI region)
+    {
+        int n = points.Count;
+        if (n == 0)
+            return null;
+        if (n == 1)
+        {
+            float w = WidthAt(points, widths, widthFrom, 0);
+            if (w <= 0.01f)
+                return null;
+            return Circle(points[0].X, points[0].Y, w * 0.5f);
+        }
+
+        // 先把"断笔"（宽度 <= 0）切开：图形预览用零宽点分隔子路径。
+        var outline = new List<Gfx.D2D1_POINT_2F>(n * 2 + 32);
+        int start = 0;
+        bool any = false;
+        for (int i = 0; i <= n; i++)
+        {
+            bool breakHere = i == n || WidthAt(points, widths, widthFrom, i) <= 0.01f;
+            if (!breakHere)
+                continue;
+            if (i - start >= 2)
+            {
+                if (AppendRun(points, widths, widthFrom, start, i - 1, outline))
+                    any = true;
+            }
+            else if (i - start == 1)
+            {
+                // 孤点：画个圆点
+                float w = WidthAt(points, widths, widthFrom, start);
+                if (w > 0.01f)
+                {
+                    List<Gfx.D2D1_POINT_2F> dot = Circle(points[start].X, points[start].Y, w * 0.5f);
+                    outline.AddRange(dot);
+                    any = true;
+                }
+            }
+            start = i + 1;
+        }
+        return any ? outline : null;
+    }
+
+    /// <summary>把 [from, to] 这一段折线追加成闭合轮廓；点数不足返回 false。</summary>
+    private static bool AppendRun(List<InkSample> pts, float[]? widths, int widthFrom,
+        int from, int to, List<Gfx.D2D1_POINT_2F> outPts)
+    {
+        int count = to - from + 1;
+        if (count < 2)
+            return false;
+
+        // 1) 左侧边（正向）
+        var left = new List<Gfx.D2D1_POINT_2F>(count + 1);
+        var right = new List<Gfx.D2D1_POINT_2F>(count + 1);
+        for (int i = from; i <= to; i++)
+        {
+            float w = WidthAt(pts, widths, widthFrom, i) * 0.5f;
+            if (w <= 0.01f)
+                w = 0.01f;
+            (float nx, float ny) = Normal(pts, i, from, to);
+            left.Add(new Gfx.D2D1_POINT_2F(pts[i].X + nx * w, pts[i].Y + ny * w));
+            right.Add(new Gfx.D2D1_POINT_2F(pts[i].X - nx * w, pts[i].Y - ny * w));
+        }
+
+        outPts.AddRange(left);
+
+        // 2) 终点半圆：从左端点绕到右端点
+        float endW = WidthAt(pts, widths, widthFrom, to) * 0.5f;
+        (float enx, float eny) = Normal(pts, to, from, to);
+        AppendArc(outPts, pts[to].X, pts[to].Y, enx, eny, endW);
+
+        // 3) 右侧边（逆向）
+        for (int i = right.Count - 1; i >= 0; i--)
+            outPts.Add(right[i]);
+
+        // 4) 起点半圆：从右端点绕回左端点
+        float startW = WidthAt(pts, widths, widthFrom, from) * 0.5f;
+        (float snx, float sny) = Normal(pts, from, from, to);
+        AppendArc(outPts, pts[from].X, pts[from].Y, -snx, -sny, startW);
+
+        return true;
+    }
+
+    /// <summary>第 i 点的单位法线（左正右负），端点用相邻段的法线。</summary>
+    private static (float X, float Y) Normal(List<InkSample> pts, int i, int from, int to)
+    {
+        int a = Math.Max(from, i - 1);
+        int b = Math.Min(to, i + 1);
+        float dx = pts[b].X - pts[a].X;
+        float dy = pts[b].Y - pts[a].Y;
+        float len = MathF.Sqrt(dx * dx + dy * dy);
+        if (len <= 0.0001f)
+            return (0f, -1f);
+        return (-dy / len, dx / len);
+    }
+
+    /// <summary>
+    /// 从 (nx,ny) 方向绕到 (-nx,-ny) 的半圆（顺时针），圆心 (cx,cy) 半径 r。
+    /// 段数按半径走，粗笔端头才不会被看出是折线。
+    /// </summary>
+    private static void AppendArc(List<Gfx.D2D1_POINT_2F> outPts, float cx, float cy,
+        float nx, float ny, float r)
+    {
+        if (r <= 0.01f)
+            return;
+        int seg = (int)MathF.Ceiling(r * 1.2f);
+        seg = Math.Clamp(seg, ArcSegmentsMin, ArcSegmentsMax);
+
+        // ⚠ 必须朝 **-t** 方向扫。
+        // 法线 n = (-dy, dx) 是"左法线"，把 n 绕 **-90°** 才是笔的前进方向 d = (dx, dy)，
+        // 再绕 -90° 才到 -n。也就是说：从 +n 顺时针（数学意义上的负角）扫 180° 画出的半圆，
+        // 才是朝"笔尖外"鼓出去的那个端帽。
+        // 之前写成 +t，端帽整个翻到笔画内侧，于是两端被一段圆弧向内切掉 —— 正是
+        // "墨迹两头被一个圆切割、圆弧向内凹" 那个现象。
+        for (int i = 1; i <= seg; i++)
+        {
+            float t = -MathF.PI * i / seg;
+            float cos = MathF.Cos(t), sin = MathF.Sin(t);
+            float px = nx * cos - ny * sin;
+            float py = nx * sin + ny * cos;
+            outPts.Add(new Gfx.D2D1_POINT_2F(cx + px * r, cy + py * r));
+        }
+    }
+
+    private static List<Gfx.D2D1_POINT_2F> Circle(float cx, float cy, float r)
+    {
+        int seg = Math.Clamp((int)MathF.Ceiling(r * 2f), 8, 32);
+        var pts = new List<Gfx.D2D1_POINT_2F>(seg);
+        for (int i = 0; i < seg; i++)
+        {
+            float t = MathF.PI * 2f * i / seg;
+            pts.Add(new Gfx.D2D1_POINT_2F(cx + MathF.Cos(t) * r, cy + MathF.Sin(t) * r));
+        }
+        return pts;
+    }
+
+    /// <summary>取第 i 点实际使用的笔宽（实时收锋窗口优先）。</summary>
+    private static float WidthAt(List<InkSample> pts, float[]? widths, int widthFrom, int i)
+    {
+        if (widths is not null && widthFrom >= 0)
+        {
+            int k = i - widthFrom;
+            if (k >= 0 && k < widths.Length)
+                return widths[k];
+        }
+        return i >= 0 && i < pts.Count ? pts[i].Width : 0f;
+    }
+
+    /// <summary>
+    /// 把轮廓点写进 ID2D1PathGeometry。轮廓是"一个外环"，但如果 Build 产生多条
+    /// （断笔/孤点），用闭合图的连续 BeginFigure/EndFigure 依次写入。
+    /// </summary>
+    public static bool FillOutline(IntPtr renderTarget, IntPtr brush, List<Gfx.D2D1_POINT_2F> outline,
+        IntPtr factory, IntPtr pathCache)
+    {
+        if (outline.Count < 3)
+            return false;
+        var createPath = Vtbl.Slot<Vtbl.FactoryCreatePathGeometry>(factory, Gfx.Factory.CreatePathGeometry);
+        if (createPath(factory, out IntPtr path) < 0 || path == IntPtr.Zero)
+            return false;
+        try
+        {
+            var open = Vtbl.Slot<Vtbl.GeometryOpen>(path, Gfx.Path.Open);
+            if (open(path, out IntPtr sink) < 0 || sink == IntPtr.Zero)
+                return false;
+            bool closed = false;
+            try
+            {
+                Vtbl.Slot<Vtbl.SinkSetFillMode>(sink, Gfx.Sink.SetFillMode)(sink, Gfx.D2D1_FILL_MODE_WINDING);
+                Vtbl.Slot<Vtbl.SinkBeginFigure>(sink, Gfx.Sink.BeginFigure)(
+                    sink, Vtbl.PackPoint(outline[0].X, outline[0].Y), Gfx.D2D1_FIGURE_BEGIN_FILLED);
+                int index = 1;
+                while (index < outline.Count)
+                {
+                    int take = Math.Min(ChunkSize, outline.Count - index);
+                    IntPtr buffer = Marshal.AllocHGlobal(take * 8);
+                    try
+                    {
+                        for (int i = 0; i < take; i++, index++)
+                            Marshal.WriteInt64(buffer, i * 8, (long)Vtbl.PackPoint(outline[index].X, outline[index].Y));
+                        Vtbl.Slot<Vtbl.SinkAddLines>(sink, Gfx.Sink.AddLines)(sink, buffer, (uint)take);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                    }
+                }
+                Vtbl.Slot<Vtbl.SinkEndFigure>(sink, Gfx.Sink.EndFigure)(sink, Gfx.D2D1_FIGURE_END_CLOSED);
+                closed = Vtbl.Slot<Vtbl.SinkClose>(sink, Gfx.Sink.Close)(sink) >= 0;
+            }
+            finally
+            {
+                Vtbl.Release(sink);
+            }
+            if (!closed)
+                return false;
+            Vtbl.Slot<Vtbl.FillGeometry>(renderTarget, Gfx.Rt.FillGeometry)(renderTarget, path, brush, IntPtr.Zero);
+            return true;
+        }
+        finally
+        {
+            Vtbl.Release(path);
+        }
+    }
+}

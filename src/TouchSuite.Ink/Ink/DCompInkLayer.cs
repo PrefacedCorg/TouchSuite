@@ -125,6 +125,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     private RectI _previewDirty = RectI.Empty;
     private long _frames;
     private bool _loggedFirstFrame;
+    private bool _loggedOutline;
     private int _slowPresentLog;
 
     /// <summary>D3D11 设备是不是硬件（false = WARP 软件光栅）。初始化完成前为 false。</summary>
@@ -410,11 +411,11 @@ internal sealed class DCompInkLayer : InkLayerBase
             }
             d2dDevice = created;
             _strokeStyle = CreateRoundStrokeStyle(factory);
-            if (keepFactory)
-            {
-                _d2dFactory = factory;   // ULW 路径要留着工厂建 DXGI 表面渲染目标
-                factoryMoved = true;
-            }
+            // 工厂一律留着：ULW 路径要用它建 DXGI 表面渲染目标；
+            // 轮廓填充（FillGeometry）也要用它 CreatePathGeometry，两条路径都需要。
+            _d2dFactory = factory;
+            factoryMoved = true;
+            _ = keepFactory;
             return true;
         }
         finally
@@ -2200,6 +2201,13 @@ internal sealed class DCompInkLayer : InkLayerBase
 
         try
         {
+            // 轮廓填充：整条笔画生成一次闭合轮廓，一次 FillGeometry 画完。
+            // 相比逐段 DrawLine，斜线/粗笔不再有"圆头反复合成"的接缝台阶，
+            // 变宽段也不用切成平头子线拼楔形。
+            if (InkSettings.OutlineFill && _d2dFactory != IntPtr.Zero &&
+                TryFillOutline(renderTarget, brush, pts, live, liveFrom, region))
+                return;
+
             // 采样点本身已经是平滑的（模型输出间隔 240Hz，约 2~3px 一段），直接连折线即可：
             // 圆头圆角的 style 保证段与段之间不会有缺口。
             for (int i = 0; i < n - 1; i++)
@@ -2430,6 +2438,17 @@ internal sealed class DCompInkLayer : InkLayerBase
             int oldFrom = st.LiveFrom;
             int first = ComputeLiveTaper(st, predict, out float[]? widths, out float[]? predWidths);
 
+            // 收锋算不出来（first < 0）时**保留上一次的结果**，不要清空。
+            //
+            // 为什么：ComputeLiveTaper 里有效长度带"停笔时间衰减"
+            // (1 - smoothstep(age / LiveTailSeconds))，超过 55ms 就整条尾巴消失。
+            // 鼠标抬手几乎是即时的，age≈0，没问题；但触摸屏抬手要等
+            // ContactTracker 的抬手确认（LiftConfirmMs，几百毫秒），
+            // 到 CmdEnd 时 age 早就超出窗口 —— 于是湿墨期间看得见的笔锋，
+            // 一抬手就没了，最终形态变成"硬笔"。保留上一次的非空结果即可。
+            if (first < 0 && st.LiveWidths is { Length: > 0 })
+                continue;
+
             // 新窗口 ∪ 旧窗口一起标脏：旧窗口里被收细的点离开窗口后必须恢复满宽，
             // 否则会在笔迹中段永远留着一个细腰。
             int markFrom = oldFrom >= 0 && first >= 0 ? Math.Min(oldFrom, first) : Math.Max(oldFrom, first);
@@ -2483,6 +2502,24 @@ internal sealed class DCompInkLayer : InkLayerBase
         }
         if (windowLength <= 0.5f || refRadius <= 0.1f)
             return -1;
+
+        // 时间窗在高回报率下可能只覆盖几个像素（120Hz 面板、快速甩笔时尤其明显），
+        // 于是收锋被压在一个极短的弧长里，看起来就是"一刀切"。
+        // 给窗口设一个弧长下限：至少能容纳 2 倍笔身直径，收锋才有渐进的余地。
+        float minWindow = 4f * refRadius;
+        if (windowLength < minWindow)
+        {
+            // 从末点往回补点，直到弧长够；补不动（整条笔画就这么短）就按现有长度收，
+            // 但把有效长度限制在窗口弧长内，避免"窗口比整条笔画还长"导致 TipScale 恒为最细。
+            float accumulated = 0f;
+            int index = n - 1;
+            while (index > 0 && accumulated < minWindow)
+            {
+                accumulated += Dist(pts[index - 1], pts[index]);
+                index--;
+            }
+            windowLength = MathF.Max(windowLength, MathF.Min(accumulated, minWindow));
+        }
 
         // ② 预测段是同一条收锋曲线的延续，弧长要一起算：否则真实笔尖先被收到最细，
         //    预测段再等宽接出去，看起来就是末端突然细一截 + 一根细针。
@@ -2539,6 +2576,57 @@ internal sealed class DCompInkLayer : InkLayerBase
         }
 
         return first;
+    }
+
+    /// <summary>
+    /// 用轮廓填充画一条笔画。返回 false = 这条没有可画内容或几何创建失败，
+    /// 调用方退回逐段 DrawLine（观感退一档，但仍然正确）。
+    /// </summary>
+    private bool TryFillOutline(IntPtr renderTarget, IntPtr brush, List<InkSample> pts,
+        float[]? live, int liveFrom, RectI region)
+    {
+        // 只画落在更新区里的那些段：裁剪到脏区附近，长笔画不会每帧重算整条轮廓。
+        int from = 0, to = pts.Count - 1;
+        while (from < to && !WidthAt(pts, live, liveFrom, from + 1).Equals(0f) &&
+               !SegmentTouches(pts[from], pts[from + 1], MathF.Max(WidthAt(pts, live, liveFrom, from), WidthAt(pts, live, liveFrom, from + 1)), region))
+            from++;
+        while (to > from && !SegmentTouches(pts[to - 1], pts[to], MathF.Max(WidthAt(pts, live, liveFrom, to - 1), WidthAt(pts, live, liveFrom, to)), region))
+            to--;
+        if (to - from < 1)
+            return false;
+
+        // 两端各多带一个点，避免轮廓在脏区边界被切成没有半圆的开口。
+        int start = Math.Max(0, from - 1);
+        int end = Math.Min(pts.Count - 1, to + 1);
+        var slice = start == 0 && end == pts.Count - 1 ? pts : pts.GetRange(start, end - start + 1);
+        // 笔宽一律"按点的绝对下标"展开成与切片一一对应的数组。
+        // ⚠ 原来是把 live 数组按 start-LiveFrom 切片（而且符号还写反了），只要
+        // LiveFrom 落在切片内部，宽度就会整体错位若干个点 —— 表现就是
+        // "湿墨期间全是毛刺、抬笔后立刻正常"（抬笔时 LiveWidths 被置空，
+        // 退回点上的原始宽度，错位消失）。
+        float[] sliceWidths = new float[slice.Count];
+        for (int i = 0; i < slice.Count; i++)
+            sliceWidths[i] = WidthAt(pts, live, liveFrom, start + i);
+
+        List<Gfx.D2D1_POINT_2F>? outline = StrokeOutline.Build(slice, sliceWidths, 0, region);
+        if (outline is null || outline.Count < 3)
+            return false;
+        bool ok = StrokeOutline.FillOutline(renderTarget, brush, outline, _d2dFactory, IntPtr.Zero);
+        if (!_loggedOutline)
+        {
+            _loggedOutline = true;
+            Log.Write($"[轮廓填充] 笔画={pts.Count}点 切片={slice.Count} 轮廓={outline.Count}点 结果={(ok ? "成功" : "失败→退回逐段")}");
+        }
+        return ok;
+    }
+
+    /// <summary>两端带笔宽的线段包围盒是否与更新区相交。</summary>
+    private static bool SegmentTouches(InkSample a, InkSample b, float width, RectI region)
+    {
+        float pad = width * 0.5f + 2f;
+        float l = MathF.Min(a.X, b.X) - pad, r = MathF.Max(a.X, b.X) + pad;
+        float t = MathF.Min(a.Y, b.Y) - pad, bo = MathF.Max(a.Y, b.Y) + pad;
+        return l < region.R && region.L < r && t < region.B && region.T < bo;
     }
 
     /// <summary>某个弧长位置的收锋系数（1 = 原始笔宽，<see cref="TaperTipScaleMax"/> = 最细的笔尖）。</summary>
@@ -2633,8 +2721,12 @@ internal sealed class DCompInkLayer : InkLayerBase
         if (windowLength <= 0.5f || refRadius <= 0.1f)
             return;
 
-        // ② 停笔时间吃掉窗口：抬笔那一刻 age≈0 就是完整窗口
-        double age = Math.Clamp(ageSeconds, 0.0, LiveTailSeconds);
+        // ② 停笔时间吃掉窗口：抬笔那一刻 age≈0 就是完整窗口。
+        //    ⚠ 触摸屏的抬手是"确认"出来的（ContactTracker.LiftConfirmMs），
+        //    CmdEnd 到达时 age 往往是几百毫秒，直接 clamp 到窗口上限会把尾巴整条吃掉，
+        //    结果就是"写的时候有笔锋、抬手后变硬笔"。这里让 age 只作为微调，
+        //    不再能把收锋完全清零。
+        double age = Math.Clamp(ageSeconds, 0.0, LiveTailSeconds * 0.5);
         float effective = windowLength * (1f - SmoothStep01((float)(age / LiveTailSeconds)));
         if (effective <= 0.5f)
             return;

@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Collections.Generic;
 
 namespace TouchSuite.Ink;
 
@@ -13,11 +14,30 @@ public partial class App : Application
     /// <summary>--inputtrace：把 RawInput 每一步写成独立跟踪日志，供现场复现后分析。</summary>
     public static bool InputTraceEnabled { get; private set; }
 
+    /// <summary>--selftest-hold：自检描完笔画后停 12 秒再退出，方便外部截图对比。</summary>
+    public static bool SelfTestHold { get; private set; }
+
+    /// <summary>--selftest-thick：自检画粗笔 + 强烈变宽，用来放大逐段拼接与轮廓填充的差异。</summary>
+    public static bool SelfTestThick { get; private set; }
+
 
     protected override void OnStartup(StartupEventArgs e)
     {
         SelfTest = e.Args.Any(a => string.Equals(a, "--selftest", StringComparison.OrdinalIgnoreCase));
         InputProbe = e.Args.Any(a => string.Equals(a, "--inputprobe", StringComparison.OrdinalIgnoreCase));
+        SelfTestHold = e.Args.Any(a => string.Equals(a, "--selftest-hold", StringComparison.OrdinalIgnoreCase));
+        SelfTestThick = e.Args.Any(a => string.Equals(a, "--selftest-thick", StringComparison.OrdinalIgnoreCase));
+        // A/B 用：命令行强制开关，覆盖 settings.json（不写回文件）。
+        if (e.Args.Any(a => string.Equals(a, "--segments", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceBool(nameof(InkSettingsData.OutlineFill), false);
+        if (e.Args.Any(a => string.Equals(a, "--no-simwidth", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceBool(nameof(InkSettingsData.SimulatedWidth), false);
+        if (e.Args.Any(a => string.Equals(a, "--rawinput", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceInt(nameof(InkSettingsData.InputSource), (int)InkInputSource.RawInput);
+        if (e.Args.Any(a => string.Equals(a, "--wmtouch", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceInt(nameof(InkSettingsData.InputSource), (int)InkInputSource.WmTouch);
+        if (e.Args.Any(a => string.Equals(a, "--pointer", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceInt(nameof(InkSettingsData.InputSource), (int)InkInputSource.Pointer);
         InputTraceEnabled = e.Args.Any(a => string.Equals(a, "--inputtrace", StringComparison.OrdinalIgnoreCase))
             || Environment.GetEnvironmentVariable("TSINK_INPUT_TRACE") == "1";
 

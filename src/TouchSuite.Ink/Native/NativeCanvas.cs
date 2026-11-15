@@ -116,8 +116,25 @@ internal static class NativeCanvas
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr tsink_surface_hwnd(IntPtr surface);
 
+    /// <summary>设置表面窗口的触摸转发目标（0 = 关闭转发）。</summary>
+    public static void SetSurfaceRelay(IntPtr surface, IntPtr target)
+    {
+        if (surface == IntPtr.Zero)
+            return;
+        try { tsink_surface_set_relay(surface, target); }
+        catch (EntryPointNotFoundException) { /* 旧核心没有这个导出：忽略 */ }
+    }
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_surface_show(IntPtr surface, int visible);
+
+    /// <summary>
+    /// 设置触摸/笔消息的转发目标（UI 线程的 WPF 窗口）。
+    /// 画布窗口是置顶全屏窗，WM_POINTER / WM_TOUCH 会先落到它，
+    /// 必须由它转给 UI 线程再解码（HTTRANSPARENT 对触摸消息无效）。
+    /// </summary>
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void tsink_surface_set_relay(IntPtr surface, IntPtr target);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_surface_destroy(IntPtr surface);
@@ -319,6 +336,20 @@ internal static class NativeCanvas
 internal sealed class NativeSurface : IInkSurface
 {
     private IntPtr _surface;
+
+    private IntPtr _relayTarget;
+
+    /// <summary>转发目标（UI 线程窗口句柄）；设置后立即下发给原生表面。</summary>
+    public IntPtr RelayTarget
+    {
+        get => _relayTarget;
+        set
+        {
+            _relayTarget = value;
+            if (_surface != IntPtr.Zero)
+                NativeCanvas.SetSurfaceRelay(_surface, value);
+        }
+    }
     private NativeMouseRouter? _mouseRouter;
     public IntPtr Handle { get; private set; }
     public int X => 0;

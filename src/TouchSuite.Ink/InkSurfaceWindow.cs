@@ -113,10 +113,49 @@ internal sealed class InkSurfaceWindow : IInkSurface
         return window.WndProcHook(hwnd, msg, wParam, lParam);
     }
 
+    /// <summary>
+    /// 触摸/笔消息的转发目标（UI 线程的 WPF 窗口）。墨迹层是覆盖全屏的置顶窗，
+    /// WM_POINTER / WM_TOUCH 会被它先拿到，所以必须由它转给 UI 线程处理。
+    /// </summary>
+    private IntPtr _relayTarget;
+
+    /// <summary>
+    /// 触摸/笔消息的转发目标（UI 线程窗口）。设置时立即在<b>本窗口</b>注册触摸/pointer 接收，
+    /// 因为消息先投递到这张置顶全屏窗，而不是 WPF 主窗。
+    /// </summary>
+    public IntPtr RelayTarget
+    {
+        get => _relayTarget;
+        set
+        {
+            _relayTarget = value;
+            if (_hwnd == IntPtr.Zero)
+                return;
+            // 让系统把 WM_TOUCH 投递到这里（RegisterTouchWindow 是按窗口注册的）。
+            if (value != IntPtr.Zero)
+                _ = Win32.RegisterTouchWindow(_hwnd, 0);
+        }
+    }
+
+    /// <summary>转发用的自定义消息号（UI 线程侧注册同一个名字）。</summary>
+    public static readonly int RelayMessage = Win32.RegisterWindowMessageW("TouchSuite.Ink.TouchRelay");
+
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
     {
         if (msg == Win32.WM_NCHITTEST)
             return Win32.HTTRANSPARENT;   // 同线程窗口之间的点击穿透（跨进程不起作用，见 SetVisible）
+
+        // 触摸/笔：本窗口在最上层，消息会先到这里。原样转发给 UI 线程的 WPF 窗口。
+        //
+        // 为什么要转发而不是就地处理：解码要用 RegisterTouchWindow / GetPointerInfo，
+        // 而这些状态（笔迹、工具栏命中、手势）全在 UI 线程；就地处理要跨线程调一大片。
+        // 转发保留了原始 wParam/lParam，语义与直接投递到 WPF 窗口完全一致。
+        if (msg is Win32.WM_TOUCH or Win32.WM_POINTERDOWN or Win32.WM_POINTERUPDATE
+                or Win32.WM_POINTERUP)
+        {
+            if (RelayTarget != IntPtr.Zero)
+                _ = Win32.PostMessageW(RelayTarget, (uint)RelayMessage, wParam, lParam);
+        }
 
         return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
     }

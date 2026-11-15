@@ -29,6 +29,36 @@ internal static class Vtbl
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int CreateBrush(IntPtr self, ref Gfx.D2D1_COLOR_F color, IntPtr props, out IntPtr brush);
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int FillEllipse(IntPtr self, ref Gfx.D2D1_ELLIPSE ellipse, IntPtr brush);
 
+    // ---- 几何（笔迹轮廓填充用；槽位见 Gfx.Factory/Path/Sink 的注释，已实测）----
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int FactoryCreatePathGeometry(IntPtr self, out IntPtr geometry);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int GeometryOpen(IntPtr self, out IntPtr sink);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void SinkSetFillMode(IntPtr self, int fillMode);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void SinkBeginFigure(IntPtr self, ulong point, int beginFigure);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void SinkAddLines(IntPtr self, IntPtr points, uint count);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void SinkEndFigure(IntPtr self, int endFigure);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate int SinkClose(IntPtr self);
+
+    /// <summary>
+    /// ID2D1RenderTarget::FillGeometry(geometry, brush, opacityBrush)。
+    /// 一次填充 = 一条笔画只被合成一次，斜线/粗笔不会出现逐段拼接的台阶。
+    /// </summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    public delegate void FillGeometry(IntPtr self, IntPtr geometry, IntPtr brush, IntPtr opacityBrush);
+
     /// <summary>
     /// ID2D1RenderTarget::DrawLine（返回 void）。strokeStyle 传 NULL = 平头端点。
     /// <para>用它画笔迹主体而不是盖一串圆：一条线只被"覆盖一次"，抗锯齿边缘的覆盖率是正确的；

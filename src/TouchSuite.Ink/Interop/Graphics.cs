@@ -314,8 +314,37 @@ internal static class Gfx
     public static class Factory
     {
         public const int CreateStrokeStyle = 11;
+        public const int CreatePathGeometry = 10;   // 实测确认（见 PathGeometry 注释）
         public const int CreateDevice = 17;
     }
+
+    /// <summary>
+    /// ID2D1PathGeometry / ID2D1GeometrySink 的槽位，全部在本机用独立探针实测过
+    /// （CreateDC 目标 + 像素读回验证：inside=121、outside=0）：
+    /// Factory.CreatePathGeometry=10；ID2D1PathGeometry.Open=17（它是
+    /// ID2D1Geometry(3..16) 之后的第一个方法）；sink 的 SetFillMode=3、
+    /// BeginFigure=5、AddLines=6、EndFigure=8、Close=9。
+    /// </summary>
+    public static class Path
+    {
+        public const int Open = 17;
+    }
+
+    public static class Sink
+    {
+        public const int SetFillMode = 3;
+        public const int BeginFigure = 5;
+        public const int AddLines = 6;
+        public const int EndFigure = 8;
+        public const int Close = 9;
+    }
+
+    /// <summary>D2D1_FIGURE_BEGIN：FILLED=0、HOLLOW=1。</summary>
+    public const int D2D1_FIGURE_BEGIN_FILLED = 0;
+    /// <summary>D2D1_FIGURE_END：OPEN=0、CLOSED=1。</summary>
+    public const int D2D1_FIGURE_END_CLOSED = 1;
+    /// <summary>D2D1_FILL_MODE：ALTERNATE=0、WINDING=1。</summary>
+    public const int D2D1_FILL_MODE_WINDING = 1;
 
     /// <summary>D2D1_STROKE_STYLE_PROPERTIES：4 个枚举(int) + miterLimit + dashStyle(int) + dashOffset。</summary>
     [StructLayout(LayoutKind.Sequential)]

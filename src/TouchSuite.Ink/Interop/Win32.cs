@@ -34,6 +34,24 @@ internal static class Win32
     /// <summary>系统设置变化广播（换指针方案、换主题等）。</summary>
     public const int WM_SETTINGCHANGE = 0x001A;
 
+    // ---- 触摸 / 笔 ----
+    public const int WM_TOUCH = 0x0240;
+    public const int WM_POINTERUPDATE = 0x0245;
+    public const int WM_POINTERDOWN = 0x0246;
+    public const int WM_POINTERUP = 0x0247;
+
+    /// <summary>
+    /// RegisterTouchWindow：让指定窗口接收 WM_TOUCH（Win7+）。
+    /// 是按<b>窗口</b>注册的，所以哪张窗口在最上层、会先拿到触摸，就得注册哪张。
+    /// </summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool RegisterTouchWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool UnregisterTouchWindow(IntPtr hwnd);
+
+    // RegisterWindowMessageW 已有声明（见上方 WM_INPUT 附近），这里不重复。
+
     /// <summary>窗口过程指针的索引（64 位取 GWLP_WNDPROC）。</summary>
     public const int GWLP_WNDPROC = -4;
 

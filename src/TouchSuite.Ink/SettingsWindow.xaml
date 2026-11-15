@@ -21,6 +21,17 @@
             <CheckBox x:Name="ChkMultiMouse" Content="启用多鼠标支持" Margin="0,0,0,4" Click="OnToggle" />
             <TextBlock Text="只有 1 只鼠标时仍用系统指针；≥2 只才隐藏系统指针并为每只画软件光标，改完立即生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
 
+            <TextBlock Text="触摸/笔输入源" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,8" />
+            <ComboBox x:Name="CmbInputSource" Width="360" HorizontalAlignment="Left" Margin="0,0,0,6"
+                      SelectionChanged="OnInputSourceChanged">
+              <ComboBoxItem x:Name="CmbInputAuto" Content="自动（当前＝RawInput，最稳）" />
+              <ComboBoxItem Content="WM_POINTER（Win8+）" />
+              <ComboBoxItem Content="WM_TOUCH（Win7）" />
+              <ComboBoxItem Content="RawInput（XP/Vista，任意系统兜底）" />
+            </ComboBox>
+            <TextBlock Text="画不出笔迹时逐个试：RawInput 不受窗口遮挡影响，是最稳的兜底。改完立即生效。"
+                       Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" TextWrapping="Wrap" />
+
             <TextBlock Text="笔迹预测" Margin="0,0,0,4" FontWeight="SemiBold" />
             <CheckBox x:Name="ChkPredictTouch" Content="启用触摸屏预测" Margin="0,0,0,4" Click="OnPredictionChanged" />
             <CheckBox x:Name="ChkPredictMouse" Content="启用鼠标预测" Margin="0,0,0,8" Click="OnPredictionChanged" />

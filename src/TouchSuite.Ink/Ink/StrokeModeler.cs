@@ -80,6 +80,29 @@ internal sealed class StrokeModeler
     private double _inputInterval = 1.0 / 120.0;   // 采样间隔的指数平均（预测提前量按它自适应）
     private double _lastMotionT;                   // 运动学窗口里最后一个采样的时间
     private float _lastWidth;
+
+    // ---- 笔宽估计（速度 → 宽度，按模型输出点推进；与 Inkeys StrokeWidthEstimator 同参数）----
+    // 单独一个状态，是因为它必须跟着"输出点"而不是"原始点"走：
+    // 位置经过 wobble+弹簧平滑后已经滞后，宽度若直接吃原始速度就会和位置错相位，
+    // 快速转折时表现为"位置拐过去了、宽度还在按上一段的速度变化"。
+
+    /// <summary>慢写（速度 0）时的笔径比例。</summary>
+    private const double WidthSlowScale = 1.4;
+    /// <summary>达到参考速度时的笔径比例。</summary>
+    private const double WidthFastScale = 0.8;
+    /// <summary>参考速度（px/s）；Inkeys 用 500 × DPI 缩放，这里按物理像素直接用 500。</summary>
+    private const double WidthExpectedSpeed = 500.0;
+    /// <summary>宽度跟随时间常数（s）。</summary>
+    private const double WidthFollowSeconds = 0.060;
+    /// <summary>半径每毫秒允许变化基准直径的比例（时间限速）。</summary>
+    private const double WidthMaxChangePerBasePerSecond = 3.0;
+    /// <summary>半径每像素允许变化量（空间限速）——保证相邻输出点仍能形成公切线。</summary>
+    private const double WidthMaxRadiusChangePerPixel = 0.35;
+
+    private double _estDiameter;
+    private bool _estInitialized;
+    /// <summary>最近一个输出点位置，用来算空间限速。</summary>
+    private double _estLastX, _estLastY;
     private readonly float[] _widthWindow = new float[5];   // 最近 5 个原始笔宽（中值滤波用，固定数组避免每次采样都分配）
     private int _widthCount;
     private double _rawX, _rawY;                     // 最后一个**原始**采样位置（抬笔收尾要追到它）
@@ -117,6 +140,11 @@ internal sealed class StrokeModeler
         _rawY = s.Y;
         _lastInputT = _time;
         _lastWidth = s.Width;
+        _estDiameter = s.Width;
+        _estInitialized = true;
+        // 起笔用"最粗"那一档起，随后按速度收敛：从细直接变粗会比从粗变细更刺眼。
+        _estLastX = s.X;
+        _estLastY = s.Y;
         HasVelocity = false;
 
         _widthCount = 1;
@@ -164,10 +192,22 @@ internal sealed class StrokeModeler
         // 笔宽做中值滤波：有些面板/驱动的压感（或接触面积换算出的压力）逐点跳变，
         // 直接跟会画成"一会细一会粗"。中值只去尖峰、不改变真正缓慢升降的压感。
         float toW = MedianWidth(s.Width);
+
+        // 输入速度用"原始采样"算（不是弹簧速度）：弹簧在起步/回摆时速度会过冲，
+        // 拿它调宽度会把起笔那一段画成一个鼓包。
+        double rawDx = s.X - _rawX, rawDy = s.Y - _rawY;
+        float inputSpeed = (float)(Math.Sqrt(rawDx * rawDx + rawDy * rawDy) / dt);
         int added = 0;
-        // 高回报率（约 550Hz 以上）：弹簧/阻尼整套跳过，笔尖直接跟最新输入。
-        // 采样这么密时，弹簧只会把笔尖拖后几十毫秒（绕圈时最明显），并不会让线更顺。
-        bool directTrack = _inputInterval < DirectTrackInterval;
+        // ⚠ 这里原来在输入间隔 < 1.8ms（约 550Hz 以上）时把弹簧/阻尼<i>整套跳过</i>，
+        // 笔尖直接跟最新输入 —— 于是 1000Hz 鼠标反而是**完全没有平滑**的那一档，
+        // 正好与实测相反（1000Hz 手感最差、500Hz 正常）。
+        //
+        // 正确做法：高采样率下不是"跳过平滑"，而是"少一点相位滞后"。
+        // 采样越密，弹簧可以跟得越紧（拖后只体现在绕圈上），
+        // 所以按输入间隔把弹簧质量连续调小，而不是开关式地关掉。
+        bool highRate = _inputInterval < DirectTrackInterval;
+        // 1.0 = 原始质量；0.35 = 跟得最紧。仍然经过弹簧积分，抖动依旧被吸收。
+        double springScale = highRate ? 0.35 : 1.0;
 
         for (int i = 1; i <= steps; i++)
         {
@@ -175,17 +215,11 @@ internal sealed class StrokeModeler
             double anchorX = fromX + (ax - fromX) * u;   // 输入点之间线性插值当"锚点"
             double anchorY = fromY + (ay - fromY) * u;
 
-            if (directTrack)
             {
-                _tipX = anchorX;
-                _tipY = anchorY;
-                _velX = _velY = 0;
-            }
-            else
-            {
-                // 弹簧 + 阻尼积分（半隐式欧拉，与 Chromium 一致）
-                double accX = (anchorX - _tipX) / SpringMass - Drag * _velX;
-                double accY = (anchorY - _tipY) / SpringMass - Drag * _velY;
+                // 弹簧 + 阻尼积分（半隐式欧拉，与 Chromium 一致）。
+                // 高采样率只把质量调小（跟得更紧），平滑本身不缺席。
+                double accX = (anchorX - _tipX) / (SpringMass * springScale) - Drag * _velX;
+                double accY = (anchorY - _tipY) / (SpringMass * springScale) - Drag * _velY;
                 _velX += accX * stepDt;
                 _velY += accY * stepDt;
                 _tipX += _velX * stepDt;
@@ -193,7 +227,10 @@ internal sealed class StrokeModeler
             }
             _time += stepDt;
 
-            float w = (float)(fromW + (toW - fromW) * u);
+            // 压力/接触尺寸提供的基准宽度按 u 线性过渡（这一层是"手施加的压力"），
+            // 再乘速度系数（这一层是"笔快速划过自然变细"）。
+            float baseW = (float)(fromW + (toW - fromW) * u);
+            float w = baseW * EstimateWidthScale(baseW, inputSpeed, stepDt, _tipX, _tipY);
             output.Add(new InkSample((float)_tipX, (float)_tipY, w, s.R, s.G, s.B, s.A, s.Ticks));
             added++;
         }
@@ -638,6 +675,50 @@ internal sealed class StrokeModeler
     }
 
     /// <summary>笔宽中值滤波（窗口 5）：去掉单点尖峰，保留真实的压感升降。固定数组 + 插入排序，不分配。</summary>
+    /// <summary>
+    /// 速度 → 宽度系数。慢写 1.4×、达到参考速度 0.8×，中间 smoothstep；
+    /// 一阶低通跟随（时间常数 60ms），再做时间/空间双重限速，
+    /// 保证相邻输出点的半径差不会让胶囊失去公切线（这是折线变宽时"边缘起棱"的根因）。
+    /// </summary>
+    private float EstimateWidthScale(float baseDiameter, float inputSpeed, double stepDt,
+        double x, double y)
+    {
+        if (!InkSettings.SimulatedWidth)
+            return 1f;
+
+        double speedRatio = Math.Clamp(inputSpeed / WidthExpectedSpeed, 0.0, 1.0);
+        double target = WidthSlowScale + (WidthFastScale - WidthSlowScale) * SmoothStep01(speedRatio);
+        double targetDiameter = Math.Max(0.5, baseDiameter * target);
+
+        if (!_estInitialized)
+        {
+            _estDiameter = targetDiameter;
+            _estInitialized = true;
+            _estLastX = x;
+            _estLastY = y;
+            return (float)(targetDiameter / Math.Max(0.5, baseDiameter));
+        }
+
+        double alpha = Math.Clamp(1.0 - Math.Exp(-stepDt / WidthFollowSeconds), 0.02, 0.35);
+        double desired = _estDiameter + (targetDiameter - _estDiameter) * alpha;
+
+        double deltaX = x - _estLastX, deltaY = y - _estLastY;
+        double pointDistance = Math.Sqrt(deltaX * deltaX + deltaY * deltaY);
+
+        double maxRadiusDeltaByTime = 0.5 * baseDiameter * WidthMaxChangePerBasePerSecond * stepDt;
+        double maxRadiusDeltaByDistance = WidthMaxRadiusChangePerPixel * pointDistance;
+        double maxRadiusDelta = Math.Min(maxRadiusDeltaByTime, maxRadiusDeltaByDistance);
+
+        double previousRadius = _estDiameter * 0.5;
+        double desiredRadius = desired * 0.5;
+        double radius = previousRadius + Math.Clamp(desiredRadius - previousRadius, -maxRadiusDelta, maxRadiusDelta);
+        _estDiameter = Math.Max(0.5, radius * 2.0);
+
+        _estLastX = x;
+        _estLastY = y;
+        return (float)(_estDiameter / Math.Max(0.5, baseDiameter));
+    }
+
     private float MedianWidth(float w)
     {
         if (_widthCount < 5)
