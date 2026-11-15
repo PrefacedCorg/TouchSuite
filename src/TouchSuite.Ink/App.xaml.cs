@@ -20,6 +20,7 @@ public partial class App : Application
     /// <summary>--selftest-thick：自检画粗笔 + 强烈变宽，用来放大逐段拼接与轮廓填充的差异。</summary>
     public static bool SelfTestThick { get; private set; }
 
+    /// <summary>
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -32,12 +33,7 @@ public partial class App : Application
             InkSettings.ForceBool(nameof(InkSettingsData.OutlineFill), false);
         if (e.Args.Any(a => string.Equals(a, "--no-simwidth", StringComparison.OrdinalIgnoreCase)))
             InkSettings.ForceBool(nameof(InkSettingsData.SimulatedWidth), false);
-        if (e.Args.Any(a => string.Equals(a, "--rawinput", StringComparison.OrdinalIgnoreCase)))
-            InkSettings.ForceInt(nameof(InkSettingsData.InputSource), (int)InkInputSource.RawInput);
-        if (e.Args.Any(a => string.Equals(a, "--wmtouch", StringComparison.OrdinalIgnoreCase)))
-            InkSettings.ForceInt(nameof(InkSettingsData.InputSource), (int)InkInputSource.WmTouch);
-        if (e.Args.Any(a => string.Equals(a, "--pointer", StringComparison.OrdinalIgnoreCase)))
-            InkSettings.ForceInt(nameof(InkSettingsData.InputSource), (int)InkInputSource.Pointer);
+
         InputTraceEnabled = e.Args.Any(a => string.Equals(a, "--inputtrace", StringComparison.OrdinalIgnoreCase))
             || Environment.GetEnvironmentVariable("TSINK_INPUT_TRACE") == "1";
 

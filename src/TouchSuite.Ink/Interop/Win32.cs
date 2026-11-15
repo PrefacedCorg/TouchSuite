@@ -34,7 +34,16 @@ internal static class Win32
     /// <summary>系统设置变化广播（换指针方案、换主题等）。</summary>
     public const int WM_SETTINGCHANGE = 0x001A;
 
+    // ---- SetWindowPos ----
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_FRAMECHANGED = 0x0020;
+
     // ---- 触摸 / 笔 ----
+    public const int WM_POINTERENTER = 0x0249;
+    public const int WM_POINTERLEAVE = 0x024A;
     public const int WM_TOUCH = 0x0240;
     public const int WM_POINTERUPDATE = 0x0245;
     public const int WM_POINTERDOWN = 0x0246;

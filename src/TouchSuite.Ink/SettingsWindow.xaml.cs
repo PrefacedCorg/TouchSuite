@@ -27,9 +27,6 @@ public partial class SettingsWindow : Window
         ChkPredictMouse.IsChecked = InkSettings.PredictionMouse;
         ChkSmoothing.IsChecked = InkSettings.Smoothing;
         ChkTaper.IsChecked = InkSettings.Taper;
-        // 自动项文案跟着实际解析结果走，避免"写着按版本选、实际走 RawInput"这种误导。
-        CmbInputAuto.Content = $"自动（当前＝{DescribeSource(WmTouchInput.ResolveAuto())}）";
-        CmbInputSource.SelectedIndex = InkSettings.InputSource;
         CmbWidthMode.SelectedIndex = InkSettings.WidthMode;
         SliderWidth.Value = InkSettings.Width;
         SliderWidthScale.Value = InkSettings.WidthScale;
@@ -54,19 +51,6 @@ public partial class SettingsWindow : Window
         InkSettings.Taper = ChkTaper.IsChecked == true;
         InkSettings.Save();
         _main?.ApplyInkSettings();
-    }
-
-    /// <summary>
-    /// 切换触摸/笔输入源。三条路各自的适用系统见 <see cref="InkInputSource"/>；
-    /// 改完要让主窗重新注册（RawInput 挂输入线程、WM_TOUCH 要在 WPF 窗口上 RegisterTouchWindow），
-    /// 所以直接调重新注册，而不是等下次启动。
-    /// </summary>
-    private void OnInputSourceChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_initializing) return;
-        InkSettings.InputSource = Math.Max(0, CmbInputSource.SelectedIndex);
-        InkSettings.Save();
-        _main?.ReRegisterInput();
     }
 
     private void OnPredictionChanged(object sender, RoutedEventArgs e)
@@ -121,14 +105,6 @@ public partial class SettingsWindow : Window
         UpdateWidthLabels();
         _main?.ApplyInkSettings();
     }
-
-    /// <summary>输入源的中文短名（下拉框与状态栏共用同一套叫法）。</summary>
-    internal static string DescribeSource(InkInputSource src) => src switch
-    {
-        InkInputSource.Pointer => "WM_POINTER",
-        InkInputSource.WmTouch => "WM_TOUCH",
-        _ => "RawInput",
-    };
 
     private void UpdateWidthLabels()
     {

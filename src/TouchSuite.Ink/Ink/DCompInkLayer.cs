@@ -1310,9 +1310,9 @@ internal sealed class DCompInkLayer : InkLayerBase
                     // 没有缓存（刚按下就抬起/合成样本）时才退回按时长重算。
                     bool solidified = SolidifyLiveTaper(done);
 
-                    // 末段：继续积分弹簧追到最后一个原始采样，只接受"离终点越来越近"的点。
-                    // 不能只补一个点、更不能直线连过去：平滑笔尖在弯道内侧滞后，直线连到真实
-                    // 末点会在最尾部折出一个横向小勾（收锋把笔尖收细后尤其明显）。
+                    // 末段：继续积分弹簧往最后一次输入的方向收敛，只接受"离终点越来越近"的点。
+                    // 目的是把弹簧的滞后补掉、让末段切线延续；但**不补到真实抬手坐标**
+                    // （见 StrokeModeler.Finish），否则平滑末点到抬手位置之间会多出一条短线。
                     if (done.Modeler is { } modeler)
                     {
                         InkSample tail = done.Points[^1];

@@ -40,8 +40,6 @@
     <Compile Include="..\TouchSuite.Ink\Input\RawHidTouch.cs" Link="Input\RawHidTouch.cs" />
     <Compile Include="..\TouchSuite.Ink\Input\RawMouseInput.cs" Link="Input\RawMouseInput.cs" />
     <Compile Include="..\TouchSuite.Ink\Input\NativeMouseRouter.cs" Link="Input\NativeMouseRouter.cs" />
-    <Compile Include="..\TouchSuite.Ink\Input\PointerInput.cs" Link="Input\PointerInput.cs" />
-    <Compile Include="..\TouchSuite.Ink\Input\WmTouchInput.cs" Link="Input\WmTouchInput.cs" />
   </ItemGroup>
 
 </Project>

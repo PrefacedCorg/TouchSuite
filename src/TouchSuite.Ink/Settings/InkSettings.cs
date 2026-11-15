@@ -20,13 +20,6 @@ internal sealed class InkSettingsData
     /// 笔/手指输入源：true = WM_POINTER（真实时间戳、系统稳定 pointerId），
     /// false = 原来的 RawInput HID 自解析。鼠标始终走 RawInput。
     /// </summary>
-    public bool PointerInput { get; set; } = true;
-
-    /// <summary>
-    /// 笔/手指输入源。Auto = 按系统版本选（Win8+ Pointer / Win7 WmTouch / 更早 RawInput）；
-    /// 也可手动固定，用于在任意系统上回归某一条路径。
-    /// </summary>
-    public int InputSource { get; set; } = 0;
     /// <summary>实验：D2D+ULW 回退层改用纯 D3D11 三角形渲染（DComp 后端不受影响）。</summary>
     public bool D3DRender { get; set; }
 
@@ -107,27 +100,6 @@ internal static class InkSettings
         get => BoolOverride(nameof(InkSettingsData.SimulatedWidth), _data.SimulatedWidth);
         set => _data.SimulatedWidth = value;
     }
-
-    public static bool PointerInput
-    {
-        get => BoolOverride(nameof(InkSettingsData.PointerInput), _data.PointerInput);
-        set => _data.PointerInput = value;
-    }
-
-    public static int InputSource
-    {
-        get => IntOverride(nameof(InkSettingsData.InputSource), _data.InputSource);
-        set => _data.InputSource = Math.Clamp(value, 0, 3);
-    }
-
-    /// <summary>解析后的实际输入源（Auto 已按系统版本展开）。</summary>
-    public static InkInputSource ResolvedInputSource => InputSource switch
-    {
-        1 => InkInputSource.Pointer,
-        2 => InkInputSource.WmTouch,
-        3 => InkInputSource.RawInput,
-        _ => WmTouchInput.ResolveAuto(),
-    };
 
     public static bool D3DRender
     {
@@ -223,8 +195,6 @@ internal static class InkSettings
             Taper = ReadBool(json, nameof(InkSettingsData.Taper), Taper);
             OutlineFill = ReadBool(json, nameof(InkSettingsData.OutlineFill), OutlineFill);
             SimulatedWidth = ReadBool(json, nameof(InkSettingsData.SimulatedWidth), SimulatedWidth);
-            PointerInput = ReadBool(json, nameof(InkSettingsData.PointerInput), PointerInput);
-            InputSource = (int)ReadNumber(json, nameof(InkSettingsData.InputSource), InputSource);
             D3DRender = ReadBool(json, nameof(InkSettingsData.D3DRender), D3DRender);
             MultiMouse = ReadBool(json, nameof(InkSettingsData.MultiMouse), MultiMouse);
             WidthMode = (int)ReadNumber(json, nameof(InkSettingsData.WidthMode), WidthMode);
@@ -256,8 +226,6 @@ internal static class InkSettings
             // 下次启动就变成"配置被调试开关改坏了"。
             sb.Append("  \"OutlineFill\": ").Append(Bool(_data.OutlineFill)).Append(",\n");
             sb.Append("  \"SimulatedWidth\": ").Append(Bool(_data.SimulatedWidth)).Append(",\n");
-            sb.Append("  \"PointerInput\": ").Append(Bool(_data.PointerInput)).Append(",\n");
-            sb.Append("  \"InputSource\": ").Append(_data.InputSource).Append(",\n");
             sb.Append("  \"D3DRender\": ").Append(Bool(D3DRender)).Append(",\n");
             sb.Append("  \"MultiMouse\": ").Append(Bool(MultiMouse)).Append(",\n");
             sb.Append("  \"WidthMode\": ").Append(WidthMode.ToString(CultureInfo.InvariantCulture)).Append(",\n");
