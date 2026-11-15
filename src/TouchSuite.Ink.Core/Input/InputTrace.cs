@@ -19,10 +19,10 @@ internal static class InputTrace
     public static bool Enabled { get; private set; }
 
     // 汇总计数：停止时打到文件末尾，方便先看总量再看细节。
-    public static long Messages;
-    public static long Frames;
-    public static long Contacts;
-    public static long Events;
+    public static long Messages = 0;
+    public static long Frames = 0;
+    public static long Contacts = 0;
+    public static long Events = 0;
 
     public static void Start()
     {

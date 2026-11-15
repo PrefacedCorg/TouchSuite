@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
-using System.Windows.Media;
 
 namespace TouchSuite.Ink;
 
@@ -32,7 +31,7 @@ internal sealed class InkToolViewModel : INotifyPropertyChanged
 
     private bool _annotating = true;
     private InkToolKind _tool = InkToolKind.Pen;
-    private Color _penColor = Color.FromRgb(0xE2, 0x3D, 0x3D);
+    private InkColor _penColor = InkColor.FromRgb(0xE2, 0x3D, 0x3D);
     private double _strokeWidth;
     private int _eraserModeIndex;
     private int _twoFingerModeIndex;
@@ -92,7 +91,7 @@ internal sealed class InkToolViewModel : INotifyPropertyChanged
 
     // ---- 颜色 / 粗细 ----
 
-    public Color PenColor
+    public InkColor PenColor
     {
         get => _penColor;
         set

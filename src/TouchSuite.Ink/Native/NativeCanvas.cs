@@ -121,14 +121,6 @@ internal static class NativeCanvas
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_surface_show(IntPtr surface, int visible);
 
-    /// <summary>
-    /// 设置触摸/笔消息的转发目标（UI 线程的 WPF 窗口）。
-    /// 画布窗口是置顶全屏窗，WM_POINTER / WM_TOUCH 会先落到它，
-    /// 必须由它转给 UI 线程再解码（HTTRANSPARENT 对触摸消息无效）。
-    /// </summary>
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void tsink_surface_set_relay(IntPtr surface, IntPtr target);
-
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_surface_destroy(IntPtr surface);
 

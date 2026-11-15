@@ -16,10 +16,6 @@ internal sealed class InkSettingsData
     public bool OutlineFill { get; set; } = true;
     /// <summary>速度→笔宽（慢写粗、快写细）；关掉则笔宽只由压力/固定宽度决定。</summary>
     public bool SimulatedWidth { get; set; } = true;
-    /// <summary>
-    /// 笔/手指输入源：true = WM_POINTER（真实时间戳、系统稳定 pointerId），
-    /// false = 原来的 RawInput HID 自解析。鼠标始终走 RawInput。
-    /// </summary>
     /// <summary>实验：D2D+ULW 回退层改用纯 D3D11 三角形渲染（DComp 后端不受影响）。</summary>
     public bool D3DRender { get; set; }
 

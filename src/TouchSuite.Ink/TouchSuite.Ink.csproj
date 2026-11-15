@@ -30,14 +30,24 @@
   </ItemGroup>
 
   <!--
-    画布实现（Ink\DCompInkLayer.cs、Ink\GdiInkLayer.cs、InkSurfaceWindow.cs、Interop 下的 D2D/DComp
-    互操作）默认就编译进宿主：有 AOT 原生核心时走 P/Invoke（快），没有时（本机没装 MSVC 链接器、
-    原生核心没发布）同一份源码在宿主里直接跑，画布照样能画。两份是不同的程序集，不冲突。
+    画布实现（DCompInkLayer / GdiInkLayer / InkSurfaceWindow / StrokeModeler / 几何 / Interop 下的
+    D2D·DComp 互操作 / Input 的触点解析）只归 TouchSuite.Ink.Core 所有：Core 用它编 NativeAOT 原生库，
+    宿主在这里按文件链接同一份源码编托管回退实现——有 AOT 原生核心时走 P/Invoke（快），
+    没有时（本机没装 MSVC 链接器、原生核心没发布）托管实现直接跑，画布照样能画。
+    两份是不同的程序集，不冲突；但源码只有一份，宿主目录里不再有副本。
   -->
+  <ItemGroup>
+    <Compile Include="..\\TouchSuite.Ink.Core\\Ink\\*.cs" Link="Ink\\%(Filename)%(Extension)" />
+    <Compile Include="..\\TouchSuite.Ink.Core\\Interop\\*.cs" Link="Interop\\%(Filename)%(Extension)" />
+    <Compile Include="..\\TouchSuite.Ink.Core\\Input\\*.cs" Link="Input\\%(Filename)%(Extension)" />
+    <Compile Include="..\\TouchSuite.Ink.Core\\Native\\CursorImage.cs" Link="Native\\CursorImage.cs" />
+    <Compile Include="..\\TouchSuite.Ink.Core\\Settings\\*.cs" Link="Settings\\%(Filename)%(Extension)" />
+    <Compile Include="..\\TouchSuite.Ink.Core\\InkSurfaceWindow.cs" Link="InkSurfaceWindow.cs" />
+    <Compile Include="..\\TouchSuite.Ink.Core\\Log.cs" Link="Log.cs" />
+  </ItemGroup>
 
   <!--
-    Core 的画布实现由本项目的源文件链接进去（Interop / Ink / Input / Settings / Log / InkSurfaceWindow），
-    所以这些文件也纳入增量判断：任意一处改动都会重新做 AOT 发布。
+    Core 的源码就是上面这些链接文件，所以任意一处改动都纳入增量判断：改了文件就重新做 AOT 发布。
   -->
   <PropertyGroup>
     <AotCoreProject>$(MSBuildThisFileDirectory)..\TouchSuite.Ink.Core\TouchSuite.Ink.Core.csproj</AotCoreProject>
@@ -48,14 +58,15 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
-    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\TouchSuite.Ink.Core\NativeApi.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\NativeApi.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Ink\\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Interop\\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Input\\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Native\\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Settings\\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Log.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\InkSurfaceWindow.cs" />
     <InkCoreSource Include="$(AotCoreProject)" />
-    <InkCoreSource Include="$(MSBuildThisFileDirectory)Ink\*.cs" />
-    <InkCoreSource Include="$(MSBuildThisFileDirectory)Interop\*.cs" />
-    <InkCoreSource Include="$(MSBuildThisFileDirectory)Input\*.cs" />
-    <InkCoreSource Include="$(MSBuildThisFileDirectory)Settings\*.cs" />
-    <InkCoreSource Include="$(MSBuildThisFileDirectory)Log.cs" />
-    <InkCoreSource Include="$(MSBuildThisFileDirectory)InkSurfaceWindow.cs" />
   </ItemGroup>
 
   <!-- 源有变化才重新 AOT 发布；未变化时 MSBuild 直接跳过，不浪费编译时间。 -->

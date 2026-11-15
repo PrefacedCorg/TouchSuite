@@ -131,8 +131,7 @@ internal sealed class InkSurfaceWindow : IInkSurface
     private IntPtr WndProcHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
     {
         // 半透明点击穿透：鼠标模式下让点击落到桌面。
-        // 注意 WM_POINTER / WM_TOUCH 不受 HTTRANSPARENT 影响（它们不走命中测试），
-        // 而本项目里那两条路已移除 —— 触摸由 RawInput 或 RTS 提供。
+        // 触摸/笔走 RawInput（HID 报文），不经过窗口消息与命中测试，所以这里只处理鼠标。
         if (msg == Win32.WM_NCHITTEST)
             return Win32.HTTRANSPARENT;
 

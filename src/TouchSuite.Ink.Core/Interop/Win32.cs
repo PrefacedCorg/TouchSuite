@@ -41,26 +41,6 @@ internal static class Win32
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_FRAMECHANGED = 0x0020;
 
-    // ---- 触摸 / 笔 ----
-    public const int WM_POINTERENTER = 0x0249;
-    public const int WM_POINTERLEAVE = 0x024A;
-    public const int WM_TOUCH = 0x0240;
-    public const int WM_POINTERUPDATE = 0x0245;
-    public const int WM_POINTERDOWN = 0x0246;
-    public const int WM_POINTERUP = 0x0247;
-
-    /// <summary>
-    /// RegisterTouchWindow：让指定窗口接收 WM_TOUCH（Win7+）。
-    /// 是按<b>窗口</b>注册的，所以哪张窗口在最上层、会先拿到触摸，就得注册哪张。
-    /// </summary>
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool RegisterTouchWindow(IntPtr hwnd, uint flags);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool UnregisterTouchWindow(IntPtr hwnd);
-
-    // RegisterWindowMessageW 已有声明（见上方 WM_INPUT 附近），这里不重复。
-
     /// <summary>窗口过程指针的索引（64 位取 GWLP_WNDPROC）。</summary>
     public const int GWLP_WNDPROC = -4;
 

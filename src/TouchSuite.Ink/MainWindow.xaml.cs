@@ -6,6 +6,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace TouchSuite.Ink;
@@ -103,6 +104,9 @@ public partial class MainWindow : Window, IMouseHost
 
     private readonly HashSet<ComboBox> _hookedCombos = new();
     private bool _hitsLogged;
+
+    /// <summary>工具栏条的屏幕矩形：指针进到这片区域才把系统指针露出来。</summary>
+    private Rect _toolbarScreenRect;
     private DispatcherTimer? _rawMouseWatch;
     private DispatcherTimer? _liftWatch;
 
@@ -249,6 +253,13 @@ public partial class MainWindow : Window, IMouseHost
         {
             if (_systemCursor)
                 Dispatcher.BeginInvoke(new Action(ExitSystemCursorIfIdle), DispatcherPriority.Background);
+        };
+        // 系统指针交还 WPF 后原生路由只放行不转发，指针离开工具栏就靠 WPF 自己的移动事件收回。
+        PreviewMouseMove += (_, e) =>
+        {
+            if (!_systemCursor || RawMouseInput.IsLeftButtonDown)
+                return;
+            UpdateHoverCursor(PointToScreen(e.GetPosition(this)));
         };
         // 滑块加载时 Minimum=2 会把默认 Value=0 强制成 2 并触发 ValueChanged，
         // 必须先关掉持久化，再按 settings.json 里的值复位，否则每次启动都会把粗细写回 2。
@@ -645,6 +656,7 @@ public partial class MainWindow : Window, IMouseHost
         int id = mouse.PointerId;
         _mousePointers.Add(id);
         var screen = new Point(mouse.X, mouse.Y);
+        UpdateHoverCursor(screen);
         UpdateMouseCursor(id, screen);
 
         if (InputTrace.Enabled)
@@ -795,18 +807,34 @@ public partial class MainWindow : Window, IMouseHost
         _mouseCursors.Clear();
     }
 
+    /// <summary>系统箭头位图（WPF 侧缓存）。<see cref="CursorImage"/> 只给 BGRA 缓冲区，转位图这一步留在窗口里。</summary>
+    private BitmapSource? _cursorBitmap;
+
+    /// <summary>把当前箭头位图的 BGRA 缓冲转成 WPF 位图；取不到返回 null。指针方案变了要重转。</summary>
+    private BitmapSource? ReloadCursorBitmap()
+    {
+        CursorImage icon = CursorImage.Arrow;
+        _cursorBitmap = icon.Pixels is { Length: > 0 } pixels
+                        && icon.PixelWidth > 0 && icon.PixelHeight > 0
+            ? BitmapSource.Create(icon.PixelWidth, icon.PixelHeight, 96, 96,
+                PixelFormats.Bgra32, null, pixels, icon.PixelWidth * 4)
+            : null;
+        return _cursorBitmap;
+    }
+
     /// <summary>指针方案变了：把已经建好的软件光标全部换成新位图。</summary>
     private void RefreshMouseCursorImages()
     {
-        CursorImage icon = CursorImage.Arrow;
-        if (icon.Bitmap is null)
+        BitmapSource? bmp = ReloadCursorBitmap();
+        if (bmp is null)
             return;
+        CursorImage icon = CursorImage.Arrow;
         double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
         foreach (FrameworkElement cursor in _mouseCursors.Values)
         {
             if (cursor is not Image image)
                 continue;
-            image.Source = icon.Bitmap;
+            image.Source = bmp;
             image.Width = icon.PixelWidth / scale;
             image.Height = icon.PixelHeight / scale;
         }
@@ -816,12 +844,13 @@ public partial class MainWindow : Window, IMouseHost
     private FrameworkElement CreateCursorView()
     {
         CursorImage icon = CursorImage.Arrow;
-        if (icon.Bitmap is not null)
+        BitmapSource? bmp = _cursorBitmap ?? ReloadCursorBitmap();
+        if (bmp is not null)
         {
             double scale = VisualTreeHelper.GetDpi(this).DpiScaleX;
             return new Image
             {
-                Source = icon.Bitmap,
+                Source = bmp,
                 Width = icon.PixelWidth / scale,
                 Height = icon.PixelHeight / scale,
                 Stretch = Stretch.Fill,
@@ -839,6 +868,53 @@ public partial class MainWindow : Window, IMouseHost
         };
     }
 
+    /// <summary>屏幕坐标是否落在这个窗口里（全屏批注时约等于整个屏幕）。</summary>
+    private bool ScreenContains(Point screen)
+    {
+        try
+        {
+            Point tl = PointToScreen(new Point(0, 0));
+            Point br = PointToScreen(new Point(ActualWidth, ActualHeight));
+            return screen.X >= tl.X && screen.Y >= tl.Y && screen.X <= br.X && screen.Y <= br.Y;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;   // 还没挂上 PresentationSource：按窗口内处理，别乱切指针
+        }
+    }
+
+    /// <summary>指针是不是在需要系统指针的界面元素上：工具栏条、下拉弹层、几何菜单。</summary>
+    private bool OverChrome(Point screen)
+    {
+        if (_openCombo?.IsDropDownOpen == true
+            || CmbEraserMode?.IsDropDownOpen == true || CmbTwoFinger?.IsDropDownOpen == true
+            || _shapeMenu is { IsOpen: true } || PenMenu is { IsOpen: true })
+            return true;
+        return _toolbarScreenRect.Width > 0 && _toolbarScreenRect.Contains(screen);
+    }
+
+    /// <summary>
+    /// 多鼠标软件光标模式下，每收到一次鼠标位置就判一次是否该把系统指针交还 WPF：
+    /// 指针进入工具栏/下拉/弹层时交还（不补点击，真实点击本来就归 WPF），离开后收回。
+    /// <para>单鼠标一律使用系统指针、不画软件光标，所以这里直接返回，每个事件零额外开销。</para>
+    /// </summary>
+    private void UpdateHoverCursor(Point screen)
+    {
+        // 单鼠标：系统指针就是唯一指针，全程可见，这里直接返回——不做事也就没有额外开销。
+        if (_settingsOpen || !_softwareCursors)
+            return;
+
+        if (ScreenContains(screen) && OverChrome(screen))
+        {
+            if (!_systemCursor)
+                EnterSystemCursor((int)screen.X, (int)screen.Y, injectClick: false);
+            return;
+        }
+
+        if (_systemCursor)
+            ExitSystemCursor();
+    }
+
     // ---- IMouseHost：原生鼠标路由的回调（输入不经过 WPF 事件） ----
 
     void IMouseHost.MouseDown(int pointerId, float x, float y) =>
@@ -852,6 +928,7 @@ public partial class MainWindow : Window, IMouseHost
     public void MouseCursor(int pointerId, float x, float y, bool down, bool visible)
     {
         _mousePointers.Add(pointerId);
+        UpdateHoverCursor(new Point(x, y));
         UpdateMouseMode();   // 第二只鼠标首次上报会在这一帧切到软件光标模式
         if (_softwareCursors && visible)
             UpdateMouseCursor(pointerId, new Point(x, y));
@@ -919,7 +996,7 @@ public partial class MainWindow : Window, IMouseHost
     /// 物理按下已经被原生路由消费掉了，不补这一下 WPF 的滑块/下拉框收不到点击。
     /// 之后的移动和抬起都是系统真实鼠标消息，WPF 按原生逻辑处理。
     /// </summary>
-    private void EnterSystemCursor(int x, int y)
+    private void EnterSystemCursor(int x, int y, bool injectClick = true)
     {
         // 已经是"交还"状态就只把指针重新露出来（防止上一次异常收尾后卡在隐藏状态）。
         if (_systemCursor)
@@ -936,9 +1013,10 @@ public partial class MainWindow : Window, IMouseHost
             InputSurface.Cursor = Cursors.Arrow;
         if (CursorLayer is not null)
             CursorLayer.Visibility = Visibility.Collapsed;
-        Log.Write($"[系统光标] 交还 WPF at=({x},{y})");
-        mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, new UIntPtr(RawMouseInput.InjectedMarker));
-
+        Log.Write($"[系统光标] 交还 WPF at=({x},{y}){(injectClick ? "" : "（悬停）")}");
+        // 悬停交还只是让指针露出来；补按下会把 WPF 还没处理的那一下变成双击。
+        if (injectClick)
+            mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, new UIntPtr(RawMouseInput.InjectedMarker));
     }
 
     /// <summary>收回系统光标：重新钉住并隐藏，恢复软件光标。</summary>
@@ -1002,8 +1080,24 @@ public partial class MainWindow : Window, IMouseHost
     /// </summary>
     private void PublishToolbarHits()
     {
-        if (_inkWindow is null || ToolbarBorder is null)
+        if (ToolbarBorder is null)
             return;
+
+        // ActualWidth/Height 是 DIP，DPI≠100% 时不能直接加到屏幕坐标上，两个角各自换算。
+        // 指针可见性只依赖这个矩形，所以放在"有没有原生墨迹窗"的判断之前；
+        // LayoutUpdated 可能早于窗口句柄，那时 PointToScreen 会抛，等下一次布局更新再取。
+        try
+        {
+            _toolbarScreenRect = new Rect(
+                ToolbarBorder.PointToScreen(new Point(0, 0)),
+                ToolbarBorder.PointToScreen(new Point(ToolbarBorder.ActualWidth, ToolbarBorder.ActualHeight)));
+        }
+        catch (InvalidOperationException)
+        {
+        }
+
+        if (_inkWindow is null)
+            return;   // 纯托管回退：工具栏点击本来就归 WPF，命中表不用发布
 
         var hits = new List<ToolbarHit>();
         Point bp = ToolbarBorder.PointToScreen(new Point(0, 0));
@@ -1061,7 +1155,7 @@ public partial class MainWindow : Window, IMouseHost
             return;   // 交还给 WPF 期间不能把指针藏起来
         if (!_softwareCursors)
         {
-            // 单鼠标/关闭多鼠标支持：系统指针就是唯一指针，保持可见、不裁剪、不画软件光标。
+            // 单鼠标/关闭多鼠标支持：系统指针就是唯一指针，始终可见，不裁剪也不画软件光标。
             UnpinSystemCursor();
             return;
         }
@@ -2814,7 +2908,8 @@ public partial class MainWindow : Window, IMouseHost
     {
         if (sender is Button b && b.Tag is string hex && ColorConverter.ConvertFromString(hex) is Color c)
         {
-            _vm.PenColor = c;
+            // WPF 的 Color 只在这一处边界上转成工具层的 InkColor。
+            _vm.PenColor = new InkColor(c.R, c.G, c.B, c.A);
             Log.Write($"[工具栏] 颜色 → {hex}");
         }
     }
@@ -2990,22 +3085,6 @@ public partial class MainWindow : Window, IMouseHost
         EraserShape.Rect => "矩形擦",
         _ => "线擦",
     };
-
-    /// <summary>设置窗口改动后重新读入粗细策略；不重建墨迹层。</summary>
-    /// <summary>
-    /// 重新注册触摸/笔输入源（设置里改 InputSource 时调用，立即生效）。
-    /// RawInput 挂在输入线程上，WM_TOUCH 要在 WPF 窗口上 RegisterTouchWindow，
-    /// 所以两条路都要按新选择重新走一遍注册。
-    /// </summary>
-    internal void ReRegisterInput()
-    {
-        if (_inkWindow is null)
-            return;
-
-        RegisterRawInput(_inkWindow.Handle);
-        Log.Write("[输入源] 切换完成：笔/手指 = RawInput（设置页）");
-        UpdateStatus();
-    }
 
     internal void ApplyInkSettings()
     {

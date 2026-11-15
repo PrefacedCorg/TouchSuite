@@ -12,34 +12,10 @@
     <UseWPF>false</UseWPF>
     <!-- D3D11CreateDevice 等以 [ComImport] 空接口接收对象，NativeAOT 需要开启内建 COM 互操作 -->
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
-    <!-- 画布源码仍留在 WPF 项目里，这里按文件链接编译，避免复制两份实现 -->
-    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- 画布源码归本项目所有（渲染器 / 几何 / 输入解析 / Win32·D2D 互操作 / 设置），
+         WPF 宿主按文件链接同一份源码编托管回退实现，避免出现第二份副本。 -->
     <Version>0.1.0</Version>
     <Product>TouchSuite 墨迹画布核心</Product>
   </PropertyGroup>
-
-  <ItemGroup>
-    <Compile Include="NativeApi.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\InkTypes.cs" Link="Ink\InkTypes.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\SvgExporter.cs" Link="Ink\SvgExporter.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\D3D11StrokeShaders.cs" Link="Ink\D3D11StrokeShaders.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\StrokeModeler.cs" Link="Ink\StrokeModeler.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\GdiInkLayer.cs" Link="Ink\GdiInkLayer.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\StrokeOutline.cs" Link="Ink\StrokeOutline.cs" />
-    <!-- 几何层已彻底去除 WPF 依赖，因此可以编进 AOT 原生核心 -->
-    <Compile Include="..\TouchSuite.Ink\Ink\GeometryShapes.cs" Link="Ink\GeometryShapes.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\ShapeRecognizer.cs" Link="Ink\ShapeRecognizer.cs" />
-    <Compile Include="..\TouchSuite.Ink\Ink\DCompInkLayer.cs" Link="Ink\DCompInkLayer.cs" />
-    <Compile Include="..\TouchSuite.Ink\InkSurfaceWindow.cs" Link="InkSurfaceWindow.cs" />
-    <Compile Include="..\TouchSuite.Ink\Log.cs" Link="Log.cs" />
-    <Compile Include="..\TouchSuite.Ink\Settings\InkSettings.cs" Link="Settings\InkSettings.cs" />
-    <Compile Include="..\TouchSuite.Ink\Interop\Graphics.cs" Link="Interop\Graphics.cs" />
-    <Compile Include="..\TouchSuite.Ink\Interop\Vtbl.cs" Link="Interop\Vtbl.cs" />
-    <Compile Include="..\TouchSuite.Ink\Interop\Win32.cs" Link="Interop\Win32.cs" />
-    <Compile Include="..\TouchSuite.Ink\Input\ContactTracker.cs" Link="Input\ContactTracker.cs" />
-    <Compile Include="..\TouchSuite.Ink\Input\RawHidTouch.cs" Link="Input\RawHidTouch.cs" />
-    <Compile Include="..\TouchSuite.Ink\Input\RawMouseInput.cs" Link="Input\RawMouseInput.cs" />
-    <Compile Include="..\TouchSuite.Ink\Input\NativeMouseRouter.cs" Link="Input\NativeMouseRouter.cs" />
-  </ItemGroup>
 
 </Project>

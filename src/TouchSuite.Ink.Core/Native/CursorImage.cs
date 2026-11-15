@@ -1,7 +1,5 @@
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 
 namespace TouchSuite.Ink;
@@ -77,14 +75,18 @@ internal sealed class CursorImage
     /// <summary>重新读取系统指针方案（注册表变化 / WM_SETTINGCHANGE 时调用）。</summary>
     public static void Reload() => _arrow = Load(IDC_ARROW);
 
-    /// <summary>32 位 BGRA 位图；加载失败时为 null。</summary>
-    public BitmapSource? Bitmap { get; private set; }
+    /// <summary>32 位 BGRA 像素（自上而下，行距 = PixelWidth × 4）；加载失败时为 null。</summary>
+    /// <remarks>
+    /// 这里只给裸缓冲区，不碰 WPF 的 <c>BitmapSource</c>：转成画刷能用的位图是宿主窗口的事，
+    /// 这样原生层（含 NativeAOT 核心）不用为了光标拖一个 WPF 引用。
+    /// </remarks>
+    public byte[]? Pixels { get; private set; }
 
     /// <summary>热点（单位：位图像素，左上角为原点）。</summary>
     public int HotspotX { get; private set; }
     public int HotspotY { get; private set; }
-    public int PixelWidth => Bitmap?.PixelWidth ?? 0;
-    public int PixelHeight => Bitmap?.PixelHeight ?? 0;
+    public int PixelWidth { get; private set; }
+    public int PixelHeight { get; private set; }
 
     private static CursorImage Load(int id)
     {
@@ -106,7 +108,13 @@ internal sealed class CursorImage
         {
             result.HotspotX = info.xHotspot;
             result.HotspotY = info.yHotspot;
-            result.Bitmap = ReadBitmap(info.hbmColor, info.hbmMask);
+            if (ReadBitmap(info.hbmColor, info.hbmMask,
+                    out byte[] pixels, out int width, out int height))
+            {
+                result.Pixels = pixels;
+                result.PixelWidth = width;
+                result.PixelHeight = height;
+            }
             Log.Write($"[光标] 载入 {path} 位图={result.PixelWidth}x{result.PixelHeight} "
                     + $"热点=({result.HotspotX},{result.HotspotY}) 来源文件={owned}");
         }
@@ -157,24 +165,29 @@ internal sealed class CursorImage
         return File.Exists(fallback) ? fallback : "";
     }
 
-    /// <summary>把 GDI 光标位图转成 32 位 BGRA；没有 alpha 通道的旧方案用 AND 掩码补透明度。</summary>
-    private static BitmapSource? ReadBitmap(IntPtr color, IntPtr mask)
+    /// <summary>把 GDI 光标位图读成 32 位 BGRA；没有 alpha 通道的旧方案用 AND 掩码补透明度。</summary>
+    private static bool ReadBitmap(IntPtr color, IntPtr mask,
+        out byte[] pixels, out int width, out int height)
     {
+        pixels = Array.Empty<byte>();
+        width = 0;
+        height = 0;
         if (color == IntPtr.Zero)
-            return null;
+            return false;
 
         var bmp = new BITMAP();
         if (GetObject(color, Marshal.SizeOf<BITMAP>(), ref bmp) == 0)
-            return null;
-        int width = bmp.bmWidth, height = Math.Abs(bmp.bmHeight);
+            return false;
+        width = bmp.bmWidth;
+        height = Math.Abs(bmp.bmHeight);
         if (width <= 0 || height <= 0)
-            return null;
+            return false;
 
         var header = new BITMAPINFOHEADER
         {
             biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
             biWidth = width,
-            biHeight = -height,   // 负数 = 自上而下，和 WPF 位图行序一致
+            biHeight = -height,   // 负数 = 自上而下（首行在缓冲区开头）
             biPlanes = 1,
             biBitCount = 32,
             biCompression = 0,    // BI_RGB
@@ -187,15 +200,15 @@ internal sealed class CursorImage
         {
             SelectObject(dc, color);
             if (GetDIBits(dc, color, 0, (uint)height, bits, ref header, 0) == 0)
-                return null;
+                return false;
 
-            byte[] pixels = new byte[stride * height];
-            Marshal.Copy(bits, pixels, 0, pixels.Length);
-            if (!HasAlpha(pixels))
-                ApplyMask(pixels, width, height, mask, dc);
+            var bgra = new byte[stride * height];
+            Marshal.Copy(bits, bgra, 0, bgra.Length);
+            if (!HasAlpha(bgra))
+                ApplyMask(bgra, width, height, mask, dc);
 
-            return BitmapSource.Create(width, height, 96, 96,
-                PixelFormats.Bgra32, null, pixels, stride);
+            pixels = bgra;
+            return true;
         }
         finally
         {

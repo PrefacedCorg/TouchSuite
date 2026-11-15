@@ -107,8 +107,9 @@ WPF 壳（MainWindow.xaml / SettingsWindow）
   A 档为 DComp；B 档把同一套渲染结果交给 WPF `D3DImage`，节流与预测需按 Win7 实测降级。
 - **热路径全在渲染线程。** UI 线程只投递不可变命令，渲染线程独占笔画模型与 D2D/DComp 资源（`InkTypes.cs` 第 105-160、161-203 行）。
 - **撤销在渲染器内部。** `DCompInkLayer` 持有 `_undo/_redo` 栈（第 93-94 行），`UndoEntry` 记录新增/删除的笔画。
-- **原生核心只是同一份源码的 AOT 版本。** `TouchSuite.Ink.Core.csproj` 用 `<Compile Include="..\TouchSuite.Ink\Ink\*.cs">` 链接；
-  `TouchSuite.Ink.csproj` 第 42-59 行再把这些源纳入 AOT 增量判断；加载失败自动回退托管实现（`NativeCanvas.cs` 第 32-59 行）。
+- **原生核心只是同一份源码的 AOT 版本。** 画布源码（渲染器/几何/输入解析/互操作/设置）归 `TouchSuite.Ink.Core` 所有；
+  `TouchSuite.Ink.csproj` 反过来用 `<Compile Include="..\TouchSuite.Ink.Core\Ink\*.cs">` 等链接编托管回退实现，
+  并把 Core 的源码纳入 AOT 增量判断；加载失败自动回退托管实现（`NativeCanvas.cs` 第 32-59 行）。
   **但 AOT 仅 net10 腿可用；Win7 的 net6/net48 腿只能跑同源托管渲染器，见 D10。**
 
 ### 1.3 community 的模块构成
@@ -948,16 +949,16 @@ WPF 壳（MainWindow.xaml / SettingsWindow）
 TouchSuite（相对 `TouchSuite/`）：
 
 - `src/TouchSuite.Ink/TouchSuite.Ink.csproj`：多目标、AOT 发布与源链接（第 5、20-30、42-63 行）
-- `src/TouchSuite.Ink/Ink/InkTypes.cs`：`InkSample`/`InkStroke`/`InkCommand`/`IInkLayer`（第 17-203 行）
-- `src/TouchSuite.Ink/Ink/DCompInkLayer.cs`：DComp+D2D 结构与撤销栈（第 7-35、93-94 行）
-- `src/TouchSuite.Ink/Ink/GdiInkLayer.cs`：ULW/GDI+ 回退
-- `src/TouchSuite.Ink/InkSurfaceWindow.cs`：独立画布窗口与命中测试（第 5-13、33-38 行）
-- `src/TouchSuite.Ink/Input/RawHidTouch.cs`：HID 全量解析（第 5-23 行）
-- `src/TouchSuite.Ink/Input/ContactTracker.cs`：身份合成与抬手确认（第 5-14、38-61 行）
+- `src/TouchSuite.Ink.Core/Ink/InkTypes.cs`：`InkSample`/`InkStroke`/`InkCommand`/`IInkLayer`（第 17-203 行）
+- `src/TouchSuite.Ink.Core/Ink/DCompInkLayer.cs`：DComp+D2D 结构与撤销栈（第 7-35、93-94 行）
+- `src/TouchSuite.Ink.Core/Ink/GdiInkLayer.cs`：ULW/GDI+ 回退
+- `src/TouchSuite.Ink.Core/InkSurfaceWindow.cs`：独立画布窗口与命中测试（第 5-13、33-38 行）
+- `src/TouchSuite.Ink.Core/Input/RawHidTouch.cs`：HID 全量解析（第 5-23 行）
+- `src/TouchSuite.Ink.Core/Input/ContactTracker.cs`：身份合成与抬手确认（第 5-14、38-61 行）
 - `src/TouchSuite.Ink/MainWindow.xaml.cs`：输入/手势/手掌/落笔（第 470-703 行）、后端选择（第 318-320 行）
 - `src/TouchSuite.Ink.Core/NativeApi.cs`：现有 C ABI 导出（无文档读取接口）
-- `src/TouchSuite.Ink.Core/TouchSuite.Ink.Core.csproj`：源链接清单（第 21-36 行）
-- `src/TouchSuite.Ink/Settings/InkSettings.cs`：AOT 安全的手写 JSON 解析
+- `src/TouchSuite.Ink.Core/TouchSuite.Ink.Core.csproj`：画布源码归属（默认通配编译，不再有链接清单）
+- `src/TouchSuite.Ink.Core/Settings/InkSettings.cs`：AOT 安全的手写 JSON 解析
 
 community（相对 `InkCanvasForClass/community/`）：
 

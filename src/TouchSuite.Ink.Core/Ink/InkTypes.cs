@@ -199,9 +199,10 @@ internal readonly record struct ToolbarHit(int Id, int Left, int Top, int Right,
     public bool Contains(int x, int y) => x >= Left && y >= Top && x < Right && y < Bottom;
 }
 
+/// <summary>墨迹层表面的宿主抽象：一张覆盖全屏的置顶窗口，负责把输入与几何交给底层墨迹层。</summary>
 /// <remarks>
-/// 触摸/笔消息的转发：墨迹层是覆盖全屏的置顶窗口，WM_POINTER / WM_TOUCH 会先投递到它，
-/// 所以它需要一个转发目标（UI 线程的 WPF 窗口）。不需要转发的实现留空即可。
+/// 输入不从窗口消息来：触摸/笔由 RawInput 在输入线程解析成 <see cref="RawMouseInput.Event"/>，
+/// 再经 <see cref="IMouseHost"/> 回调送进来，所以这里没有"再把消息转发给某个目标"这一层。
 /// </remarks>
 internal interface IInkSurface : IDisposable
 {
