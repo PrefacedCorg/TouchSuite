@@ -127,6 +127,9 @@ internal sealed class DCompInkLayer : InkLayerBase
     private bool _loggedFirstFrame;
     private bool _loggedOutline;
     private int _slowPresentLog;
+    private int _drawnBase;
+    private int _skipLog;
+    private string _dirtyWhy = "";
 
     /// <summary>D3D11 设备是不是硬件（false = WARP 软件光栅）。初始化完成前为 false。</summary>
     private volatile bool _hardwareGpu;
@@ -369,6 +372,7 @@ internal sealed class DCompInkLayer : InkLayerBase
         if (!ProbeBeginDraw())
             return false;
 
+        _dirtyWhy = "首帧";
         _dirty = new RectI(0, 0, _width, _height);   // 首帧把整面清干净
         return true;
     }
@@ -1353,8 +1357,10 @@ internal sealed class DCompInkLayer : InkLayerBase
                     {
                         _strokes.Remove(cancelled);
                         DropUndoForStroke(cancelled);
-                        // 手势开始会连续 Cancel 两指预览；整面重画，避免取消后留下残影。
-                        _dirty = new RectI(0, 0, _width, _height);
+                        // 只重画被取消那一笔的包围盒就够了：区内其它笔画会按新的笔画表重绘，
+                        // 被取消的这一笔不再参与，所以不会留残影。整面重画会让"点按取消"
+                        // 变成一次全屏重绘（几百笔时要 10ms+），画得越慢取消得越频繁。
+                        MarkDirty(cancelled.Bounds);
                     }
                     break;
                 }
@@ -1364,13 +1370,15 @@ internal sealed class DCompInkLayer : InkLayerBase
                     _liveStroke = null;
                     if (_active.Count > 0)
                     {
+                        RectI gone = RectI.Empty;
                         foreach (InkStroke st in _active.Values)
                         {
                             _strokes.Remove(st);
                             DropUndoForStroke(st);
+                            gone = RectI.Union(gone, st.Bounds);
                         }
                         _active.Clear();
-                        _dirty = new RectI(0, 0, _width, _height);
+                        MarkDirty(gone);
                     }
                     break;
                 }
@@ -1381,8 +1389,9 @@ internal sealed class DCompInkLayer : InkLayerBase
                         if (_strokes[i].Id != rs.Id)
                             continue;
                         _active.Remove(rs.Id);
+                        RectI goneBounds = _strokes[i].Bounds;
                         _strokes.RemoveAt(i);
-                        _dirty = new RectI(0, 0, _width, _height);
+                        MarkDirty(goneBounds);
                         break;
                     }
                     break;
@@ -1546,6 +1555,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                         st.Bounds = BoundsOf(st.Points);
                     }
                     // 双指手势每帧都会变换全部笔画；旧/新包围盒并集容易留下细边残影，直接整面重画。
+                    _dirtyWhy = "手势变换";
                     _dirty = new RectI(0, 0, _width, _height);
                     break;
                 }
@@ -1617,6 +1627,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                         // ULW 路径重建纹理/DIB；分层窗口本身保持不动。
                         if (CreateUlwResources())
                         {
+                            _dirtyWhy = "尺寸变化";
                             _dirty = new RectI(0, 0, _width, _height);
                             _previewDirty = new RectI(0, 0, _width, _height);
                         }
@@ -1632,6 +1643,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                             setPreviewContent(_previewVisual, _previewSurface);
                         }
                         _device?.Commit();
+                        _dirtyWhy = "尺寸变化";
                         _dirty = new RectI(0, 0, _width, _height);
                         _previewDirty = new RectI(0, 0, _width, _height);
                     }
@@ -1900,7 +1912,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             Log.Write($"[呈现] {cost * 1000.0 / Stopwatch.Frequency:0.0}ms "
                     + $"墨迹区={(baseDirty ? dirty.R - dirty.L : 0)}x{(baseDirty ? dirty.B - dirty.T : 0)} "
                     + $"预览区={previewDirty.R - previewDirty.L}x{previewDirty.B - previewDirty.T} "
-                    + $"笔画={_strokes.Count} 预览={_previews.Count}");
+                    + $"笔画={_strokes.Count} 已绘={_drawnBase} 预览={_previews.Count} 原因={_dirtyWhy}");
         }
 
         _frames++;
@@ -2070,10 +2082,24 @@ internal sealed class DCompInkLayer : InkLayerBase
             // 正式笔画 + 预测：DComp 的墨迹层只画这一半，几何预览在独立图层。
             if (drawBase)
             {
+                int intersect = 0;
+                _drawnBase = 0;
                 foreach (InkStroke st in _strokes)
                 {
-                    if (st.Bounds.Intersects(update))
-                        DrawStroke(renderTarget, st, update, brushes, _strokeStyle, st.PendingErase);
+                    if (!st.Bounds.Intersects(update))
+                        continue;
+                    intersect++;
+                    if (DrawStroke(renderTarget, st, update, brushes, _strokeStyle, st.PendingErase))
+                        _drawnBase++;
+                }
+
+                // 诊断：更新区里包围盒相交的笔画，却没有真的落墨 —— 屏幕上"墨迹缺一块"
+                // 只可能来自这里（清了透明但没画回来）。命中就记一笔，便于定位。
+                if (intersect > _drawnBase && _skipLog < 40)
+                {
+                    _skipLog++;
+                    Log.Write($"[缺笔] 区={update.L},{update.T},{update.R},{update.B} "
+                            + $"相交={intersect} 已绘={_drawnBase} 原因={_dirtyWhy}");
                 }
             }
 
@@ -2158,7 +2184,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// <para><b>只画落在更新区里的那几段</b>：一条长笔画可能上千个点，整条重画等于每帧按点数线性烧 CPU
     /// （实测 400 点的笔画让单帧呈现从 2ms 涨到 4ms）。按段的包围盒先筛一遍，长笔画就退化成常数级。</para>
     /// </summary>
-    private void DrawStroke(IntPtr renderTarget, InkStroke st, RectI region, Dictionary<uint, IntPtr> brushes,
+    private bool DrawStroke(IntPtr renderTarget, InkStroke st, RectI region, Dictionary<uint, IntPtr> brushes,
         IntPtr style, bool pendingErase)
     {
         List<InkSample> pts = st.Points;
@@ -2167,7 +2193,7 @@ internal sealed class DCompInkLayer : InkLayerBase
         {
             // 只有一个采样说明还没真正写出去（点按会被宿主 Cancel）。这里不落墨，
             // 否则每次按下都会先闪一个满宽圆点，点按结束后还会留下痕迹。
-            return;
+            return false;
         }
 
         // 半透明墨迹（半透明笔色，或线擦的待删除预览）不能逐段压低笔刷 alpha：
@@ -2189,7 +2215,7 @@ internal sealed class DCompInkLayer : InkLayerBase
         if (brush == IntPtr.Zero)
         {
             if (layered) PopOpacityLayer(renderTarget);
-            return;
+            return false;
         }
 
         var drawLine = Vtbl.Slot<Vtbl.DrawLine>(renderTarget, Gfx.SlotRtDrawLine);
@@ -2206,7 +2232,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             // 变宽段也不用切成平头子线拼楔形。
             if (InkSettings.OutlineFill && _d2dFactory != IntPtr.Zero &&
                 TryFillOutline(renderTarget, brush, pts, live, liveFrom, region))
-                return;
+                return true;
 
             // 采样点本身已经是平滑的（模型输出间隔 240Hz，约 2~3px 一段），直接连折线即可：
             // 圆头圆角的 style 保证段与段之间不会有缺口。
@@ -2222,6 +2248,8 @@ internal sealed class DCompInkLayer : InkLayerBase
             if (layered)
                 PopOpacityLayer(renderTarget);
         }
+
+        return true;
     }
 
     /// <summary>结束一次不透明度图层（必须与 PushLayer 成对）。</summary>

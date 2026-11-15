@@ -53,57 +53,165 @@ internal static class StrokeOutline
         }
 
         // 先把"断笔"（宽度 <= 0）切开：图形预览用零宽点分隔子路径。
+        // 另外在"原地掉头"处也切开：折返点两侧的切向差 180°，直接连成一条轮廓时
+        // 左右两条边会在端点互换，画出的轮廓在笔尖上缺半圆（快速来回画时最明显）。
+        // 切开后两段各自有圆端帽，叠在一起仍然是同一笔迹、同一次填充。
         var loops = new List<List<Gfx.D2D1_POINT_2F>>();
         int start = 0;
         for (int i = 0; i <= n; i++)
         {
             bool breakHere = i == n || WidthAt(points, widths, widthFrom, i) <= 0.01f;
-            if (!breakHere)
+            bool turnBack = !breakHere && i > 0 && IsTurnBack(points, i);
+            if (!breakHere && !turnBack)
                 continue;
             if (i - start >= 2)
             {
                 var loop = new List<Gfx.D2D1_POINT_2F>((i - start) * 2 + 32);
                 if (AppendRun(points, widths, widthFrom, start, i - 1, loop))
-                    loops.Add(loop);
+                    loops.Add(MakePositive(loop));
             }
             else if (i - start == 1)
             {
                 // 孤点：画个圆点
                 float w = WidthAt(points, widths, widthFrom, start);
                 if (w > 0.01f)
-                    loops.Add(Circle(points[start].X, points[start].Y, w * 0.5f));
+                    loops.Add(MakePositive(Circle(points[start].X, points[start].Y, w * 0.5f)));
             }
-            start = i + 1;
+            start = breakHere ? i + 1 : i;
         }
         return loops.Count > 0 ? loops : null;
+    }
+
+    /// <summary>
+    /// 把环统一成"正走向"（有向面积为正）。WINDING 填充下，反走向的环与正走向的环
+    /// 重叠时会互相抵消 —— 一段轮廓里同时有正反两段（来回画、几何子路径方向不一致）
+    /// 就会在重叠处出现全透明的洞。
+    /// </summary>
+    private static List<Gfx.D2D1_POINT_2F> MakePositive(List<Gfx.D2D1_POINT_2F> loop)
+    {
+        double area = 0;
+        for (int i = 0; i < loop.Count; i++)
+        {
+            Gfx.D2D1_POINT_2F a = loop[i];
+            Gfx.D2D1_POINT_2F b = loop[(i + 1) % loop.Count];
+            area += (double)a.X * b.Y - (double)b.X * a.Y;
+        }
+        if (area < 0)
+            loop.Reverse();
+        return loop;
+    }
+
+    /// <summary>
+    /// i 处是不是"原地掉头"：前后各 3 个点的平均方向夹角超过 120°。
+    /// 快速来回画时折返发生在一两个采样之内，轮廓必须在折返点断开，
+    /// 否则左右两条边在笔尖互换，端帽会被切成半个。
+    /// </summary>
+    private static bool IsTurnBack(List<InkSample> pts, int i)
+    {
+        const int Window = 3;
+        if (i - Window < 0 || i + Window >= pts.Count)
+            return false;
+        float ax = pts[i].X - pts[i - Window].X, ay = pts[i].Y - pts[i - Window].Y;
+        float bx = pts[i + Window].X - pts[i].X, by = pts[i + Window].Y - pts[i].Y;
+        float al = MathF.Sqrt(ax * ax + ay * ay), bl = MathF.Sqrt(bx * bx + by * by);
+        // 位移太短说明只是原地抖动，方向没有意义，不能判成掉头。
+        if (al <= 1.0f || bl <= 1.0f)
+            return false;
+        float cos = (ax * bx + ay * by) / (al * bl);
+        return cos < -0.5f;
+    }
+
+    /// <summary>重采样后相邻保留点的最小间距（物理像素）。</summary>
+    private const float MinStep = 0.75f;
+
+    /// <summary>
+    /// i 处是不是拐点：用前后各 6 个采样（慢画时约 1–2px 弧长）的平均方向做比较，夹角超过 30° 就算。
+    /// 单个采样之间的夹角在慢画时全是噪声，不能拿来判拐点。
+    /// </summary>
+    private static bool IsCorner(List<InkSample> pts, int from, int to, int i)
+    {
+        const int Window = 6;
+        int a0 = Math.Max(from, i - Window);
+        int b1 = Math.Min(to, i + Window);
+        if (i - a0 < 3 || b1 - i < 3)
+            return false;
+        float ax = pts[i].X - pts[a0].X, ay = pts[i].Y - pts[a0].Y;
+        float bx = pts[b1].X - pts[i].X, by = pts[b1].Y - pts[i].Y;
+        float al = MathF.Sqrt(ax * ax + ay * ay), bl = MathF.Sqrt(bx * bx + by * by);
+        // 窗口两端位移太短说明只是原地抖动，方向没有意义，不能判成拐点。
+        if (al <= 0.8f || bl <= 0.8f)
+            return false;
+        float cos = (ax * bx + ay * by) / (al * bl);
+        return cos < 0.866f;
     }
 
     /// <summary>把 [from, to] 这一段折线追加成闭合轮廓；点数不足返回 false。</summary>
     private static bool AppendRun(List<InkSample> pts, float[]? widths, int widthFrom,
         int from, int to, List<Gfx.D2D1_POINT_2F> outPts)
     {
-        int count = to - from + 1;
-        if (count < 2)
+        if (to - from + 1 < 2)
             return false;
 
-        // 1) 左侧边（正向）
-        var left = new List<Gfx.D2D1_POINT_2F>(count + 1);
-        var right = new List<Gfx.D2D1_POINT_2F>(count + 1);
-        for (int i = from; i <= to; i++)
+        // 0) 先按弧长重采样，保留首末点。
+        //    慢画时相邻采样只隔零点几像素，切线方向基本由传感器噪声决定；直接按 ±半宽
+        //    偏移会让左右两条边来回折返，自交之后 WINDING 归零 —— 屏幕上就是笔画边缘
+        //    被"啃"掉一条条细缝（截图上那种锯齿/镂空），而且越慢越明显。
+        var keep = new List<int>(to - from + 2) { from };
+        var isCorner = new List<bool>(to - from + 2) { false };
+        float lx = pts[from].X, ly = pts[from].Y;
+        for (int i = from + 1; i < to; i++)
         {
-            float w = WidthAt(pts, widths, widthFrom, i) * 0.5f;
-            if (w <= 0.01f)
-                w = 0.01f;
-            (float nx, float ny) = Normal(pts, i, from, to);
-            left.Add(new Gfx.D2D1_POINT_2F(pts[i].X + nx * w, pts[i].Y + ny * w));
-            right.Add(new Gfx.D2D1_POINT_2F(pts[i].X - nx * w, pts[i].Y - ny * w));
+            // 拐点不参与抽稀：直角、尖角被按弧长抽稀后，粗笔在角上会被切成一条大斜边。
+            bool corner = IsCorner(pts, from, to, i);
+            float dx = pts[i].X - lx, dy = pts[i].Y - ly;
+            if (!corner && dx * dx + dy * dy < MinStep * MinStep)
+                continue;
+            keep.Add(i);
+            isCorner.Add(corner);
+            lx = pts[i].X;
+            ly = pts[i].Y;
+        }
+        keep.Add(to);
+        isCorner.Add(false);
+        int m = keep.Count;
+        if (m < 2)
+            return false;
+
+        // 1) 左右两条边：法线用重采样点做中心差分（基线约 3px），噪声被压掉。
+        var left = new List<Gfx.D2D1_POINT_2F>(m);
+        var right = new List<Gfx.D2D1_POINT_2F>(m);
+        for (int k = 0; k < m; k++)
+        {
+            int i = keep[k];
+            float w = MathF.Max(0.01f, WidthAt(pts, widths, widthFrom, i) * 0.5f);
+            (float nx, float ny) = NormalAt(pts, keep, k);
+            var lp = new Gfx.D2D1_POINT_2F(pts[i].X + nx * w, pts[i].Y + ny * w);
+            var rp = new Gfx.D2D1_POINT_2F(pts[i].X - nx * w, pts[i].Y - ny * w);
+
+            // 折叠保护：偏移点沿笔画方向倒退时沿用上一个点，绝不生成回折。
+            // 急转弯内侧本来就会折回来，把它压平只是让内侧变成一条弦，肉眼看不出来。
+            // 但拐点本身不能压平 —— 拐点处上一段的切向和这一段的偏移方向天然相反，
+            // 一压就成了横切整个角的弦（粗笔在角上被啃掉一大块）。
+            bool turning = isCorner[k] || (k > 0 && isCorner[k - 1]);
+            if (k > 0 && !turning)
+            {
+                int prev = keep[k - 1];
+                float tx = pts[i].X - pts[prev].X;
+                float ty = pts[i].Y - pts[prev].Y;
+                if ((lp.X - left[k - 1].X) * tx + (lp.Y - left[k - 1].Y) * ty < 0f)
+                    lp = left[k - 1];
+                if ((rp.X - right[k - 1].X) * tx + (rp.Y - right[k - 1].Y) * ty < 0f)
+                    rp = right[k - 1];
+            }
+            left.Add(lp);
+            right.Add(rp);
         }
 
         outPts.AddRange(left);
 
         // 2) 终点半圆：从左端点绕到右端点
         float endW = WidthAt(pts, widths, widthFrom, to) * 0.5f;
-        (float enx, float eny) = Normal(pts, to, from, to);
+        (float enx, float eny) = NormalAt(pts, keep, m - 1);
         AppendArc(outPts, pts[to].X, pts[to].Y, enx, eny, endW);
 
         // 3) 右侧边（逆向）
@@ -112,19 +220,28 @@ internal static class StrokeOutline
 
         // 4) 起点半圆：从右端点绕回左端点
         float startW = WidthAt(pts, widths, widthFrom, from) * 0.5f;
-        (float snx, float sny) = Normal(pts, from, from, to);
+        (float snx, float sny) = NormalAt(pts, keep, 0);
         AppendArc(outPts, pts[from].X, pts[from].Y, -snx, -sny, startW);
 
         return true;
     }
 
-    /// <summary>第 i 点的单位法线（左正右负），端点用相邻段的法线。</summary>
-    private static (float X, float Y) Normal(List<InkSample> pts, int i, int from, int to)
+    /// <summary>
+    /// 第 k 个保留点的单位法线（左正右负）。基线取 ±2 个保留点：
+    /// 慢画时相邻采样只差零点几像素，只用 ±1 个点等于拿噪声当方向。
+    /// </summary>
+    private static (float X, float Y) NormalAt(List<InkSample> pts, List<int> keep, int k)
     {
-        int a = Math.Max(from, i - 1);
-        int b = Math.Min(to, i + 1);
-        float dx = pts[b].X - pts[a].X;
-        float dy = pts[b].Y - pts[a].Y;
+        int last = keep.Count - 1;
+        int a = Math.Max(0, k - 2);
+        int b = Math.Min(last, k + 2);
+        if (a == b)
+        {
+            a = Math.Max(0, k - 1);
+            b = Math.Min(last, k + 1);
+        }
+        float dx = pts[keep[b]].X - pts[keep[a]].X;
+        float dy = pts[keep[b]].Y - pts[keep[a]].Y;
         float len = MathF.Sqrt(dx * dx + dy * dy);
         if (len <= 0.0001f)
             return (0f, -1f);
