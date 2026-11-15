@@ -28,27 +28,33 @@ internal static class StrokeOutline
     private const int ChunkSize = 4096;
 
     /// <summary>
-    /// 生成轮廓点（屏幕物理像素）。返回 null 表示这条笔迹没有可画的段。
-    /// <para>输出用一个"外环"表达：顺时针走左侧边 → 终点半圆 → 逆时针走右侧边 → 起点半圆。
-    /// 这样 WINDING 填充规则下自交区域（急转弯）也只会被填一次。</para>
+    /// 生成轮廓（屏幕物理像素）：把折线按"断笔"（宽度 ≤ 0）切开，
+    /// 每个连续段返回一个<b>独立的闭合环</b>。返回 null 表示这条笔迹没有可画的段。
+    ///
+    /// <para><b>为什么必须分开返回</b>：D2D 的一个 figure 是"一笔连续的闭合轮廓"，
+    /// 把多个环塞进同一个 figure，环与环之间会被直线接起来 —— 表现就是虚线变实线、
+    /// 几何图形的多条子路径之间连出一堆斜线（预览按子路径拆开所以正常，抬手合成
+    /// 一条笔迹后才暴露）。调用方必须每个环各 BeginFigure/EndFigure 一次。</para>
+    ///
+    /// <para>每个环的走向：顺时针走左侧边 → 终点半圆 → 逆时针走右侧边 → 起点半圆。
+    /// WINDING 填充规则下自交区域（急转弯）也只会被填一次。</para>
     /// </summary>
-    public static List<Gfx.D2D1_POINT_2F>? Build(List<InkSample> points, float[]? widths, int widthFrom, RectI region)
+    public static List<List<Gfx.D2D1_POINT_2F>>? Build(List<InkSample> points, float[]? widths, int widthFrom)
     {
         int n = points.Count;
         if (n == 0)
             return null;
         if (n == 1)
         {
-            float w = WidthAt(points, widths, widthFrom, 0);
-            if (w <= 0.01f)
+            float w0 = WidthAt(points, widths, widthFrom, 0);
+            if (w0 <= 0.01f)
                 return null;
-            return Circle(points[0].X, points[0].Y, w * 0.5f);
+            return new List<List<Gfx.D2D1_POINT_2F>> { Circle(points[0].X, points[0].Y, w0 * 0.5f) };
         }
 
         // 先把"断笔"（宽度 <= 0）切开：图形预览用零宽点分隔子路径。
-        var outline = new List<Gfx.D2D1_POINT_2F>(n * 2 + 32);
+        var loops = new List<List<Gfx.D2D1_POINT_2F>>();
         int start = 0;
-        bool any = false;
         for (int i = 0; i <= n; i++)
         {
             bool breakHere = i == n || WidthAt(points, widths, widthFrom, i) <= 0.01f;
@@ -56,23 +62,20 @@ internal static class StrokeOutline
                 continue;
             if (i - start >= 2)
             {
-                if (AppendRun(points, widths, widthFrom, start, i - 1, outline))
-                    any = true;
+                var loop = new List<Gfx.D2D1_POINT_2F>((i - start) * 2 + 32);
+                if (AppendRun(points, widths, widthFrom, start, i - 1, loop))
+                    loops.Add(loop);
             }
             else if (i - start == 1)
             {
                 // 孤点：画个圆点
                 float w = WidthAt(points, widths, widthFrom, start);
                 if (w > 0.01f)
-                {
-                    List<Gfx.D2D1_POINT_2F> dot = Circle(points[start].X, points[start].Y, w * 0.5f);
-                    outline.AddRange(dot);
-                    any = true;
-                }
+                    loops.Add(Circle(points[start].X, points[start].Y, w * 0.5f));
             }
             start = i + 1;
         }
-        return any ? outline : null;
+        return loops.Count > 0 ? loops : null;
     }
 
     /// <summary>把 [from, to] 这一段折线追加成闭合轮廓；点数不足返回 false。</summary>
@@ -181,14 +184,24 @@ internal static class StrokeOutline
     }
 
     /// <summary>
-    /// 把轮廓点写进 ID2D1PathGeometry。轮廓是"一个外环"，但如果 Build 产生多条
-    /// （断笔/孤点），用闭合图的连续 BeginFigure/EndFigure 依次写入。
+    /// 把轮廓环写进 ID2D1PathGeometry，再用一次 FillGeometry 填完。
+    ///
+    /// <para><b>每个环单独 BeginFigure/EndFigure</b>：figure 之间互不相连，虚线/断笔/
+    /// 几何图形的各条子路径都不会被直线接起来；同时整条笔画仍然只被光栅化一次，
+    /// 抗锯齿与 alpha 合成保持不变。</para>
     /// </summary>
-    public static bool FillOutline(IntPtr renderTarget, IntPtr brush, List<Gfx.D2D1_POINT_2F> outline,
-        IntPtr factory, IntPtr pathCache)
+    public static bool FillOutline(IntPtr renderTarget, IntPtr brush,
+        List<List<Gfx.D2D1_POINT_2F>> loops, IntPtr factory)
     {
-        if (outline.Count < 3)
+        int valid = 0;
+        foreach (List<Gfx.D2D1_POINT_2F> loop in loops)
+        {
+            if (loop.Count >= 3)
+                valid++;
+        }
+        if (valid == 0)
             return false;
+
         var createPath = Vtbl.Slot<Vtbl.FactoryCreatePathGeometry>(factory, Gfx.Factory.CreatePathGeometry);
         if (createPath(factory, out IntPtr path) < 0 || path == IntPtr.Zero)
             return false;
@@ -200,26 +213,38 @@ internal static class StrokeOutline
             bool closed = false;
             try
             {
-                Vtbl.Slot<Vtbl.SinkSetFillMode>(sink, Gfx.Sink.SetFillMode)(sink, Gfx.D2D1_FILL_MODE_WINDING);
-                Vtbl.Slot<Vtbl.SinkBeginFigure>(sink, Gfx.Sink.BeginFigure)(
-                    sink, Vtbl.PackPoint(outline[0].X, outline[0].Y), Gfx.D2D1_FIGURE_BEGIN_FILLED);
-                int index = 1;
-                while (index < outline.Count)
+                var setFillMode = Vtbl.Slot<Vtbl.SinkSetFillMode>(sink, Gfx.Sink.SetFillMode);
+                var beginFigure = Vtbl.Slot<Vtbl.SinkBeginFigure>(sink, Gfx.Sink.BeginFigure);
+                var addLines = Vtbl.Slot<Vtbl.SinkAddLines>(sink, Gfx.Sink.AddLines);
+                var endFigure = Vtbl.Slot<Vtbl.SinkEndFigure>(sink, Gfx.Sink.EndFigure);
+
+                setFillMode(sink, Gfx.D2D1_FILL_MODE_WINDING);
+
+                foreach (List<Gfx.D2D1_POINT_2F> loop in loops)
                 {
-                    int take = Math.Min(ChunkSize, outline.Count - index);
-                    IntPtr buffer = Marshal.AllocHGlobal(take * 8);
-                    try
+                    if (loop.Count < 3)
+                        continue;
+
+                    beginFigure(sink, Vtbl.PackPoint(loop[0].X, loop[0].Y), Gfx.D2D1_FIGURE_BEGIN_FILLED);
+                    int index = 1;
+                    while (index < loop.Count)
                     {
-                        for (int i = 0; i < take; i++, index++)
-                            Marshal.WriteInt64(buffer, i * 8, (long)Vtbl.PackPoint(outline[index].X, outline[index].Y));
-                        Vtbl.Slot<Vtbl.SinkAddLines>(sink, Gfx.Sink.AddLines)(sink, buffer, (uint)take);
+                        int take = Math.Min(ChunkSize, loop.Count - index);
+                        IntPtr buffer = Marshal.AllocHGlobal(take * 8);
+                        try
+                        {
+                            for (int i = 0; i < take; i++, index++)
+                                Marshal.WriteInt64(buffer, i * 8, (long)Vtbl.PackPoint(loop[index].X, loop[index].Y));
+                            addLines(sink, buffer, (uint)take);
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(buffer);
+                        }
                     }
-                    finally
-                    {
-                        Marshal.FreeHGlobal(buffer);
-                    }
+                    endFigure(sink, Gfx.D2D1_FIGURE_END_CLOSED);
                 }
-                Vtbl.Slot<Vtbl.SinkEndFigure>(sink, Gfx.Sink.EndFigure)(sink, Gfx.D2D1_FIGURE_END_CLOSED);
+
                 closed = Vtbl.Slot<Vtbl.SinkClose>(sink, Gfx.Sink.Close)(sink) >= 0;
             }
             finally

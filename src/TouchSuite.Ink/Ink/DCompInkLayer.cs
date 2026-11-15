@@ -2608,14 +2608,14 @@ internal sealed class DCompInkLayer : InkLayerBase
         for (int i = 0; i < slice.Count; i++)
             sliceWidths[i] = WidthAt(pts, live, liveFrom, start + i);
 
-        List<Gfx.D2D1_POINT_2F>? outline = StrokeOutline.Build(slice, sliceWidths, 0, region);
-        if (outline is null || outline.Count < 3)
+        List<List<Gfx.D2D1_POINT_2F>>? loops = StrokeOutline.Build(slice, sliceWidths, 0);
+        if (loops is null)
             return false;
-        bool ok = StrokeOutline.FillOutline(renderTarget, brush, outline, _d2dFactory, IntPtr.Zero);
+        bool ok = StrokeOutline.FillOutline(renderTarget, brush, loops, _d2dFactory);
         if (!_loggedOutline)
         {
             _loggedOutline = true;
-            Log.Write($"[轮廓填充] 笔画={pts.Count}点 切片={slice.Count} 轮廓={outline.Count}点 结果={(ok ? "成功" : "失败→退回逐段")}");
+            Log.Write($"[轮廓填充] 笔画={pts.Count}点 切片={slice.Count} 环={loops.Count} 结果={(ok ? "成功" : "失败→退回逐段")}");
         }
         return ok;
     }
