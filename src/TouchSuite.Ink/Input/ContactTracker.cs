@@ -329,6 +329,9 @@ internal sealed class ContactTracker
             // 是 Move 而不是 Down，落笔直接被吞掉（表现：快速连写时第二笔写不出来）。
             // 这正是本函数之前走的 PendingLift 路径做过的事，改成立即抬手时必须一并补上。
             toRemoveEarly.Add(t.StableId);
+            // 同时记成"本帧已匹配"：否则下面③段会把它当成漏匹配再扫一遍
+            // （MissingFrames++、置 PendingLift、极端情况下同一帧再补一个 Up）。
+            matched.Add(t.StableId);
             Trace?.Invoke($"liftFrame sid={t.StableId} immediateUp");
         }
 

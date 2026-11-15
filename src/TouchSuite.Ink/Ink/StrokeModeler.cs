@@ -616,13 +616,15 @@ internal sealed class StrokeModeler
     /// 折出一个横向小勾（收锋把笔尖收细之后尤其明显）。继续积分弹簧保留了末端切线，
     /// 补出来的尾段与前面笔迹同向连续；单调收敛门又挡住了欠阻尼弹簧的来回摆。</para>
     ///
-    /// <para><b>止于平滑末点，不贴真实抬手坐标</b>：设备报的末点和屏幕上的笔尖本来差几像素，
-    /// 强行补过去会画出一小段"连到手抬起来那个位置"的直线。现在等价于"笔在哪停下就在哪收笔"。</para>
+    /// <para><b>只积分、不补点</b>：真实抬手坐标只用来当积分目标，那个点本身永远不进几何。
+    /// 这样既不会在多画出的尾巴里出现"从平滑末点拉向真实抬手位置"的直线，
+    /// 也不会把笔画停在一帧之前的位置上。</para>
     /// </summary>
     public int Finish(InkSample last, List<InkSample> output)
     {
-        // wobble 均值滞后半个窗口（500px/s 时可达 20px）、弹簧再滞后约 12px，
-        // 所以末端一定要补到**最后一个原始采样**，否则笔画短一截。
+        // 目标取最后一次原始采样：wobble 均值滞后半个窗口（500px/s 时可达 20px）、
+        // 弹簧再滞后十几像素，不往真实末点追的话笔画会短一截。
+        // 注意这是**积分目标**，末点本身不会被 append 到输出里（见函数末尾的说明）。
         double targetX = _rawX, targetY = _rawY;
         double dx = targetX - _tipX, dy = targetY - _tipY;
         double dist = Math.Sqrt(dx * dx + dy * dy);
@@ -676,7 +678,6 @@ internal sealed class StrokeModeler
         return added;
     }
 
-    /// <summary>笔宽中值滤波（窗口 5）：去掉单点尖峰，保留真实的压感升降。固定数组 + 插入排序，不分配。</summary>
     /// <summary>
     /// 速度 → 宽度系数。慢写 1.4×、达到参考速度 0.8×，中间 smoothstep；
     /// 一阶低通跟随（时间常数 60ms），再做时间/空间双重限速，
@@ -721,6 +722,7 @@ internal sealed class StrokeModeler
         return (float)(_estDiameter / Math.Max(0.5, baseDiameter));
     }
 
+    /// <summary>笔宽中值滤波（窗口 5）：去掉单点尖峰，保留真实的压感升降。固定数组 + 插入排序，不分配。</summary>
     private float MedianWidth(float w)
     {
         if (_widthCount < 5)
