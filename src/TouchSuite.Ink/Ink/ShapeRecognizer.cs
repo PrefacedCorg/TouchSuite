@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Windows;
 
 namespace TouchSuite.Ink;
 
@@ -20,9 +19,9 @@ internal enum InkShapeKind
     Ellipse,
 }
 
-internal readonly record struct InkShapeResult(InkShapeKind Kind, Point[] Vertices, bool Closed)
+internal readonly record struct InkShapeResult(InkShapeKind Kind, ShapePoint[] Vertices, bool Closed)
 {
-    public static readonly InkShapeResult None = new(InkShapeKind.None, Array.Empty<Point>(), false);
+    public static readonly InkShapeResult None = new(InkShapeKind.None, Array.Empty<ShapePoint>(), false);
     public bool Recognized => Kind != InkShapeKind.None;
 }
 
@@ -35,24 +34,24 @@ internal static class ShapeRecognizer
     private const double MinSizePx = 18.0;
     private const double MinSegmentPx = 10.0;
 
-    public static InkShapeResult Recognize(IReadOnlyList<Point> raw, bool forceLine)
+    public static InkShapeResult Recognize(IReadOnlyList<ShapePoint> raw, bool forceLine)
     {
         if (raw.Count < 2)
             return InkShapeResult.None;
 
-        var pts = new List<Point>(raw.Count);
-        foreach (Point p in raw)
+        var pts = new List<ShapePoint>(raw.Count);
+        foreach (ShapePoint p in raw)
             if (pts.Count == 0 || Distance(pts[^1], p) >= 1.0)
                 pts.Add(p);
         if (pts.Count < 2)
             return InkShapeResult.None;
 
-        Rect bounds = BoundsOf(pts);
+        ShapeRect bounds = BoundsOf(pts);
         double diag = Math.Sqrt(bounds.Width * bounds.Width + bounds.Height * bounds.Height);
         if (diag < MinSizePx)
             return InkShapeResult.None;
 
-        Point start = pts[0], end = pts[^1];
+        ShapePoint start = pts[0], end = pts[^1];
         if (forceLine)
             return Line(start, end);
 
@@ -88,7 +87,7 @@ internal static class ShapeRecognizer
                 return Triangle(poly);
             if (poly.Count == 4)
                 return Quadrilateral(poly);
-            if (poly.Count >= 5 && LooksLikeEllipse(pts, out bool circle, out Point c, out double rx, out double ry))
+            if (poly.Count >= 5 && LooksLikeEllipse(pts, out bool circle, out ShapePoint c, out double rx, out double ry))
                 return Ellipse(circle, c, rx, ry);
             if (poly.Count <= 2 && LooksLikeEllipse(pts, out circle, out c, out rx, out ry))
                 return Ellipse(circle, c, rx, ry);
@@ -103,10 +102,10 @@ internal static class ShapeRecognizer
         return InkShapeResult.None;
     }
 
-    private static InkShapeResult Line(Point a, Point b) =>
+    private static InkShapeResult Line(ShapePoint a, ShapePoint b) =>
         new(InkShapeKind.Line, new[] { a, b }, false);
 
-    private static InkShapeResult Triangle(List<Point> p)
+    private static InkShapeResult Triangle(List<ShapePoint> p)
     {
         double a = Distance(p[1], p[2]);
         double b = Distance(p[0], p[2]);
@@ -133,14 +132,14 @@ internal static class ShapeRecognizer
         return new InkShapeResult(kind, p.ToArray(), true);
     }
 
-    private static InkShapeResult Quadrilateral(List<Point> p)
+    private static InkShapeResult Quadrilateral(List<ShapePoint> p)
     {
         // 顶点按路径顺序；要求凸且接近直角，否则不硬套矩形。
         double[] angles = new double[4];
         double[] lens = new double[4];
         for (int i = 0; i < 4; i++)
         {
-            Point prev = p[(i + 3) % 4], cur = p[i], next = p[(i + 1) % 4];
+            ShapePoint prev = p[(i + 3) % 4], cur = p[i], next = p[(i + 1) % 4];
             lens[i] = Distance(cur, next);
             if (lens[i] < MinSegmentPx)
                 return InkShapeResult.None;
@@ -159,30 +158,30 @@ internal static class ShapeRecognizer
         return new InkShapeResult(kind, p.ToArray(), true);
     }
 
-    private static InkShapeResult Ellipse(bool circle, Point center, double rx, double ry)
+    private static InkShapeResult Ellipse(bool circle, ShapePoint center, double rx, double ry)
     {
         if (rx < MinSegmentPx * 0.5 || ry < MinSegmentPx * 0.5)
             return InkShapeResult.None;
         const int steps = 72;
-        var pts = new Point[steps];
+        var pts = new ShapePoint[steps];
         for (int i = 0; i < steps; i++)
         {
             double t = Math.PI * 2 * i / steps;
-            pts[i] = new Point(center.X + rx * Math.Cos(t), center.Y + ry * Math.Sin(t));
+            pts[i] = new ShapePoint(center.X + rx * Math.Cos(t), center.Y + ry * Math.Sin(t));
         }
         return new InkShapeResult(circle ? InkShapeKind.Circle : InkShapeKind.Ellipse, pts, true);
     }
 
-    private static bool LooksLikeEllipse(List<Point> pts, out bool circle, out Point center, out double rx, out double ry)
+    private static bool LooksLikeEllipse(List<ShapePoint> pts, out bool circle, out ShapePoint center, out double rx, out double ry)
     {
-        Rect b = BoundsOf(pts);
-        center = new Point(b.Left + b.Width / 2, b.Top + b.Height / 2);
+        ShapeRect b = BoundsOf(pts);
+        center = new ShapePoint(b.Left + b.Width / 2, b.Top + b.Height / 2);
         rx = Math.Max(1, b.Width / 2);
         ry = Math.Max(1, b.Height / 2);
         circle = rx / ry is > 0.85 and < 1.18;
         double err = 0;
         int n = 0;
-        foreach (Point p in pts)
+        foreach (ShapePoint p in pts)
         {
             double nx = (p.X - center.X) / rx;
             double ny = (p.Y - center.Y) / ry;
@@ -193,37 +192,37 @@ internal static class ShapeRecognizer
     }
 
     /// <summary>折线顶点与原始点的贴合度：越接近 1 越像这个多边形。</summary>
-    private static double PatternFit(List<Point> raw, List<Point> poly)
+    private static double PatternFit(List<ShapePoint> raw, List<ShapePoint> poly)
     {
         double sum = 0;
-        foreach (Point p in raw)
+        foreach (ShapePoint p in raw)
         {
             double best = double.MaxValue;
             for (int i = 0; i < poly.Count; i++)
             {
-                Point a = poly[i], b = poly[(i + 1) % poly.Count];
+                ShapePoint a = poly[i], b = poly[(i + 1) % poly.Count];
                 best = Math.Min(best, DistanceToSegment(p, a, b));
             }
             sum += best;
         }
         double avg = sum / raw.Count;
-        Rect rawBounds = BoundsOf(raw);
+        ShapeRect rawBounds = BoundsOf(raw);
         double diag = Math.Max(1, Math.Sqrt(rawBounds.Width * rawBounds.Width + rawBounds.Height * rawBounds.Height));
         return 1.0 - Math.Clamp(avg / (diag * 0.08), 0, 1);
     }
 
-    private static List<Point> Rdp(IReadOnlyList<Point> pts, double eps)
+    private static List<ShapePoint> Rdp(IReadOnlyList<ShapePoint> pts, double eps)
     {
         bool[] keep = new bool[pts.Count];
         keep[0] = keep[pts.Count - 1] = true;
         RdpRec(pts, 0, pts.Count - 1, eps, keep);
-        var result = new List<Point>();
+        var result = new List<ShapePoint>();
         for (int i = 0; i < pts.Count; i++)
             if (keep[i]) result.Add(pts[i]);
         return result;
     }
 
-    private static void RdpRec(IReadOnlyList<Point> pts, int first, int last, double eps, bool[] keep)
+    private static void RdpRec(IReadOnlyList<ShapePoint> pts, int first, int last, double eps, bool[] keep)
     {
         double max = 0;
         int index = -1;
@@ -240,37 +239,37 @@ internal static class ShapeRecognizer
         }
     }
 
-    private static double DistanceToSegment(Point p, Point a, Point b)
+    private static double DistanceToSegment(ShapePoint p, ShapePoint a, ShapePoint b)
     {
         double dx = b.X - a.X, dy = b.Y - a.Y;
         double len2 = dx * dx + dy * dy;
         if (len2 < 1e-9) return Distance(p, a);
         double t = ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / len2;
         t = Math.Clamp(t, 0, 1);
-        return Distance(p, new Point(a.X + t * dx, a.Y + t * dy));
+        return Distance(p, new ShapePoint(a.X + t * dx, a.Y + t * dy));
     }
 
-    private static double Distance(Point a, Point b)
+    private static double Distance(ShapePoint a, ShapePoint b)
     {
         double dx = a.X - b.X, dy = a.Y - b.Y;
         return Math.Sqrt(dx * dx + dy * dy);
     }
 
-    private static double PathLength(IReadOnlyList<Point> pts)
+    private static double PathLength(IReadOnlyList<ShapePoint> pts)
     {
         double sum = 0;
         for (int i = 1; i < pts.Count; i++) sum += Distance(pts[i - 1], pts[i]);
         return sum;
     }
 
-    private static Rect BoundsOf(IReadOnlyList<Point> pts)
+    private static ShapeRect BoundsOf(IReadOnlyList<ShapePoint> pts)
     {
         double l = double.MaxValue, t = double.MaxValue, r = double.MinValue, b = double.MinValue;
-        foreach (Point p in pts)
+        foreach (ShapePoint p in pts)
         {
             l = Math.Min(l, p.X); t = Math.Min(t, p.Y);
             r = Math.Max(r, p.X); b = Math.Max(b, p.Y);
         }
-        return new Rect(l, t, Math.Max(0, r - l), Math.Max(0, b - t));
+        return new ShapeRect(l, t, Math.Max(0, r - l), Math.Max(0, b - t));
     }
 }

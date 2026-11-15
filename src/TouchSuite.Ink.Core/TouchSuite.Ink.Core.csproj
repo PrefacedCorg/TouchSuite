@@ -26,6 +26,9 @@
     <Compile Include="..\TouchSuite.Ink\Ink\StrokeModeler.cs" Link="Ink\StrokeModeler.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\GdiInkLayer.cs" Link="Ink\GdiInkLayer.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\StrokeOutline.cs" Link="Ink\StrokeOutline.cs" />
+    <!-- 几何层已彻底去除 WPF 依赖，因此可以编进 AOT 原生核心 -->
+    <Compile Include="..\TouchSuite.Ink\Ink\GeometryShapes.cs" Link="Ink\GeometryShapes.cs" />
+    <Compile Include="..\TouchSuite.Ink\Ink\ShapeRecognizer.cs" Link="Ink\ShapeRecognizer.cs" />
     <Compile Include="..\TouchSuite.Ink\Ink\DCompInkLayer.cs" Link="Ink\DCompInkLayer.cs" />
     <Compile Include="..\TouchSuite.Ink\InkSurfaceWindow.cs" Link="InkSurfaceWindow.cs" />
     <Compile Include="..\TouchSuite.Ink\Log.cs" Link="Log.cs" />

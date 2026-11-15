@@ -1,8 +1,39 @@
 using System;
 using System.Collections.Generic;
-using System.Windows;
 
 namespace TouchSuite.Ink;
+
+/// <summary>
+/// 几何层的二维点：<b>不依赖任何 UI 框架</b>。
+///
+/// <para>原来这里直接用了 WPF 的 <c>System.Windows.Point</c>，导致整个几何模块
+/// 被绑死在 WPF 上 —— 既进不了 AOT 原生核心（Core 是 UseWPF=false），
+/// 也没法在非 WPF 宿主里复用。几何只关心 x/y，没有任何理由依赖 UI 类型。</para>
+/// </summary>
+internal readonly record struct ShapePoint(double X, double Y)
+{
+    public static ShapePoint operator +(ShapePoint p, ShapeVector v) => new(p.X + v.X, p.Y + v.Y);
+    public static ShapeVector operator -(ShapePoint a, ShapePoint b) => new(a.X - b.X, a.Y - b.Y);
+}
+
+/// <summary>几何层的二维向量（同样不依赖 UI 框架）。</summary>
+internal readonly record struct ShapeVector(double X, double Y)
+{
+    public double Length => Math.Sqrt(X * X + Y * Y);
+}
+
+/// <summary>
+/// 轴对齐包围盒（不依赖 UI 框架）。语义与 WPF 的 Rect(x, y, width, height) 一致，
+/// 只保留几何识别真正用到的部分。
+/// </summary>
+internal readonly record struct ShapeRect(double X, double Y, double Width, double Height)
+{
+    public double Left => X;
+    public double Top => Y;
+    public double Right => X + Width;
+    public double Bottom => Y + Height;
+}
+
 
 /// <summary>几何菜单里可选的图形（与手写识别的 <see cref="InkShapeKind"/> 分开）。</summary>
 internal enum ShapeToolKind
@@ -73,7 +104,7 @@ internal enum ShapeLineStyle
 /// 一个图形的子路径：图形由多条互不相连的折线组成（坐标轴、立方体的隐藏边、虚线的一段）。
 /// <paramref name="WidthScale"/> 让网格线/标注线能比主线细一些。
 /// </summary>
-internal sealed record ShapePath(List<Point> Points, bool Closed, ShapeLineStyle Style = ShapeLineStyle.Solid, float WidthScale = 1f);
+internal sealed record ShapePath(List<ShapePoint> Points, bool Closed, ShapeLineStyle Style = ShapeLineStyle.Solid, float WidthScale = 1f);
 
 /// <summary>
 /// 菜单几何图形的生成器：给定拖动起止点，输出若干子路径；<see cref="Flatten"/> 再把它们
@@ -163,7 +194,7 @@ internal static class ShapeBuilder
 
     // ================= 生成 =================
 
-    public static List<ShapePath> Build(ShapeToolKind kind, Point a, Point b)
+    public static List<ShapePath> Build(ShapeToolKind kind, ShapePoint a, ShapePoint b)
     {
         var paths = new List<ShapePath>();
         double l = Math.Min(a.X, b.X), r = Math.Max(a.X, b.X);
@@ -175,28 +206,28 @@ internal static class ShapeBuilder
         {
             // ---------- 线条 ----------
             case ShapeToolKind.Line:
-                paths.Add(new ShapePath(new List<Point> { a, b }, false));
+                paths.Add(new ShapePath(new List<ShapePoint> { a, b }, false));
                 break;
             case ShapeToolKind.DashedLine:
-                paths.Add(new ShapePath(new List<Point> { a, b }, false, ShapeLineStyle.Dashed));
+                paths.Add(new ShapePath(new List<ShapePoint> { a, b }, false, ShapeLineStyle.Dashed));
                 break;
             case ShapeToolKind.DashDotLine:
-                paths.Add(new ShapePath(new List<Point> { a, b }, false, ShapeLineStyle.DashDot));
+                paths.Add(new ShapePath(new List<ShapePoint> { a, b }, false, ShapeLineStyle.DashDot));
                 break;
             case ShapeToolKind.Arrow:
                 {
-                    paths.Add(new ShapePath(new List<Point> { a, b }, false));
+                    paths.Add(new ShapePath(new List<ShapePoint> { a, b }, false));
                     double dx = b.X - a.X, dy = b.Y - a.Y;
                     double len = Math.Sqrt(dx * dx + dy * dy);
                     if (len > 1)
                     {
                         double ux = dx / len, uy = dy / len;
                         double head = Math.Min(26, len * 0.3);
-                        Vector h1 = Rotate(ux, uy, head, 0.42);
-                        Vector h2 = Rotate(ux, uy, head, -0.42);
-                        Point p1 = new(b.X - h1.X, b.Y - h1.Y);
-                        Point p2 = new(b.X - h2.X, b.Y - h2.Y);
-                        paths.Add(new ShapePath(new List<Point> { p1, b, p2 }, false));
+                        ShapeVector h1 = Rotate(ux, uy, head, 0.42);
+                        ShapeVector h2 = Rotate(ux, uy, head, -0.42);
+                        ShapePoint p1 = new(b.X - h1.X, b.Y - h1.Y);
+                        ShapePoint p2 = new(b.X - h2.X, b.Y - h2.Y);
+                        paths.Add(new ShapePath(new List<ShapePoint> { p1, b, p2 }, false));
                     }
                     break;
                 }
@@ -220,7 +251,7 @@ internal static class ShapeBuilder
                     if (w < 2 || h < 2)
                         break;
                     double skew = w * 0.22;
-                    paths.Add(new ShapePath(new List<Point>
+                    paths.Add(new ShapePath(new List<ShapePoint>
                     {
                         new(l + skew, t), new(r, t), new(r - skew, bt), new(l, bt),
                     }, true));
@@ -229,7 +260,7 @@ internal static class ShapeBuilder
             case ShapeToolKind.Triangle:
                 if (w < 2 || h < 2)
                     break;
-                paths.Add(new ShapePath(new List<Point> { new(l, bt), new(r, bt), new(cx, t) }, true));
+                paths.Add(new ShapePath(new List<ShapePoint> { new(l, bt), new(r, bt), new(cx, t) }, true));
                 break;
             case ShapeToolKind.Circle:
                 {
@@ -316,14 +347,14 @@ internal static class ShapeBuilder
             if (path.Points.Count < 2)
                 continue;
 
-            List<Point> line = Densify(path.Points, path.Closed, 2.0);
+            List<ShapePoint> line = Densify(path.Points, path.Closed, 2.0);
             if (line.Count < 2)
                 continue;
 
             float ww = MathF.Max(0.3f, prototype.Width * path.WidthScale);
             if (path.Style == ShapeLineStyle.Solid)
             {
-                foreach (Point p in line)
+                foreach (ShapePoint p in line)
                     output.Add(prototype with { X = (float)p.X, Y = (float)p.Y, Width = ww });
             }
             else
@@ -342,7 +373,7 @@ internal static class ShapeBuilder
             }
 
             // 断笔：两端宽度都是 0 的那一段不会被画出来，等于在这里抬笔。
-            Point last = line[^1];
+            ShapePoint last = line[^1];
             output.Add(prototype with { X = (float)last.X, Y = (float)last.Y, Width = 0f });
         }
     }
@@ -350,35 +381,35 @@ internal static class ShapeBuilder
     // ================= 各部分实现 =================
 
     private static ShapePath RectPath(double l, double t, double r, double bt) =>
-        new(new List<Point> { new(l, t), new(r, t), new(r, bt), new(l, bt) }, true);
+        new(new List<ShapePoint> { new(l, t), new(r, t), new(r, bt), new(l, bt) }, true);
 
-    private static List<Point> Ellipse(double cx, double cy, double rx, double ry,
+    private static List<ShapePoint> Ellipse(double cx, double cy, double rx, double ry,
         double from = 0, double to = Math.PI * 2, int segments = 96)
     {
-        var pts = new List<Point>(segments + 1);
+        var pts = new List<ShapePoint>(segments + 1);
         for (int i = 0; i <= segments; i++)
         {
             double ang = from + (to - from) * i / segments;
-            pts.Add(new Point(cx + rx * Math.Cos(ang), cy + ry * Math.Sin(ang)));
+            pts.Add(new ShapePoint(cx + rx * Math.Cos(ang), cy + ry * Math.Sin(ang)));
         }
         return pts;
     }
 
-    private static List<Point> Polygon(double cx, double cy, int n, double rx, double ry, double rot = -Math.PI / 2)
+    private static List<ShapePoint> Polygon(double cx, double cy, int n, double rx, double ry, double rot = -Math.PI / 2)
     {
-        var pts = new List<Point>(n);
+        var pts = new List<ShapePoint>(n);
         for (int i = 0; i < n; i++)
         {
             double ang = rot + Math.PI * 2 * i / n;
-            pts.Add(new Point(cx + rx * Math.Cos(ang), cy + ry * Math.Sin(ang)));
+            pts.Add(new ShapePoint(cx + rx * Math.Cos(ang), cy + ry * Math.Sin(ang)));
         }
         return pts;
     }
 
-    private static Vector Rotate(double ux, double uy, double len, double angle)
+    private static ShapeVector Rotate(double ux, double uy, double len, double angle)
     {
         double c = Math.Cos(angle), s = Math.Sin(angle);
-        return new Vector(len * (ux * c - uy * s), len * (ux * s + uy * c));
+        return new ShapeVector(len * (ux * c - uy * s), len * (ux * s + uy * c));
     }
 
     private static int SidesOf(ShapeToolKind kind) => kind switch
@@ -406,23 +437,23 @@ internal static class ShapeBuilder
             for (int i = 1; i < div; i++)
             {
                 double gx = ox + (xEnd - ox) * i / div;
-                paths.Add(new ShapePath(new List<Point> { new(gx, oy), new(gx, yTop) }, false,
+                paths.Add(new ShapePath(new List<ShapePoint> { new(gx, oy), new(gx, yTop) }, false,
                     ShapeLineStyle.Solid, 0.4f));
                 double gy = oy + (yTop - oy) * i / div;
-                paths.Add(new ShapePath(new List<Point> { new(ox, gy), new(xEnd, gy) }, false,
+                paths.Add(new ShapePath(new List<ShapePoint> { new(ox, gy), new(xEnd, gy) }, false,
                     ShapeLineStyle.Solid, 0.4f));
             }
         }
 
         // 两条轴 + 箭头
-        paths.Add(new ShapePath(new List<Point> { new(ox, oy), new(xEnd, oy) }, false));
-        paths.Add(new ShapePath(new List<Point> { new(ox, oy), new(ox, yTop) }, false));
+        paths.Add(new ShapePath(new List<ShapePoint> { new(ox, oy), new(xEnd, oy) }, false));
+        paths.Add(new ShapePath(new List<ShapePoint> { new(ox, oy), new(ox, yTop) }, false));
         double ah = Math.Min(12, (xEnd - ox) * 0.12);
-        paths.Add(new ShapePath(new List<Point>
+        paths.Add(new ShapePath(new List<ShapePoint>
         {
             new(xEnd - ah, oy - ah * 0.5), new(xEnd, oy), new(xEnd - ah, oy + ah * 0.5),
         }, false));
-        paths.Add(new ShapePath(new List<Point>
+        paths.Add(new ShapePath(new List<ShapePoint>
         {
             new(ox - ah * 0.5, yTop + ah), new(ox, yTop), new(ox + ah * 0.5, yTop + ah),
         }, false));
@@ -433,10 +464,10 @@ internal static class ShapeBuilder
         for (int i = 1; i <= ticks; i++)
         {
             double gx = ox + (xEnd - ox) * i / (ticks + 1);
-            paths.Add(new ShapePath(new List<Point> { new(gx, oy), new(gx, oy - tickLen) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(gx, oy), new(gx, oy - tickLen) }, false,
                 ShapeLineStyle.Solid, 0.7f));
             double gy = oy + (yTop - oy) * i / (ticks + 1);
-            paths.Add(new ShapePath(new List<Point> { new(ox, gy), new(ox + tickLen, gy) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(ox, gy), new(ox + tickLen, gy) }, false,
                 ShapeLineStyle.Solid, 0.7f));
         }
     }
@@ -466,15 +497,15 @@ internal static class ShapeBuilder
         else
         {
             paths.Add(Cross(cx, cy, 5));
-            paths.Add(new ShapePath(new List<Point> { new(cx - rx, cy), new(cx + rx, cy) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(cx - rx, cy), new(cx + rx, cy) }, false,
                 ShapeLineStyle.DashDot, 0.7f));
-            paths.Add(new ShapePath(new List<Point> { new(cx, cy - ry), new(cx, cy + ry) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(cx, cy - ry), new(cx, cy + ry) }, false,
                 ShapeLineStyle.DashDot, 0.7f));
         }
     }
 
     private static ShapePath Cross(double x, double y, double arm) =>
-        new(new List<Point> { new(x - arm, y), new(x + arm, y) }, false, ShapeLineStyle.Solid, 0.7f);
+        new(new List<ShapePoint> { new(x - arm, y), new(x + arm, y) }, false, ShapeLineStyle.Solid, 0.7f);
 
     /// <summary>实心小点：用一圈很短的闭合折线画出来，笔尖宽度决定它的大小。</summary>
     private static ShapePath Dot(double x, double y) =>
@@ -489,19 +520,19 @@ internal static class ShapeBuilder
         // 右支 / 左支
         for (int sign = -1; sign <= 1; sign += 2)
         {
-            var pts = new List<Point>(seg + 1);
+            var pts = new List<ShapePoint>(seg + 1);
             for (int i = 0; i <= seg; i++)
             {
                 double tt = -tMax + 2 * tMax * i / seg;
-                pts.Add(new Point(cx + sign * a * Math.Cosh(tt), cy + b * Math.Sinh(tt)));
+                pts.Add(new ShapePoint(cx + sign * a * Math.Cosh(tt), cy + b * Math.Sinh(tt)));
             }
             paths.Add(new ShapePath(pts, false));
         }
 
         // 轴线（虚线）
-        paths.Add(new ShapePath(new List<Point> { new(cx - hw, cy), new(cx + hw, cy) }, false,
+        paths.Add(new ShapePath(new List<ShapePoint> { new(cx - hw, cy), new(cx + hw, cy) }, false,
             ShapeLineStyle.Dashed, 0.6f));
-        paths.Add(new ShapePath(new List<Point> { new(cx, cy - hh), new(cx, cy + hh) }, false,
+        paths.Add(new ShapePath(new List<ShapePoint> { new(cx, cy - hh), new(cx, cy + hh) }, false,
             ShapeLineStyle.Dashed, 0.6f));
 
         if (asymptotes)
@@ -510,7 +541,7 @@ internal static class ShapeBuilder
             double spanX = a * Math.Cosh(tMax);
             foreach (int sign in new[] { -1, 1 })
             {
-                paths.Add(new ShapePath(new List<Point>
+                paths.Add(new ShapePath(new List<ShapePoint>
                 {
                     new(cx - spanX, cy - sign * k * spanX),
                     new(cx + spanX, cy + sign * k * spanX),
@@ -525,31 +556,31 @@ internal static class ShapeBuilder
         if (up)
         {
             double cx = (l + r) / 2, bottom = bt, half = (r - l) / 2, height = bt - t;
-            var pts = new List<Point>(seg + 1);
+            var pts = new List<ShapePoint>(seg + 1);
             for (int i = 0; i <= seg; i++)
             {
                 double u = -1 + 2.0 * i / seg;
-                pts.Add(new Point(cx + u * half, bottom - u * u * height));
+                pts.Add(new ShapePoint(cx + u * half, bottom - u * u * height));
             }
             paths.Add(new ShapePath(pts, false));
-            paths.Add(new ShapePath(new List<Point> { new(cx, t), new(cx, bt) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(cx, t), new(cx, bt) }, false,
                 ShapeLineStyle.Dashed, 0.7f));
-            paths.Add(new ShapePath(new List<Point> { new(l, bt), new(r, bt) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(l, bt), new(r, bt) }, false,
                 ShapeLineStyle.Dashed, 0.7f));
         }
         else
         {
             double cy = (t + bt) / 2, left = l, half = (bt - t) / 2, width = r - l;
-            var pts = new List<Point>(seg + 1);
+            var pts = new List<ShapePoint>(seg + 1);
             for (int i = 0; i <= seg; i++)
             {
                 double u = -1 + 2.0 * i / seg;
-                pts.Add(new Point(left + u * u * width, cy + u * half));
+                pts.Add(new ShapePoint(left + u * u * width, cy + u * half));
             }
             paths.Add(new ShapePath(pts, false));
-            paths.Add(new ShapePath(new List<Point> { new(l, cy), new(r, cy) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(l, cy), new(r, cy) }, false,
                 ShapeLineStyle.Dashed, 0.7f));
-            paths.Add(new ShapePath(new List<Point> { new(l, t), new(l, bt) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(l, t), new(l, bt) }, false,
                 ShapeLineStyle.Dashed, 0.7f));
         }
     }
@@ -564,32 +595,32 @@ internal static class ShapeBuilder
         int cycles = kind == ShapeToolKind.Wave ? 2 : 1;
         int seg = 160;
 
-        var curve = new List<Point>(seg + 1);
+        var curve = new List<ShapePoint>(seg + 1);
         for (int i = 0; i <= seg; i++)
         {
             double ang = Math.PI * 2 * cycles * i / seg;
             double y = kind == ShapeToolKind.Cosine ? Math.Cos(ang) : Math.Sin(ang);
-            curve.Add(new Point(cx0 + spanX * i / seg, midY - y * amp));
+            curve.Add(new ShapePoint(cx0 + spanX * i / seg, midY - y * amp));
         }
         paths.Add(new ShapePath(curve, false));
 
         // 坐标轴 + 箭头
-        paths.Add(new ShapePath(new List<Point> { new(l + (r - l) * 0.06, midY), new(r, midY) }, false,
+        paths.Add(new ShapePath(new List<ShapePoint> { new(l + (r - l) * 0.06, midY), new(r, midY) }, false,
             ShapeLineStyle.Solid, 0.8f));
-        paths.Add(new ShapePath(new List<Point> { new(cx0, bt), new(cx0, t) }, false,
+        paths.Add(new ShapePath(new List<ShapePoint> { new(cx0, bt), new(cx0, t) }, false,
             ShapeLineStyle.Solid, 0.8f));
         double ah = Math.Min(10, (r - l) * 0.06);
-        paths.Add(new ShapePath(new List<Point>
+        paths.Add(new ShapePath(new List<ShapePoint>
         {
             new(r - ah, midY - ah * 0.5), new(r, midY), new(r - ah, midY + ah * 0.5),
         }, false, ShapeLineStyle.Solid, 0.8f));
-        paths.Add(new ShapePath(new List<Point>
+        paths.Add(new ShapePath(new List<ShapePoint>
         {
             new(cx0 - ah * 0.5, t + ah), new(cx0, t), new(cx0 + ah * 0.5, t + ah),
         }, false, ShapeLineStyle.Solid, 0.8f));
 
         if (kind == ShapeToolKind.Wave)
-            paths.Add(new ShapePath(new List<Point> { new(cx0, midY), new(r, midY) }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { new(cx0, midY), new(r, midY) }, false,
                 ShapeLineStyle.DashDot, 0.5f));
     }
 
@@ -602,28 +633,28 @@ internal static class ShapeBuilder
         int seg = 200;
 
         // 一个周期内避开两条渐近线附近
-        List<Point> curve = new List<Point>();
+        List<ShapePoint> curve = new List<ShapePoint>();
         for (int i = 0; i <= seg; i++)
         {
             double ang = -1.15 + 2.3 * i / seg * Math.PI / 2;   // (-1.15, 1.15) × π/2
             double y = Math.Tan(ang);
             if (Math.Abs(y) > 4.2)
                 continue;
-            curve.Add(new Point(cx0 + spanX * i / seg, midY - y * amp / 1.0));
+            curve.Add(new ShapePoint(cx0 + spanX * i / seg, midY - y * amp / 1.0));
         }
         paths.Add(new ShapePath(curve, false));
 
         // 两条渐近线（虚线）
         foreach (double frac in new[] { 0.5 - 0.5 * 1.0 / 1.15, 0.5 + 0.5 * 1.0 / 1.15 })
-            paths.Add(new ShapePath(new List<Point>
+            paths.Add(new ShapePath(new List<ShapePoint>
             {
                 new(cx0 + spanX * frac, t), new(cx0 + spanX * frac, bt),
             }, false, ShapeLineStyle.Dashed, 0.6f));
 
         // 轴
-        paths.Add(new ShapePath(new List<Point> { new(l + (r - l) * 0.06, midY), new(r, midY) }, false,
+        paths.Add(new ShapePath(new List<ShapePoint> { new(l + (r - l) * 0.06, midY), new(r, midY) }, false,
             ShapeLineStyle.Solid, 0.8f));
-        paths.Add(new ShapePath(new List<Point> { new(cx0, bt), new(cx0, t) }, false,
+        paths.Add(new ShapePath(new List<ShapePoint> { new(cx0, bt), new(cx0, t) }, false,
             ShapeLineStyle.Solid, 0.8f));
     }
 
@@ -641,22 +672,22 @@ internal static class ShapeBuilder
             case ShapeToolKind.Cylinder:
                 paths.Add(new ShapePath(Ellipse(cx, topY, rx, ry), true));
                 paths.Add(new ShapePath(Ellipse(cx, botY, rx, ry, 0, Math.PI), false));
-                paths.Add(new ShapePath(new List<Point> { new(l, topY), new(l, botY) }, false));
-                paths.Add(new ShapePath(new List<Point> { new(r, topY), new(r, botY) }, false));
+                paths.Add(new ShapePath(new List<ShapePoint> { new(l, topY), new(l, botY) }, false));
+                paths.Add(new ShapePath(new List<ShapePoint> { new(r, topY), new(r, botY) }, false));
                 break;
             case ShapeToolKind.Cone:
                 paths.Add(new ShapePath(Ellipse(cx, botY, rx, ry, 0, Math.PI), false));
                 paths.Add(new ShapePath(Ellipse(cx, botY, rx, ry, Math.PI, Math.PI * 2), false, ShapeLineStyle.Dashed, 0.7f));
-                paths.Add(new ShapePath(new List<Point> { new(l, botY), new(cx, t) }, false));
-                paths.Add(new ShapePath(new List<Point> { new(r, botY), new(cx, t) }, false));
+                paths.Add(new ShapePath(new List<ShapePoint> { new(l, botY), new(cx, t) }, false));
+                paths.Add(new ShapePath(new List<ShapePoint> { new(r, botY), new(cx, t) }, false));
                 break;
             case ShapeToolKind.FrustumCone:
                 {
                     double topRx = rx * 0.58;
                     paths.Add(new ShapePath(Ellipse(cx, topY, topRx, ry * 0.58), true));
                     paths.Add(new ShapePath(Ellipse(cx, botY, rx, ry, 0, Math.PI), false));
-                    paths.Add(new ShapePath(new List<Point> { new(cx - topRx, topY), new(l, botY) }, false));
-                    paths.Add(new ShapePath(new List<Point> { new(cx + topRx, topY), new(r, botY) }, false));
+                    paths.Add(new ShapePath(new List<ShapePoint> { new(cx - topRx, topY), new(l, botY) }, false));
+                    paths.Add(new ShapePath(new List<ShapePoint> { new(cx + topRx, topY), new(r, botY) }, false));
                     break;
                 }
             case ShapeToolKind.Sphere:
@@ -683,8 +714,8 @@ internal static class ShapeBuilder
         if (botY < topY)
             return;
 
-        List<Point> top = Polygon(cx, topY, n, hw, ry);
-        List<Point> bot = Polygon(cx, botY, n, hw, ry);
+        List<ShapePoint> top = Polygon(cx, topY, n, hw, ry);
+        List<ShapePoint> bot = Polygon(cx, botY, n, hw, ry);
 
         paths.Add(new ShapePath(top, true));
         AddLayeredRing(paths, bot);
@@ -692,7 +723,7 @@ internal static class ShapeBuilder
         for (int i = 0; i < n; i++)
         {
             bool front = Math.Sin(-Math.PI / 2 + Math.PI * 2 * i / n) > 0;
-            paths.Add(new ShapePath(new List<Point> { top[i], bot[i] }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { top[i], bot[i] }, false,
                 front ? ShapeLineStyle.Solid : ShapeLineStyle.Dashed, front ? 1f : 0.7f));
         }
     }
@@ -706,55 +737,55 @@ internal static class ShapeBuilder
         if (frustum)
         {
             double topY = t + ry * 0.5;
-            List<Point> top = Polygon(cx, topY, n, hw * 0.55, ry * 0.55);
-            List<Point> bot = Polygon(cx, botY, n, hw, ry);
+            List<ShapePoint> top = Polygon(cx, topY, n, hw * 0.55, ry * 0.55);
+            List<ShapePoint> bot = Polygon(cx, botY, n, hw, ry);
             paths.Add(new ShapePath(top, true));
             AddLayeredRing(paths, bot);
             for (int i = 0; i < n; i++)
             {
                 bool front = Math.Sin(-Math.PI / 2 + Math.PI * 2 * i / n) > 0;
-                paths.Add(new ShapePath(new List<Point> { top[i], bot[i] }, false,
+                paths.Add(new ShapePath(new List<ShapePoint> { top[i], bot[i] }, false,
                     front ? ShapeLineStyle.Solid : ShapeLineStyle.Dashed, front ? 1f : 0.7f));
             }
         }
         else
         {
-            List<Point> bot = Polygon(cx, botY, n, hw, ry);
+            List<ShapePoint> bot = Polygon(cx, botY, n, hw, ry);
             AddLayeredRing(paths, bot);
-            Point apex = new(cx, t);
+            ShapePoint apex = new(cx, t);
             for (int i = 0; i < n; i++)
             {
                 bool front = Math.Sin(-Math.PI / 2 + Math.PI * 2 * i / n) > 0;
-                paths.Add(new ShapePath(new List<Point> { apex, bot[i] }, false,
+                paths.Add(new ShapePath(new List<ShapePoint> { apex, bot[i] }, false,
                     front ? ShapeLineStyle.Solid : ShapeLineStyle.Dashed, front ? 1f : 0.7f));
             }
         }
     }
 
     /// <summary>底面的可见/隐藏边：靠前的边实线，靠后的边虚线。</summary>
-    private static void AddLayeredRing(List<ShapePath> paths, List<Point> ring)
+    private static void AddLayeredRing(List<ShapePath> paths, List<ShapePoint> ring)
     {
         int n = ring.Count;
         for (int i = 0; i < n; i++)
         {
-            Point p0 = ring[i], p1 = ring[(i + 1) % n];
+            ShapePoint p0 = ring[i], p1 = ring[(i + 1) % n];
             double midAng = -Math.PI / 2 + Math.PI * 2 * (i + 0.5) / n;
             bool front = Math.Sin(midAng) > 0;
-            paths.Add(new ShapePath(new List<Point> { p0, p1 }, false,
+            paths.Add(new ShapePath(new List<ShapePoint> { p0, p1 }, false,
                 front ? ShapeLineStyle.Solid : ShapeLineStyle.Dashed, front ? 1f : 0.7f));
         }
     }
 
     // ================= 折线工具 =================
 
-    private static List<Point> Densify(List<Point> pts, bool closed, double step)
+    private static List<ShapePoint> Densify(List<ShapePoint> pts, bool closed, double step)
     {
-        var outPts = new List<Point>(pts.Count * 2);
+        var outPts = new List<ShapePoint>(pts.Count * 2);
         int n = pts.Count;
         for (int i = 0; i < n; i++)
         {
             outPts.Add(pts[i]);
-            Point next = i + 1 < n ? pts[i + 1] : (closed ? pts[0] : pts[i]);
+            ShapePoint next = i + 1 < n ? pts[i + 1] : (closed ? pts[0] : pts[i]);
             if (i + 1 >= n && !closed)
                 break;
             double d = Dist(pts[i], next);
@@ -762,7 +793,7 @@ internal static class ShapeBuilder
             for (int j = 1; j < k; j++)
             {
                 double u = (double)j / k;
-                outPts.Add(new Point(pts[i].X + (next.X - pts[i].X) * u, pts[i].Y + (next.Y - pts[i].Y) * u));
+                outPts.Add(new ShapePoint(pts[i].X + (next.X - pts[i].X) * u, pts[i].Y + (next.Y - pts[i].Y) * u));
             }
         }
         if (closed && outPts.Count > 0)
@@ -788,7 +819,7 @@ internal static class ShapeBuilder
         return false;
     }
 
-    private static double Dist(Point a, Point b)
+    private static double Dist(ShapePoint a, ShapePoint b)
     {
         double dx = a.X - b.X, dy = a.Y - b.Y;
         return Math.Sqrt(dx * dx + dy * dy);
