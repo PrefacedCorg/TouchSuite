@@ -615,6 +615,9 @@ internal sealed class StrokeModeler
     /// <para><b>为什么不直接连直线</b>：平滑笔尖在弯道内侧滞后，直线补到真实末点会在最尾部
     /// 折出一个横向小勾（收锋把笔尖收细之后尤其明显）。继续积分弹簧保留了末端切线，
     /// 补出来的尾段与前面笔迹同向连续；单调收敛门又挡住了欠阻尼弹簧的来回摆。</para>
+    ///
+    /// <para><b>止于平滑末点，不贴真实抬手坐标</b>：设备报的末点和屏幕上的笔尖本来差几像素，
+    /// 强行补过去会画出一小段"连到手抬起来那个位置"的直线。现在等价于"笔在哪停下就在哪收笔"。</para>
     /// </summary>
     public int Finish(InkSample last, List<InkSample> output)
     {
@@ -656,17 +659,16 @@ internal sealed class StrokeModeler
                 break;
         }
 
-        // 补最后那个原始点：只有已经顺着来向追上来才补。
-        // 若第一步就朝反方向（抬笔时手往回带），补上就是倒钩 —— 宁可短一两像素。
-        bool aligned = added > 0 || dist < 0.75;
-        if (aligned && prevDist > 0.05)
-        {
-            output.Add(new InkSample((float)targetX, (float)targetY, w,
-                last.R, last.G, last.B, last.A, last.Ticks));
-            added++;
-            x = targetX;
-            y = targetY;
-        }
+        // 注意：这里**不再**强行补"最后一个原始采样点"。
+        //
+        // 原始末点是设备报的抬手位置，而屏幕上看到的笔尖是平滑之后的落点，
+        // 两者本来就有几像素差。以前为了"笔画不要短一截"把那个原始点补回去，
+        // 结果就是从平滑末点拉出一小段直到真实抬手位置的直线 ——
+        // 看起来就像墨迹尾巴多了一条几像素的连线。
+        //
+        // 现在墨迹止于平滑末点（也就是屏幕上最后画到的位置），
+        // 抬手的真实坐标不再参与几何。代价是笔画末端最多短一个平滑滞后量
+        // （通常几像素），换来的是"看到的最后一笔就是最终形态"。
 
         _tipX = x;
         _tipY = y;

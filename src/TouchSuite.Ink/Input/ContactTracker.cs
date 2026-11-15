@@ -295,6 +295,9 @@ internal sealed class ContactTracker
         // ② 抬手过渡帧（设备把 TipSwitch 清零但坐标/尺寸还在）：补一个 Move 把末点画到真实位置，
         //    然后立即结束轨道 —— 这一帧本身就是"哪根手指抬了"的明确证据。
         //    （旧实现在这里挂起等确认窗口，是造成"抬手要等 80ms+"的主因之一。）
+        // 立即抬手的轨道要在本帧末尾统一移除（与 countZero 分支共用这份清单）。
+        var toRemoveEarly = new List<int>();
+
         foreach (TrackIn c in lift)
         {
             Track? t = Match(c, matched, dupCids, relaxed: true);
@@ -319,13 +322,18 @@ internal sealed class ContactTracker
             // 确认窗口原本要防的是"触摸通道整体误报零接触"，那种情况不会有
             // 带坐标的抬手指点（走的是下面 countZero 分支），与这里互不干扰。
             outEvents.Add(Event(t, Kind.Up));
-            t.PendingLift = false;
-            matched.Add(t.StableId);
+
+            // ⚠ 必须立即把轨道从表里移除。
+            // 只发 Up 而不 Remove 的话，轨道会以 PendingLift=false 的状态留在 _byStable 里，
+            // 于是"抬手后马上又落笔"时 Match() 会把它当成同一根手指继续匹配 → 新笔画收到的
+            // 是 Move 而不是 Down，落笔直接被吞掉（表现：快速连写时第二笔写不出来）。
+            // 这正是本函数之前走的 PendingLift 路径做过的事，改成立即抬手时必须一并补上。
+            toRemoveEarly.Add(t.StableId);
             Trace?.Invoke($"liftFrame sid={t.StableId} immediateUp");
         }
 
         // ③ 这一帧没被匹配到的轨道：先挂起（countZero 抖动）/ 超过容忍窗口才真抬手
-        var toRemove = new List<int>();
+        var toRemove = new List<int>(toRemoveEarly);
         foreach (KeyValuePair<int, Track> kv in _byStable)
         {
             Track t = kv.Value;
