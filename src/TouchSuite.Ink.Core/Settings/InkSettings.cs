@@ -7,7 +7,7 @@ namespace TouchSuite.Ink;
 /// <summary>设置窗口里的开关与预测模式（存到程序目录下 settings.json，读不到就用默认值）。</summary>
 internal sealed class InkSettingsData
 {
-    public bool DComp { get; set; } = true;        // 是否用 DComp（GPU）墨迹层；关掉则走 D2D+ULW 回退（再失败才退 GDI+）
+    public bool DComp { get; set; } = true;        // 是否用 DComp（GPU）墨迹层；关掉则走 D2D+ULW 回退
     public bool PredictionTouch { get; set; } = true; // 触摸屏笔迹预测（外推笔尖）
     public bool PredictionMouse { get; set; } = true; // 鼠标笔迹预测（外推笔尖）
     public bool Smoothing { get; set; } = true;    // 二次贝塞尔平滑
@@ -19,8 +19,24 @@ internal sealed class InkSettingsData
     /// <summary>实验：D2D+ULW 回退层改用纯 D3D11 三角形渲染（DComp 后端不受影响）。</summary>
     public bool D3DRender { get; set; }
 
+    /// <summary>墨迹层上屏帧率上限（60/90/120/240）：只约束最小呈现间隔，实际仍受合成器 vblank 限制。</summary>
+    public int MaxFps { get; set; } = 240;
+
+    /// <summary>
+    /// 跟随 DWM 合成节拍（深度 1）：每帧等上一帧真正合成完再画下一帧。
+    /// 关掉则只按 <see cref="MaxFps"/> 自由跑，可能撞上 DWM 正在读 surface 而阻塞几十毫秒。
+    /// 只对 DComp 后端有效。
+    /// </summary>
+    public bool DwmSync { get; set; } = true;
+
     /// <summary>启用多鼠标支持：≥2 只鼠标才隐藏系统指针并各画一个软件光标；单鼠标仍用系统指针。</summary>
     public bool MultiMouse { get; set; } = true;
+
+    /// <summary>设备所有槽位 CID 恒为 0 时，启用那套「靠位置区分手指」的算法；关闭则直接用 CID 认人（CID=0 也算身份）。</summary>
+    public bool CidZeroAlgorithm { get; set; }
+
+    /// <summary>是否启用「接触数量 &gt; 槽位数」的跨报文合并适配；关掉则每条子报文各自成帧。</summary>
+    public bool OverflowMerge { get; set; } = true;
 
     /// <summary>粗细模式：0=固定宽度（用 Width），1=跟随触摸接触尺寸，2=触摸尺寸×WidthScale。</summary>
     public int WidthMode { get; set; } = 0;
@@ -109,6 +125,30 @@ internal static class InkSettings
         set => _data.MultiMouse = value;
     }
 
+    public static int MaxFps
+    {
+        get => Math.Clamp(IntOverride(nameof(InkSettingsData.MaxFps), _data.MaxFps), 30, 240);
+        set => _data.MaxFps = Math.Clamp(value, 30, 240);
+    }
+
+    public static bool DwmSync
+    {
+        get => BoolOverride(nameof(InkSettingsData.DwmSync), _data.DwmSync);
+        set => _data.DwmSync = value;
+    }
+
+    public static bool CidZeroAlgorithm
+    {
+        get => BoolOverride(nameof(InkSettingsData.CidZeroAlgorithm), _data.CidZeroAlgorithm);
+        set => _data.CidZeroAlgorithm = value;
+    }
+
+    public static bool OverflowMerge
+    {
+        get => BoolOverride(nameof(InkSettingsData.OverflowMerge), _data.OverflowMerge);
+        set => _data.OverflowMerge = value;
+    }
+
     public static int WidthMode
     {
         get => _data.WidthMode;
@@ -192,7 +232,11 @@ internal static class InkSettings
             OutlineFill = ReadBool(json, nameof(InkSettingsData.OutlineFill), OutlineFill);
             SimulatedWidth = ReadBool(json, nameof(InkSettingsData.SimulatedWidth), SimulatedWidth);
             D3DRender = ReadBool(json, nameof(InkSettingsData.D3DRender), D3DRender);
+            MaxFps = (int)ReadNumber(json, nameof(InkSettingsData.MaxFps), MaxFps);
+            DwmSync = ReadBool(json, nameof(InkSettingsData.DwmSync), DwmSync);
             MultiMouse = ReadBool(json, nameof(InkSettingsData.MultiMouse), MultiMouse);
+            CidZeroAlgorithm = ReadBool(json, nameof(InkSettingsData.CidZeroAlgorithm), CidZeroAlgorithm);
+            OverflowMerge = ReadBool(json, nameof(InkSettingsData.OverflowMerge), OverflowMerge);
             WidthMode = (int)ReadNumber(json, nameof(InkSettingsData.WidthMode), WidthMode);
             Width = ReadNumber(json, nameof(InkSettingsData.Width), Width);
             WidthScale = ReadNumber(json, nameof(InkSettingsData.WidthScale), WidthScale);
@@ -223,7 +267,11 @@ internal static class InkSettings
             sb.Append("  \"OutlineFill\": ").Append(Bool(_data.OutlineFill)).Append(",\n");
             sb.Append("  \"SimulatedWidth\": ").Append(Bool(_data.SimulatedWidth)).Append(",\n");
             sb.Append("  \"D3DRender\": ").Append(Bool(D3DRender)).Append(",\n");
+            sb.Append("  \"MaxFps\": ").Append(MaxFps.ToString(CultureInfo.InvariantCulture)).Append(",\n");
+            sb.Append("  \"DwmSync\": ").Append(Bool(_data.DwmSync)).Append(",\n");
             sb.Append("  \"MultiMouse\": ").Append(Bool(MultiMouse)).Append(",\n");
+            sb.Append("  \"CidZeroAlgorithm\": ").Append(Bool(_data.CidZeroAlgorithm)).Append(",\n");
+            sb.Append("  \"OverflowMerge\": ").Append(Bool(_data.OverflowMerge)).Append(",\n");
             sb.Append("  \"WidthMode\": ").Append(WidthMode.ToString(CultureInfo.InvariantCulture)).Append(",\n");
             sb.Append("  \"Width\": ").Append(Number(Width)).Append(",\n");
             sb.Append("  \"WidthScale\": ").Append(Number(WidthScale)).Append(",\n");

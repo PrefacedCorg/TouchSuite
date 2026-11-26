@@ -149,6 +149,11 @@ internal interface IInkLayer : IDisposable
     void Redo();
     void Clear();
     void Resize(int width, int height);
+    /// <summary>渲染线程累计上屏帧数、累计呈现耗时与最近一帧耗时（Stopwatch ticks），供调试浮层算 FPS/帧时间。</summary>
+    void GetFrameStats(out long frames, out long busyTicks, out long lastTicks);
+
+    /// <summary>最近一次统计窗口内"采样 → 墨水提交"的 P50/P95/最大值（Stopwatch ticks），调试浮层用。</summary>
+    void GetLatencyStats(out long p50Ticks, out long p95Ticks, out long maxTicks);
 
     /// <summary>导出当前墨迹为 SVG（坐标 1:1 屏幕物理像素），由渲染线程同步写文件。</summary>
     void ExportSvg(string path);
@@ -253,6 +258,21 @@ internal abstract class InkLayerBase : IInkLayer
     public void Redo() => Post(new CmdRedo());
     public void Clear() => Post(new CmdClear());
     public void Resize(int width, int height) => Post(new CmdResize(width, height));
+
+    /// <summary>统计口径由各后端自己维护，基类默认给 0。</summary>
+    public virtual void GetFrameStats(out long frames, out long busyTicks, out long lastTicks)
+    {
+        frames = 0;
+        busyTicks = 0;
+        lastTicks = 0;
+    }
+
+    public virtual void GetLatencyStats(out long p50Ticks, out long p95Ticks, out long maxTicks)
+    {
+        p50Ticks = 0;
+        p95Ticks = 0;
+        maxTicks = 0;
+    }
     public void ExportSvg(string path) => Post(new CmdExportSvg(path));
     public void HoldPrediction(int id) => Post(new CmdHoldPrediction(id));
     public void ReleasePrediction(int id) => Post(new CmdReleasePrediction(id));

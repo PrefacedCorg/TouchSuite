@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace TouchSuite.Ink;
 
@@ -38,7 +38,7 @@ internal static class RawHidTouch
     /// 注意：接触数为 0 但报文里还带着按下的触点，是延迟模式的续报，不算抬手。
     /// </summary>
     public sealed record RawFrame(int SubIndex, int SubCount, bool CountZero,
-        IReadOnlyList<RawContact> Contacts, uint? ScanTime = null);
+        IReadOnlyList<RawContact> Contacts, uint? ScanTime = null, string Device = "");
 
     /// <summary>被识别为触摸/数字化器的 HID 集合（无分组、无 mm 换算）。</summary>
     public sealed record HidDeviceInfo(string Name, ushort UsagePage, ushort Usage,
@@ -88,6 +88,13 @@ internal static class RawHidTouch
     private sealed class DeviceCtx
     {
         public string Name = "";
+
+        /// <summary>
+        /// 日志用的设备短标签。<b>按句柄分配、跨扫描保持</b>：
+        /// 本机两路触摸设备都叫 <c>\\?\VIRTUAL_DIGITIZER</c>（名字完全相同），
+        /// 只打名字没法分辨"这一帧来自哪一块屏"，标签会带 #2 后缀。
+        /// </summary>
+        public string Tag = "";
         public IntPtr Preparsed;
         public bool IsTouch;
         public readonly List<Cap> Widths = new();      // 0x0D:0x48（每个触点槽位一条）
@@ -141,14 +148,61 @@ internal static class RawHidTouch
 
     private static readonly Dictionary<IntPtr, DeviceCtx> Ctx = new();
 
+    /// <summary>句柄 → 设备标签（跨扫描稳定：重扫时同一设备不会换名字）。</summary>
+    private static readonly Dictionary<IntPtr, string> DeviceTags = new();
+
+    /// <summary>每个短名已经分配了几个标签，用来给同名的第二块屏加 #2。</summary>
+    private static readonly Dictionary<string, int> TagSeq = new();
+
     /// <summary>最近一条解不出来的报文来自哪个设备句柄（IntPtr.Zero = 上一条成功解出）。上层据此重扫。</summary>
     public static IntPtr LastUnknownDevice;
 
     /// <summary>诊断跟踪回调（--inputtrace 时由宿主挂上；核心/NativeAOT 侧保持 null）。</summary>
     public static Action<string>? Trace { get; set; }
 
+    /// <summary>
+    /// 是否启用「接触数量 &gt; 槽位数」的跨报文合并适配（默认开启，可用 --no-overflow-merge 关闭做 A/B）。
+    /// <para>开启：接触数超过槽位数时把多出来的手指攒到续报里，合并成完整的一帧再交出去。</para>
+    /// <para>关闭：每条子报文各自成帧。多出来那根手指的「接触数=0 续报」会被当成抬手，
+    /// 用来对照合并适配到底有没有必要。</para>
+    /// </summary>
+    public static bool OverflowMergeEnabled { get; set; } = true;
+
     /// <summary>最近一条成功解出的设备名，供上层跟踪日志标注来源。</summary>
     public static string LastDeviceName { get; private set; } = "";
+
+    /// <summary>
+    /// 设备名压缩成一眼能分辨的短名：三台触摸设备同时注册时，日志必须能看出
+    /// 这一帧/这笔到底来自哪个设备（否则无法判断"两个触点"是两根手指还是同一根被重复上报）。
+    /// </summary>
+    public static string ShortName(string name)
+    {
+        if (string.IsNullOrEmpty(name))
+            return "-";
+        if (name.Contains("VIRTUAL", StringComparison.OrdinalIgnoreCase))
+            return "VIRTUAL";
+        int vid = name.IndexOf("VID_", StringComparison.OrdinalIgnoreCase);
+        if (vid >= 0)
+        {
+            int end = name.IndexOf('#', vid);
+            return end > vid ? name[vid..end] : name[vid..];
+        }
+        return name.Length <= 20 ? name : name[^20..];
+    }
+
+    /// <summary>给一个设备句柄分配稳定的短标签：同名设备的第二个起加 <c>#2</c>、<c>#3</c>。</summary>
+    private static string TagOf(IntPtr hDevice, string name)
+    {
+        if (DeviceTags.TryGetValue(hDevice, out string? tag))
+            return tag;
+
+        string baseName = ShortName(name);
+        TagSeq.TryGetValue(baseName, out int seq);
+        TagSeq[baseName] = seq + 1;
+        tag = seq == 0 ? baseName : $"{baseName}#{seq + 1}";
+        DeviceTags[hDevice] = tag;
+        return tag;
+    }
 
     private static IntPtr _loggedUnknown = IntPtr.Zero;
 
@@ -242,6 +296,7 @@ internal static class RawHidTouch
             var ctx = new DeviceCtx
             {
                 Name = name,
+                Tag = TagOf(hDevice, name),
                 Preparsed = preparsed,
                 IsTouch = caps.UsagePage == 0x0D && caps.Usage is 0x04 or 0x20 or 0x22 or 0x05,
             };
@@ -334,6 +389,7 @@ internal static class RawHidTouch
             Log.Write($"[RawInput] 探测 HID 集合 0x{caps.UsagePage:X2}:0x{caps.Usage:X2} 槽位={ctx.Links.Length} "
                     + $"尺寸={ctx.HasWidth}/{ctx.HasHeight} 压感={ctx.HasPressure} CID={ctx.HasContactId} "
                     + $"TipSwitch槽={ctx.TipSwitchLinks.Count} 接触数={(ctx.ContactCountLink is null ? "无" : "有")} "
+                    + $"溢出合并={OverflowMergeEnabled} 设备={ctx.Tag} "
                     + $"{name}");
         }
 
@@ -447,7 +503,7 @@ internal static class RawHidTouch
                 return false;
             }
             LastUnknownDevice = IntPtr.Zero;
-            LastDeviceName = ctx.Name;
+            LastDeviceName = ctx.Tag;
 
             uint sizeHid = (uint)Marshal.ReadInt32(buf, (int)header);
             uint reportCount = (uint)Marshal.ReadInt32(buf, (int)header + 4);
@@ -469,13 +525,13 @@ internal static class RawHidTouch
             // 延迟模式合并缓冲跨 WM_INPUT 存活（挂在设备上），见 DeviceCtx.Pending 的说明。
             // 上一次留下的半组如果迟迟等不到续报（手指抬走等），先把已收到的发出去，别把手指扣住。
             long nowMs = Environment.TickCount64;
-            if (ctx.PendingNeed > 0 && nowMs - ctx.PendingSinceMs > PendingTimeoutMs)
+            if (OverflowMergeEnabled && ctx.PendingNeed > 0 && nowMs - ctx.PendingSinceMs > PendingTimeoutMs)
             {
                 Trace?.Invoke($"pendingTimeout need={ctx.PendingNeed} got={ctx.Pending.Count} "
                             + $"age={nowMs - ctx.PendingSinceMs}ms");
                 if (ctx.Pending.Count > 0)
                 {
-                    frames.Add(new RawFrame(0, 1, false, ctx.Pending.ToArray()));
+                    frames.Add(new RawFrame(0, 1, false, ctx.Pending.ToArray(), Device: ctx.Tag));
                     ctx.HadPress = true;
                 }
                 ctx.Pending.Clear();
@@ -509,7 +565,7 @@ internal static class RawHidTouch
 
                 // ===== 延迟模式续报（接触数 = 0，但报文里带着按下的触点）=====
                 // 这类报文既不是头帧也不是抬手，只能并进挂着的那一组。
-                if (ctx.PendingNeed > 0)
+                if (OverflowMergeEnabled && ctx.PendingNeed > 0)
                 {
                     bool added = false;
                     foreach (RawContact c in contacts)
@@ -521,7 +577,7 @@ internal static class RawHidTouch
                     if (ctx.Pending.Count >= ctx.PendingNeed)
                     {
                         Trace?.Invoke($"delayFlush got={ctx.Pending.Count} need={ctx.PendingNeed}");
-                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime));
+                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime, ctx.Tag));
                         ctx.HadPress = true;
                         ctx.Pending.Clear();
                         ctx.PendingNeed = 0;
@@ -537,7 +593,7 @@ internal static class RawHidTouch
                     if (ctx.Pending.Count > 0)
                     {
                         Trace?.Invoke($"delayGiveUp got={ctx.Pending.Count} need={ctx.PendingNeed}");
-                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime));
+                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime, ctx.Tag));
                         ctx.HadPress = true;
                     }
                     ctx.Pending.Clear();
@@ -547,7 +603,7 @@ internal static class RawHidTouch
 
                 // ===== 延迟模式头帧：接触数超过**槽位数** =====
                 // 只有"手指比槽位多"才会这样（正常情况下悬停的手指也算进接触数，但不会超过槽位数）。
-                if (total > ctx.Links.Length && contacts.Count > 0)
+                if (OverflowMergeEnabled && total > ctx.Links.Length && contacts.Count > 0)
                 {
                     Trace?.Invoke($"delayHead total={total} slots={ctx.Links.Length} links={contacts.Count}");
                     ctx.Pending.Clear();
@@ -558,7 +614,7 @@ internal static class RawHidTouch
 
                     if (ctx.Pending.Count >= ctx.PendingNeed)
                     {
-                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime));
+                        frames.Add(new RawFrame(i, reports.Count, false, ctx.Pending.ToArray(), scanTime, ctx.Tag));
                         ctx.HadPress = true;
                         ctx.Pending.Clear();
                         ctx.PendingNeed = 0;
@@ -594,7 +650,7 @@ internal static class RawHidTouch
 
                 // 真的有按下的触点
                 Trace?.Invoke($"frame i={i}/{reports.Count} links={contacts.Count} total={total}");
-                frames.Add(new RawFrame(i, reports.Count, false, contacts, scanTime));
+                frames.Add(new RawFrame(i, reports.Count, false, contacts, scanTime, ctx.Tag));
                 ctx.HadPress = true;
             }
 
@@ -659,26 +715,33 @@ internal static class RawHidTouch
     private static void EmitLift(DeviceCtx ctx, byte[] report, int subIndex, int subCount,
         List<RawFrame> frames, uint? scanTime)
     {
-        IReadOnlyList<RawContact> lift = BuildLiftContacts(ctx, report);
-        frames.Add(new RawFrame(subIndex, subCount, true, lift, scanTime));
+        IReadOnlyList<RawContact> lift = BuildLiftContacts(ctx);
+        frames.Add(new RawFrame(subIndex, subCount, true, lift, scanTime, ctx.Tag));
         ctx.HadPress = false;
         // 补位用过的槽位取值立刻作废：留着会把上一次手势的残留坐标带到下一次抬手，
         // 那会让另一根手指的轨道被拖到一个早已不存在的位置（画出一条凭空连线）。
         ctx.LastValues.Clear();
         if (lift.Count > 0)
-            Log.Write($"[抬手补位] 子报文{subIndex + 1}/{subCount} 补位={lift.Count} 槽");
+            Log.Write($"[抬手补位] 设备={ctx.Tag} 子报文{subIndex + 1}/{subCount} 补位={lift.Count} 槽");
     }
 
     /// <summary>
     /// 抬手过渡帧的"残留幽灵槽"补位：设备已认定抬起，但报告里还留着上一次的 W/H，
-    /// 所以只取「上一帧真的读到过」的槽位（<see cref="DeviceCtx.LastValues"/>）：
-    /// 尺寸沿用上一帧、坐标用本帧（非 0 才采用），让画布能画出最后一个抬起的点。
-    /// 这些触点 Down=false（属于"抬起"，供多触点跟踪做末点 Move + Up）。
+    /// 所以只取「上一帧真的读到过」的槽位（<see cref="DeviceCtx.LastValues"/>）。
+    /// <para>
+    /// ⚠ 坐标和身份都<b>只用 LastValues</b>，绝不再读本帧报文里的槽位值：
+    /// 抬手帧里槽位留下的 X/Y 可能是另一根手指的残留（HidDump 里 TS=0 的槽位依然带着
+    /// 上一次的 X/Y），拿它补位会把一根手指的轨道拖到另一根手指的位置上，
+    /// 表现就是两根手指之间被画出一条线。
+    /// </para>
+    /// <para>
+    /// CID 一并带上（这台屏声明并可上报 CID）：上层就能按 CID 精确认人，
+    /// 不必再把 Up 交给"最近邻"去猜。
+    /// </para>
     /// </summary>
-    private static List<RawContact> BuildLiftContacts(DeviceCtx ctx, byte[] report)
+    private static List<RawContact> BuildLiftContacts(DeviceCtx ctx)
     {
         var list = new List<RawContact>();
-        uint len = (uint)report.Length;
 
         foreach (ushort link in ctx.Links)
         {
@@ -687,22 +750,9 @@ internal static class RawHidTouch
             if ((ctx.HasWidth && last.WLogical <= 0) || (ctx.HasHeight && last.HLogical <= 0))
                 continue;
 
-            Cap? xc = ctx.Xs.FirstOrDefault(c => c.Link == link);
-            Cap? yc = ctx.Ys.FirstOrDefault(c => c.Link == link);
-            uint xv = 0, yv = 0;
-            bool hasX = xc is not null && Get(0x01, link, 0x30, out xv);
-            bool hasY = yc is not null && Get(0x01, link, 0x31, out yv);
-
-            // 抬手补位只按位置匹配：槽位在 6 通道屏上会被交替复用，LastValues 里那个 CID
-            // 可能属于"刚借用过这个槽位的另一根手指"，按它匹配会把 Up 挂到错的轨道上。
-            list.Add(new RawContact(link, HasCid: false, last.ContactId, Down: false,
-                hasX && xv > 0 ? (int)xv : last.XLogical,
-                hasY && yv > 0 ? (int)yv : last.YLogical,
+            list.Add(new RawContact(link, last.HasCid, last.ContactId, Down: false,
+                last.XLogical, last.YLogical,
                 last.XLogMax, last.YLogMax, last.WLogical, last.HLogical, last.Pressure01));
-
-            bool Get(ushort page, ushort lc, ushort usage, out uint value)
-                => HidP_GetUsageValue(HidP_Input, page, lc, usage, out value, ctx.Preparsed, report, len)
-                   == HIDP_STATUS_SUCCESS;
         }
         return list;
     }

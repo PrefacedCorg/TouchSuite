@@ -31,8 +31,18 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// <summary>更新区最小边长：实测 1×1 这种退化矩形会被 DComp 直接判 E_INVALIDARG，所以先撑大再交上去。</summary>
     private const int MinUpdateSide = 32;
 
-    /// <summary>两次呈现的最小间隔（≈144Hz）。见 RenderLoop 里的呈现节流。</summary>
-    private static readonly long PresentIntervalTicks = Stopwatch.Frequency * 7 / 1000;
+    /// <summary>
+    /// 两次呈现的最小间隔，由设置里的「帧率限制」决定（60/90/120/240）。
+    /// 每轮循环现取，改设置立即生效；真正的上限还受合成器 vblank 约束。
+    /// </summary>
+    private static long PresentIntervalTicks
+    {
+        get
+        {
+            int fps = InkSettings.MaxFps;
+            return fps <= 0 ? 0 : Stopwatch.Frequency / fps;
+        }
+    }
 
     /// <summary>
     /// 实时笔锋（照抄 Inkeys 3 的 <c>ApplyLiveTipTaper</c>，Draw3.StrokeGeometry.cpp）。
@@ -58,6 +68,15 @@ internal sealed class DCompInkLayer : InkLayerBase
         Environment.GetEnvironmentVariable("TSSUITE_PREDICT_DEBUG") == "1";
 
     private long _lastPresentStamp;
+
+    // ---- 调试浮层用的帧统计（渲染线程写，UI 线程读；x64 上 long 读写本身就是原子的） ----
+    private long _busyTicks;      // 累计呈现耗时
+    private long _lastCostTicks;  // 最近一帧呈现耗时
+
+    // ---- DWM 合成同步（深度 1）：最近一次 Commit 的时刻与"还有帧在途"标记 ----
+    private long _lastCommitStamp;
+    private bool _commitPending;
+    private int _syncLog;
 
     private const int D2D1_ANTIALIAS_MODE_ALIASED = 1;
 
@@ -101,9 +120,18 @@ internal sealed class DCompInkLayer : InkLayerBase
     private int _d3dVtxCapacity;
     private int _d3dPipelineState;    // 0=未尝试 1=就绪 -1=失败（失败后本会话不再尝试，退回 D2D）
 
-    /// <summary>几何预览专用图层：独立的 Visual + Surface，盖在墨迹层上面。</summary>
+    /// <summary>
+    /// 几何预览专用图层：独立的 Visual + Surface，盖在墨迹层上面。
+    /// 按需挂载：只有在拖图形时这个 4K 表面才参与 DWM 合成，平时把它从 visual 树上摘掉，
+    /// 省掉一整层全屏 alpha 合成的带宽（4K 下每帧约 33MB 的读）。
+    /// </summary>
     private IntPtr _previewVisual;
     private IntPtr _previewSurface;
+    private bool _previewMounted;
+    /// <summary>最后一次预览已经收起，等本帧把表面清空后再摘掉 visual。</summary>
+    private bool _previewUnmountPending;
+    /// <summary>这块表面还没做过第一次 BeginDraw —— 那一帧必须覆盖整面，之后可以只画脏区。</summary>
+    private bool _previewFirstFrame = true;
 
     private IntPtr _strokeStyle;   // 圆头圆角画笔样式（全局一份，设备无关）
 
@@ -139,6 +167,16 @@ internal sealed class DCompInkLayer : InkLayerBase
     private readonly long[] _latency = new long[256];
     private int _latencyCount, _latencyIndex;
     private long _lastSampleTicks;
+
+    // ---- 最近一次 [延迟] 统计的结果，缓存下来给调试浮层读（ticks） ----
+    private long _latP50Ticks, _latP95Ticks, _latMaxTicks;
+
+    // ---- 呈现分段耗时（只记最近一次 Present，用来定位阻塞在哪个调用） ----
+    private long _segBegin, _segDraw, _segEnd, _segCommit;
+
+    /// <summary>每一次 Present 的总耗时（Stopwatch ticks），用于 P50/P95 汇总。</summary>
+    private readonly long[] _presentCosts = new long[256];
+    private int _presentCount, _presentIndex;
 
     // ---- 湿墨的预测尾巴（只在渲染线程访问）----
     private bool _predictActive;
@@ -228,6 +266,18 @@ internal sealed class DCompInkLayer : InkLayerBase
                 if (_shutdown)
                     break;
 
+                // DWM 合成同步（深度 1 背压）：先等上一帧真正被合成完，再画下一帧。
+                // 等待期间新输入都堆在队列里，醒来后下面这次 drain 会把它们合并成最新的一帧，
+                // 所以不会比"卡在 BeginDraw 里等 surface 释放"更延迟。
+                if (InkSettings.DwmSync && !_ulwMode)
+                {
+                    WaitLastCommitComposed();
+                    while (Queue.TryTake(out InkCommand? fresh))
+                        Process(fresh);
+                    if (_shutdown)
+                        break;
+                }
+
                 // 呈现节流：显示刷新只有 60~144Hz，同一帧里多提交几次不会更早被看到，
                 // 只会让渲染线程被"每个输入样本一次 BeginDraw/EndDraw/Commit"拖满，
                 // 反过来把墨迹越拖越靠后。等够一帧的同时把新到的样本一并吃掉，再只呈现最新状态。
@@ -267,11 +317,66 @@ internal sealed class DCompInkLayer : InkLayerBase
         }
     }
 
-    private bool CreateResources()
+    /// <summary>
+    /// 等上一帧 Commit 真正被 DWM 合成完（<c>IDCompositionDevice::WaitForCommitCompletion</c>）。
+    /// <para>这是 DComp 版的"交换链深度 1"，参考 Inkeys 的思路：它的 240 帧只是 QPC 预算，
+    /// 真正的垂直同步来自"Present 等上一帧被合成器取走"，而不是 <c>SyncInterval=1</c>。
+    /// DComp 没有交换链，等 Commit 完成就是等价的背压：最多一帧在途，
+    /// 下一次 BeginDraw 不会撞上 DWM 正在读 surface 而阻塞几十毫秒。</para>
+    /// <para>只在"刚提交过、还在连续出帧"时等；停笔超过 ~30ms 就不等，
+    /// 免得落笔第一帧被多拖一个合成周期，也避免窗口不合成时把渲染线程挂住。</para>
+    /// </summary>
+    private void WaitLastCommitComposed()
     {
-        int hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero,
+        if (!_commitPending || _device is null)
+            return;
+
+        long now = Stopwatch.GetTimestamp();
+        if (_lastCommitStamp == 0 || now - _lastCommitStamp > Stopwatch.Frequency * 30 / 1000)
+        {
+            _commitPending = false;
+            return;
+        }
+
+        _commitPending = false;
+        long start = Stopwatch.GetTimestamp();
+        int hr = _device.WaitForCommitCompletion();
+        long cost = Stopwatch.GetTimestamp() - start;
+        if (hr < 0 && _syncLog < 20)
+        {
+            _syncLog++;
+            Log.Hr("IDCompositionDevice::WaitForCommitCompletion", hr);
+        }
+        else if (cost > Stopwatch.Frequency / 50 && _syncLog < 20)
+        {
+            _syncLog++;
+            Log.Write($"[同步] 等上一帧合成 {Ms(cost):0.0}ms");
+        }
+    }
+
+    /// <summary>
+    /// 建 D3D11 设备。特性级别数组里带 FL11_1 时，<b>没有 D3D11.1 runtime</b> 的机器（Win7/2008R2
+    /// 未装 Platform Update）会让整个调用返回 E_INVALIDARG —— 不是跳过这一项继续降级。
+    /// 命中这个错误就去掉 11_1 再试一次，避免被误判成"显卡不支持"而直接放弃 D3D 路径。
+    /// </summary>
+    private static int CreateD3DDevice(int driverType, out IntPtr device, out int level, out IntPtr context)
+    {
+        int hr = D3D11CreateDevice(IntPtr.Zero, driverType, IntPtr.Zero,
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevels, (uint)FeatureLevels.Length,
-            D3D11_SDK_VERSION, out IntPtr d3d, out int level, out IntPtr context);
+            D3D11_SDK_VERSION, out device, out level, out context);
+        if (hr == Gfx.E_INVALIDARG)
+        {
+            Log.Write("FL11_1 被拒（本机无 D3D11.1 runtime）→ 去掉 11_1 重试");
+            hr = D3D11CreateDevice(IntPtr.Zero, driverType, IntPtr.Zero,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevelsNo11_1,
+                (uint)FeatureLevelsNo11_1.Length, D3D11_SDK_VERSION,
+                out device, out level, out context);
+        }
+        return hr;
+    }
+
+    private bool CreateResources()
+    {        int hr = CreateD3DDevice(D3D_DRIVER_TYPE_HARDWARE, out IntPtr d3d, out int level, out IntPtr context);
         Log.Hr($"D3D11CreateDevice(硬件, FL=0x{level:X})", hr);
         _hardwareGpu = hr >= 0;
 
@@ -279,9 +384,7 @@ internal sealed class DCompInkLayer : InkLayerBase
         if (hr < 0)
         {
             Log.Write("硬件 D3D11 设备失败 → 改试 WARP");
-            hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, FeatureLevels, (uint)FeatureLevels.Length,
-                D3D11_SDK_VERSION, out d3d, out level, out context);
+            hr = CreateD3DDevice(D3D_DRIVER_TYPE_WARP, out d3d, out level, out context);
             Log.Hr($"D3D11CreateDevice(WARP, FL=0x{level:X})", hr);
         }
         if (hr < 0)
@@ -291,6 +394,7 @@ internal sealed class DCompInkLayer : InkLayerBase
         }
         _d3dDevice = d3d;
         _d3dContext = context;
+        Log.Write("适配器=" + DescribeAdapter(d3d));
 
         if (_ulwMode)
         {
@@ -356,8 +460,8 @@ internal sealed class DCompInkLayer : InkLayerBase
             return false;
         }
 
-        if (!CreatePreviewLayer())
-            return false;
+        // 预览层不在这里建：4K 表面一直挂在 visual 树上会让 DWM 每帧多合成一层全屏 alpha。
+        // 等真正出现几何预览时再按需挂载（见 EnsurePreviewLayer）。
 
         hr = _device.Commit();
         Log.Hr("IDCompositionDevice::Commit", hr);
@@ -451,6 +555,41 @@ internal sealed class DCompInkLayer : InkLayerBase
     }
 
     /// <summary>
+    /// 记一行适配器信息。4K 全屏 DComp 表面每帧要过 DWM 合成，如果这里是软件/虚拟适配器
+    /// （Basic Render Driver / 虚拟机 SVGA / DisplayLink），呈现耗时就会被合成拖到几十毫秒，
+    /// 这时"每帧耗时高"不是绘制代码的问题。只打一次，方便对日志。
+    /// </summary>
+    private static string DescribeAdapter(IntPtr d3d)
+    {
+        Guid iid = IID_IDXGIDevice;
+        var queryInterface = Vtbl.Slot<Vtbl.QueryInterface>(d3d, 0);
+        if (queryInterface(d3d, ref iid, out IntPtr dxgi) < 0 || dxgi == IntPtr.Zero)
+            return "未知（拿不到 IDXGIDevice）";
+
+        IntPtr adapter = IntPtr.Zero;
+        IntPtr desc = Marshal.AllocHGlobal(304);      // DXGI_ADAPTER_DESC 在 x64 下 304 字节
+        try
+        {
+            if (Vtbl.Slot<Vtbl.DOutPtr>(dxgi, 7)(dxgi, out adapter) < 0 || adapter == IntPtr.Zero)
+                return "未知（拿不到 IDXGIAdapter）";
+            if (Vtbl.Slot<Vtbl.AdapterGetDesc>(adapter, 8)(adapter, desc) < 0)
+                return "未知（GetDesc 失败）";
+
+            string name = (Marshal.PtrToStringUni(desc, 128) ?? "").TrimEnd('\0');
+            uint vendor = (uint)Marshal.ReadInt32(desc, 256);
+            uint deviceId = (uint)Marshal.ReadInt32(desc, 260);
+            long vram = Marshal.ReadInt64(desc, 272);
+            return $"{name} vendor=0x{vendor:X4} device=0x{deviceId:X4} 专用显存={vram / (1024 * 1024)}MB";
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(desc);
+            Vtbl.Release(adapter);
+            Vtbl.Release(dxgi);
+        }
+    }
+
+    /// <summary>
     /// 依次用候选 IID 试一次 BeginDraw，命中即定下绘制目标类型。
     /// 两条都失败就返回 false，让上层回退 WPF 层（说明这台机器拿不到 GPU 绘制上下文）。
     /// </summary>
@@ -507,41 +646,73 @@ internal sealed class DCompInkLayer : InkLayerBase
     /// <summary>
     /// 几何预览专用图层：自己的 Visual + Surface，作为墨迹 visual 的子节点盖在上面。
     /// 拖动图形时只重画这一层，底下的墨迹表面保持不动。
+    ///
+    /// <para><b>按需挂载</b>：4K 表面即使全透明，只要挂在 visual 树上，DWM 每帧都要把它采样一遍，
+    /// 白白吃掉一条全屏 alpha 合成的带宽。所以没有几何预览时用 <see cref="UnmountPreviewLayer"/>
+    /// 把它摘掉，真正拖图形时再挂回来；表面本身保留复用，不重建。</para>
     /// </summary>
-    private bool CreatePreviewLayer()
+    private bool EnsurePreviewLayer()
     {
-        int hr = _device!.CreateVisual(out _previewVisual);
-        Log.Hr($"CreatePreviewVisual ptr=0x{_previewVisual.ToInt64():X}", hr);
-        if (hr < 0 || _previewVisual == IntPtr.Zero)
+        if (_ulwMode)
+            return true;            // ULW 路径把预览画在同一张纹理里，没有独立图层
+        if (_previewMounted)
+            return true;
+
+        if (_previewVisual == IntPtr.Zero)
         {
-            _error = $"预览 CreateVisual 失败 (0x{hr:X8})";
-            return false;
+            int hr = _device!.CreateVisual(out _previewVisual);
+            Log.Hr($"CreatePreviewVisual ptr=0x{_previewVisual.ToInt64():X}", hr);
+            if (hr < 0 || _previewVisual == IntPtr.Zero)
+            {
+                _error = $"预览 CreateVisual 失败 (0x{hr:X8})";
+                return false;
+            }
         }
 
-        if (!CreatePreviewSurface())
+        if (_previewSurface == IntPtr.Zero && !CreatePreviewSurface())
             return false;
 
         var setContent = Vtbl.Slot<Vtbl.D1>(_previewVisual, Gfx.SlotVisualSetContent);
-        hr = setContent(_previewVisual, _previewSurface);
-        Log.Hr("PreviewVisual::SetContent(surface)", hr);
-        if (hr < 0)
+        int hr2 = setContent(_previewVisual, _previewSurface);
+        if (hr2 < 0)
         {
-            _error = $"预览 SetContent 失败 (0x{hr:X8})";
+            _error = $"预览 SetContent 失败 (0x{hr2:X8})";
             return false;
         }
 
         var addVisual = Vtbl.Slot<Vtbl.VisualAddVisual>(_visual, Gfx.SlotVisualAddVisual);
-        hr = addVisual(_visual, _previewVisual, 1, IntPtr.Zero);   // insertAbove=TRUE
-        Log.Hr("Visual::AddVisual(preview)", hr);
-        if (hr < 0)
+        hr2 = addVisual(_visual, _previewVisual, 1, IntPtr.Zero);   // insertAbove=TRUE
+        Log.Hr("Visual::AddVisual(preview)", hr2);
+        if (hr2 < 0)
         {
-            _error = $"AddVisual(预览) 失败 (0x{hr:X8})";
+            _error = $"AddVisual(预览) 失败 (0x{hr2:X8})";
             return false;
         }
 
+        _previewMounted = true;
+        _previewUnmountPending = false;
         // 非虚拟表面的**第一次** BeginDraw 必须覆盖整个表面，否则 E_INVALIDARG。
-        _previewDirty = new RectI(0, 0, _width, _height);
+        if (_previewFirstFrame)
+            _previewDirty = new RectI(0, 0, _width, _height);
         return true;
+    }
+
+    /// <summary>把预览 visual 从树上摘掉（表面内容先由 Present 清空，避免下次挂载残留旧图形）。</summary>
+    private void UnmountPreviewLayer()
+    {
+        _previewUnmountPending = false;
+        if (!_previewMounted || _previewVisual == IntPtr.Zero)
+            return;
+
+        var removeVisual = Vtbl.Slot<Vtbl.D1>(_visual, Gfx.SlotVisualRemoveVisual);
+        int hr = removeVisual(_visual, _previewVisual);
+        if (hr < 0)
+        {
+            Log.Hr("Visual::RemoveVisual(preview)", hr);
+            return;
+        }
+        _previewMounted = false;
+        Log.Write("预览层已摘除（不再参与合成）");
     }
 
     private bool CreatePreviewSurface()
@@ -556,6 +727,7 @@ internal sealed class DCompInkLayer : InkLayerBase
         }
         Vtbl.Release(_previewSurface);
         _previewSurface = surface;
+        _previewFirstFrame = true;
         return true;
     }
 
@@ -854,6 +1026,8 @@ internal sealed class DCompInkLayer : InkLayerBase
         }
 
         long cost = Stopwatch.GetTimestamp() - presentStart;
+        _lastCostTicks = cost;
+        _busyTicks += cost;
         if (cost > Stopwatch.Frequency / 100 && _slowPresentLog < 20)
         {
             _slowPresentLog++;
@@ -1514,6 +1688,8 @@ internal sealed class DCompInkLayer : InkLayerBase
                     RemovePreview(sp.PointerId);
                     if (sp.Points.Length < 2)
                         break;
+                    if (!EnsurePreviewLayer())
+                        break;
                     var preview = new InkStroke
                     {
                         Id = sp.PointerId,
@@ -1533,6 +1709,7 @@ internal sealed class DCompInkLayer : InkLayerBase
                     foreach (InkStroke st in _previews.Values)
                         MarkPreviewDirty(st.Bounds);
                     _previews.Clear();
+                    SchedulePreviewUnmount();
                     break;
                 }
             case CmdTransform tr:
@@ -1637,7 +1814,8 @@ internal sealed class DCompInkLayer : InkLayerBase
                     {
                         var setContent = Vtbl.Slot<Vtbl.D1>(_visual, Gfx.SlotVisualSetContent);
                         setContent(_visual, _surface);
-                        if (CreatePreviewSurface())
+                        // 预览层是按需建的：没用过就还是空指针，别去碰它。
+                        if (_previewVisual != IntPtr.Zero && CreatePreviewSurface())
                         {
                             var setPreviewContent = Vtbl.Slot<Vtbl.D1>(_previewVisual, Gfx.SlotVisualSetContent);
                             setPreviewContent(_previewVisual, _previewSurface);
@@ -1693,6 +1871,17 @@ internal sealed class DCompInkLayer : InkLayerBase
     {
         if (_previews.Remove(pointerId, out InkStroke? old))
             MarkPreviewDirty(old.Bounds);
+        SchedulePreviewUnmount();
+    }
+
+    /// <summary>
+    /// 预览都收起了就把 visual 摘掉；真正摘除推迟到 Present 里 —— 本帧还得先把表面上的
+    /// 旧图形清成透明，否则下次挂载时旧形状会闪一下。
+    /// </summary>
+    private void SchedulePreviewUnmount()
+    {
+        if (_previews.Count == 0 && _previewMounted)
+            _previewUnmountPending = true;
     }
 
     /// <summary>新的编辑操作会清空重做栈（标准 undo/redo 语义）。</summary>
@@ -1883,6 +2072,7 @@ internal sealed class DCompInkLayer : InkLayerBase
             return;
 
         long presentStart = Stopwatch.GetTimestamp();
+        _segBegin = _segDraw = _segEnd = _segCommit = 0;
 
         // 先判断有没有脏，再 Clamp —— RectI.Empty 被 Clamp 会变成右下角 1×1，
         // 那样会被当成"有脏区"，BeginDraw 拿到一个贴着边界的假矩形直接 E_INVALIDARG。
@@ -1897,27 +2087,74 @@ internal sealed class DCompInkLayer : InkLayerBase
         // 拖图形只重画预览层，底下的墨迹一个像素都不动 —— 大图形覆盖整屏时也不会卡。
         if (baseDirty && !PresentSurface(_surface, dirty, previewsOnTop: false))
             _dirty = RectI.Union(_dirty, dirty);
-        if (previewDirtyExists
-            && !PresentSurface(_previewSurface, previewDirty, previewsOnTop: true))
-            _previewDirty = RectI.Union(_previewDirty, previewDirty);
+        if (previewDirtyExists)
+        {
+            if (PresentSurface(_previewSurface, previewDirty, previewsOnTop: true))
+            {
+                _previewFirstFrame = false;
+                // 表面已清干净 → 可以把预览 visual 摘掉（和下面这次 Commit 一起生效，不多提交一次）。
+                if (_previewUnmountPending && _previews.Count == 0)
+                    UnmountPreviewLayer();
+            }
+            else
+            {
+                _previewDirty = RectI.Union(_previewDirty, previewDirty);
+            }
+        }
 
+        long commitStart = Stopwatch.GetTimestamp();
         int hr = _device.Commit();
+        _segCommit = Stopwatch.GetTimestamp() - commitStart;
         if (hr < 0)
+        {
             Log.Hr("Commit", hr);
+        }
+        else
+        {
+            _commitPending = true;
+            _lastCommitStamp = Stopwatch.GetTimestamp();
+        }
 
         long cost = Stopwatch.GetTimestamp() - presentStart;
-        if (cost > Stopwatch.Frequency / 100 && _slowPresentLog < 20)
+        _lastCostTicks = cost;
+        _busyTicks += cost;
+        _presentCosts[_presentIndex] = cost;
+        _presentIndex = (_presentIndex + 1) % _presentCosts.Length;
+        if (_presentCount < _presentCosts.Length)
+            _presentCount++;
+
+        if (cost > Stopwatch.Frequency / 100 && _slowPresentLog < 60)
         {
             _slowPresentLog++;
             Log.Write($"[呈现] {cost * 1000.0 / Stopwatch.Frequency:0.0}ms "
+                    + $"分段=Begin {Ms(_segBegin):0.0}/Draw {Ms(_segDraw):0.0}/End {Ms(_segEnd):0.0}/Commit {Ms(_segCommit):0.0} "
                     + $"墨迹区={(baseDirty ? dirty.R - dirty.L : 0)}x{(baseDirty ? dirty.B - dirty.T : 0)} "
                     + $"预览区={previewDirty.R - previewDirty.L}x{previewDirty.B - previewDirty.T} "
                     + $"笔画={_strokes.Count} 已绘={_drawnBase} 预览={_previews.Count} 原因={_dirtyWhy}");
         }
 
         _frames++;
-        if (_frames % 600 == 0)
+        if (_frames % 120 == 0)
             ReportLatency();
+    }
+
+    /// <summary>Stopwatch ticks → 毫秒。</summary>
+    private static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+    /// <summary>累计上屏帧数、累计呈现耗时与最近一帧耗时（Stopwatch ticks），供调试浮层算 FPS/帧时间。</summary>
+    public override void GetFrameStats(out long frames, out long busyTicks, out long lastTicks)
+    {
+        frames = _frames;
+        busyTicks = _busyTicks;
+        lastTicks = _lastCostTicks;
+    }
+
+    /// <summary>最近一次统计窗口内"采样 → 墨水提交"的 P50/P95/最大值（Stopwatch ticks）。</summary>
+    public override void GetLatencyStats(out long p50Ticks, out long p95Ticks, out long maxTicks)
+    {
+        p50Ticks = _latP50Ticks;
+        p95Ticks = _latP95Ticks;
+        maxTicks = _latMaxTicks;
     }
 
     /// <summary>在指定表面上重画一个更新区；失败返回 false，由调用方把区域重新标脏。</summary>
@@ -1932,7 +2169,10 @@ internal sealed class DCompInkLayer : InkLayerBase
 
             var beginDraw = Vtbl.Slot<Vtbl.DWithGuidRef>(surface, Gfx.SlotSurfaceBeginDraw);
             Guid iid = _beginIid;
+            long t0 = Stopwatch.GetTimestamp();
             int hr = beginDraw(surface, rectMem, ref iid, out IntPtr renderTarget, out POINT offset);
+            long t1 = Stopwatch.GetTimestamp();
+            _segBegin += t1 - t0;
             if (hr < 0 || renderTarget == IntPtr.Zero)
             {
                 Log.Write($"BeginDraw({(previewsOnTop ? "预览" : "墨迹")} 更新区 {update.L},{update.T},{update.R},{update.B}) "
@@ -1959,9 +2199,12 @@ internal sealed class DCompInkLayer : InkLayerBase
             {
                 Marshal.Release(renderTarget);   // 更新对象必须在 EndDraw 之前释放
             }
+            long t2 = Stopwatch.GetTimestamp();
+            _segDraw += t2 - t1;
 
             var endDraw = Vtbl.Slot<Vtbl.D0>(surface, Gfx.SlotSurfaceEndDraw);
             hr = endDraw(surface);
+            _segEnd += Stopwatch.GetTimestamp() - t2;
             if (hr < 0)
                 Log.Hr("Surface::EndDraw", hr);
             return true;
@@ -1995,21 +2238,37 @@ internal sealed class DCompInkLayer : InkLayerBase
     }
 
     /// <summary>
-    /// 每 600 帧报一次"采样 → 墨水提交"的分布。这是<b>能优化的那一段</b>：
+    /// 每 120 帧报一次"采样 → 墨水提交"与"单次 Present 总耗时"的分布。前者是<b>能优化的那一段</b>：
     /// 后面还有 DWM 合成相位（平均约半帧），那部分要靠交换链/合成器时钟对齐去压。
     /// </summary>
     private void ReportLatency()
     {
-        if (_latencyCount < 64)
-            return;
-        long[] a = new long[_latencyCount];
-        Array.Copy(_latency, a, _latencyCount);
-        Array.Sort(a);
-        double Ms(long t) => t * 1000.0 / Stopwatch.Frequency;
-        Log.Write($"[延迟] 采样→墨水提交 样本={a.Length} P50={Ms(a[a.Length / 2]):0.0}ms "
-                + $"P95={Ms(a[Math.Min(a.Length - 1, (int)(a.Length * 0.95))]):0.0}ms 最大={Ms(a[^1]):0.0}ms");
-        _latencyCount = 0;
-        _latencyIndex = 0;
+        if (_latencyCount >= 64)
+        {
+            long[] a = new long[_latencyCount];
+            Array.Copy(_latency, a, _latencyCount);
+            Array.Sort(a);
+            long p50 = a[a.Length / 2];
+            long p95 = a[Math.Min(a.Length - 1, (int)(a.Length * 0.95))];
+            Log.Write($"[延迟] 采样→墨水提交 样本={a.Length} P50={Ms(p50):0.0}ms "
+                    + $"P95={Ms(p95):0.0}ms 最大={Ms(a[^1]):0.0}ms");
+            _latP50Ticks = p50;
+            _latP95Ticks = p95;
+            _latMaxTicks = a[^1];
+            _latencyCount = 0;
+            _latencyIndex = 0;
+        }
+
+        if (_presentCount >= 64)
+        {
+            long[] a = new long[_presentCount];
+            Array.Copy(_presentCosts, a, _presentCount);
+            Array.Sort(a);
+            Log.Write($"[呈现汇总] 样本={a.Length} P50={Ms(a[a.Length / 2]):0.0}ms "
+                    + $"P95={Ms(a[Math.Min(a.Length - 1, (int)(a.Length * 0.95))]):0.0}ms 最大={Ms(a[^1]):0.0}ms");
+            _presentCount = 0;
+            _presentIndex = 0;
+        }
     }
 
     /// <summary>把矩形撑到至少 minSide×minSide，优先往有空间的一侧扩，扩到边界就不越过。</summary>
@@ -2452,7 +2711,7 @@ internal sealed class DCompInkLayer : InkLayerBase
     ///
     /// <para><b>预测段一起算</b>：预测点用真实末点的原始笔宽做基准，收锋系数沿同一条弧长曲线连续
     /// 施加，所以"真实段 → 预测段"不会出现细→粗的喇叭口。预测段自带那套 taper
-    /// （<see cref="StrokeModeler.BuildPrediction"/> 里，GDI 回退后端还在用）在这里被统一覆盖。</para>
+    /// （<see cref="StrokeModeler.BuildPrediction"/> 里的）在这里被统一覆盖。</para>
     /// </summary>
     private void UpdateLiveTaper()
     {

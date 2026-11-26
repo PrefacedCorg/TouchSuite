@@ -37,6 +37,14 @@ public partial class App : Application
         InputTraceEnabled = e.Args.Any(a => string.Equals(a, "--inputtrace", StringComparison.OrdinalIgnoreCase))
             || Environment.GetEnvironmentVariable("TSINK_INPUT_TRACE") == "1";
 
+        // 这两个输入算法开关在设置页里，命令行版本只做本次运行的临时覆盖（不落盘）。
+        if (e.Args.Any(a => string.Equals(a, "--cidzero", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceBool(nameof(InkSettingsData.CidZeroAlgorithm), true);
+        if (e.Args.Any(a => string.Equals(a, "--no-cidzero", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceBool(nameof(InkSettingsData.CidZeroAlgorithm), false);
+        if (e.Args.Any(a => string.Equals(a, "--no-overflow-merge", StringComparison.OrdinalIgnoreCase)))
+            InkSettings.ForceBool(nameof(InkSettingsData.OverflowMerge), false);
+
         Log.Write($"===== TouchSuite.Ink 启动 {DateTime.Now:yyyy-MM-dd HH:mm:ss} =====");
         Log.Write($"系统: {Environment.OSVersion}  .NET {Environment.Version}  64位={Environment.Is64BitProcess}");
         Log.Write($"参数: [{string.Join(' ', e.Args)}]  selftest={SelfTest} inputprobe={InputProbe} "

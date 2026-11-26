@@ -81,6 +81,15 @@ internal sealed class ContactTracker
     public int CidStaticSilenceMs { get; set; } = 50;
 
     /// <summary>
+    /// <b>CID 恒为 0 时的那套区分算法</b>（默认关闭，可用 --cidzero 强制开启做 A/B）。
+    /// <para>开启：把 CID=0 一律降级成"设备没报身份"，这根手指完全靠位置最近邻/抬手补位等
+    /// 算法认人 —— 用于那种所有槽位 CID 恒为 0、CID 根本不能用来区分手指的屏。</para>
+    /// <para>关闭（默认，两块屏 CID 都正常时报这个）：本帧该 CID 不重复就直接用 CID 认人，
+    /// CID=0 也是有效身份（第一根手指）。</para>
+    /// </summary>
+    public bool CidZeroAlgorithm { get; set; }
+
+    /// <summary>
     /// 挂起抬手中 / 长时间静默后，新触点离原位置这么近（px）就认为还是同一根手指。
     /// <para>手指按住不动时设备可能很久才报一帧，位置几乎没变就一定是同一根 ——
     /// 不能因为"静默超时"把它当成新的一笔。而真正换了地方落笔会被当成新轨道。</para>
@@ -157,7 +166,7 @@ internal sealed class ContactTracker
 
     public string Describe() =>
         $"轨道={_byStable.Count} 新分配={_newTracks} CID复用={_cidReuses} "
-        + $"CID可靠={CidReliable}(max={_maxCid}) 半径={Radius:0}px "
+        + $"CID可靠={CidReliable}(max={_maxCid}) CID0算法={CidZeroAlgorithm} 半径={Radius:0}px "
         + $"保持={HoldFrames}帧/{TtlMs}ms 抬手确认={LiftConfirmMs}ms";
 
     /// <summary>
@@ -169,18 +178,30 @@ internal sealed class ContactTracker
         long now = Environment.TickCount64;
         outEvents.Clear();
 
+        // CID 恒为 0 的适配算法：把 CID=0 降级成“没报身份”，一律走位置最近邻。
+        // 只在入口降级一次，后面的匹配/去重/补绑都按降级后的结果走，避免各处口径不一致。
+        IReadOnlyList<TrackIn> inputs = contacts;
+        if (CidZeroAlgorithm)
+        {
+            var normalized = new List<TrackIn>(contacts.Count);
+            foreach (TrackIn c in contacts)
+                normalized.Add(c.HasCid && c.ContactId == 0 ? c with { HasCid = false } : c);
+            inputs = normalized;
+        }
+
         var live = new List<TrackIn>();
         var lift = new List<TrackIn>();
-        foreach (TrackIn c in contacts)
+        foreach (TrackIn c in inputs)
             (c.Down ? live : lift).Add(c);
 
-        Trace?.Invoke($"sync zero={countZero} in={contacts.Count} live={live.Count} lift={lift.Count}");
+        Trace?.Invoke($"sync zero={countZero} in={inputs.Count} live={live.Count} lift={lift.Count} "
+                    + $"cid0Algo={CidZeroAlgorithm}");
 
         // 同一帧里出现重复 CID → 这台设备的 CID 不是真身份（典型：所有槽位恒报 0）。
         // 只对这些 CID 退回最近邻，其余照常用 CID（CID=0 本身完全可以是唯一合法身份）。
         var dupCids = new HashSet<int>();
         var seenCids = new HashSet<int>();
-        foreach (TrackIn c in contacts)
+        foreach (TrackIn c in inputs)
         {
             if (!c.HasCid)
                 continue;
@@ -309,10 +330,23 @@ internal sealed class ContactTracker
             // 所以补位是安全的。
             if (!t.LiftSent && c.X != 0 && c.Y != 0)
             {
-                t.X = c.X;
-                t.Y = c.Y;
-                TrackSample(t, c);
-                outEvents.Add(Event(t, Kind.Move));   // 末点补位：画到真实抬手位置
+                float ldx = t.X - c.X, ldy = t.Y - c.Y;
+                float liftDist = MathF.Sqrt(ldx * ldx + ldy * ldy);
+                // 补位只允许把末点挪一点点。抬手帧里那个槽位的坐标可能是**另一根手指**的残留，
+                // 一旦一次跳几十上百像素，画出来就是两根手指之间的一条凭空连线。
+                // 超过这个距离就按轨道最后已知位置结束，宁可末点少几个像素，也不连线。
+                float liftMoveMax = MathF.Max(ResumeRadiusPx, Radius * 0.25f);
+                if (liftDist <= liftMoveMax)
+                {
+                    t.X = c.X;
+                    t.Y = c.Y;
+                    TrackSample(t, c);
+                    outEvents.Add(Event(t, Kind.Move));   // 末点补位：画到真实抬手位置
+                }
+                else
+                {
+                    Trace?.Invoke($"liftSkipMove sid={t.StableId} dist={liftDist:0.0} max={liftMoveMax:0}");
+                }
                 t.LiftSent = true;
             }
 

@@ -31,6 +31,21 @@ internal static class Gfx
         0xA000, // 10_0：Win7 上只有 FL10.0 显卡的机器也能拿到 D3D11 设备（D2D 也支持 FL10.0）
     };
 
+    /// <summary>
+    /// 不含 FL11_1 的降级数组。没有 D3D11.1 runtime 的机器（未装 Platform Update 的 Win7/2008R2）
+    /// 上，<c>pFeatureLevels</c> 里只要出现 11_1，<c>D3D11CreateDevice</c> 就<b>整体</b>返回
+    /// E_INVALIDARG，而不是跳过这一项继续降级 —— 所以必须去掉它再试一次。
+    /// </summary>
+    public static readonly int[] FeatureLevelsNo11_1 =
+    {
+        0xB000, // 11_0
+        0xA100, // 10_1
+        0xA000, // 10_0
+    };
+
+    /// <summary>E_INVALIDARG：给 <c>D3D11CreateDevice</c> 传了当前 runtime 不认识的特性级别。</summary>
+    public const int E_INVALIDARG = unchecked((int)0x80070057);
+
     [DllImport("d3d11.dll", ExactSpelling = true)]
     public static extern int D3D11CreateDevice(
         IntPtr adapter, int driverType, IntPtr software, uint flags,
@@ -438,6 +453,14 @@ internal static class Gfx
 
         public int Commit() => Vtbl.Slot<Vtbl.D0>(Ptr, 3)(Ptr);
 
+        /// <summary>
+        /// 等到本设备此前所有 <see cref="Commit"/> 都被 DWM 合成完（槽位 4）。
+        /// <para>这是 DComp 版的"交换链深度 1"：不等它，渲染线程会比合成器跑得远，
+        /// 下一次 <c>IDCompositionSurface::BeginDraw</c> 就会阻塞在"等上一帧合成释放 surface"上。
+        /// 注意它没有超时参数，合成器完全不跑（例如窗口被隐藏）时会一直阻塞。</para>
+        /// </summary>
+        public int WaitForCommitCompletion() => Vtbl.Slot<Vtbl.D0>(Ptr, 4)(Ptr);
+
         public int CreateTargetForHwnd(IntPtr hwnd, bool topmost, out IntPtr target)
             => Vtbl.Slot<Vtbl.DTargetForHwnd>(Ptr, 6)(Ptr, hwnd, topmost ? 1 : 0, out target);
 
@@ -454,11 +477,12 @@ internal static class Gfx
     //   IDCompositionVisual 按重载逐个数：SetOffsetX(anim)=3, SetOffsetX(float)=4, SetOffsetY(anim)=5,
     //     SetOffsetY(float)=6, SetTransform(matrix)=7, SetTransform(transform)=8, SetTransformParent=9,
     //     SetEffect=10, SetBitmapInterpolationMode=11, SetBorderMode=12, SetClip(rect)=13, SetClip(clip)=14,
-    //     SetContent=15, AddVisual=16 …
+    //     SetContent=15, AddVisual=16, RemoveVisual=17 …
     //   IDCompositionSurface（5 个方法，无重载）→ BeginDraw=3, EndDraw=4
     public const int SlotTargetSetRoot = 3;
     public const int SlotVisualSetContent = 15;
     public const int SlotVisualAddVisual = 16;
+    public const int SlotVisualRemoveVisual = 17;
     public const int SlotSurfaceBeginDraw = 3;
     public const int SlotSurfaceEndDraw = 4;
 

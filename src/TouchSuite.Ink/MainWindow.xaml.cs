@@ -48,6 +48,12 @@ public partial class MainWindow : Window, IMouseHost
     private IInkSurface? _inkWindow;
     private IInkLayer? _layer;
 
+    /// <summary>右上角调试浮层的帧统计：每 500ms 从墨迹层取一次增量算 FPS / 帧时间。</summary>
+    private readonly DispatcherTimer _perfTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    private long _perfFrames;
+    private long _perfBusyTicks;
+    private long _perfStamp;
+
     /// <summary>工具栏状态的唯一来源（MVVM）：模式/工具/颜色/粗细/橡皮/双指/手掌擦/几何。</summary>
     private readonly InkToolViewModel _vm;
 
@@ -190,6 +196,9 @@ public partial class MainWindow : Window, IMouseHost
 
     // 探针计数（--inputprobe 用）
     private int _probeFrames, _probeSubReports, _probeContacts;
+
+    /// <summary>当前帧的来源设备短名（日志用）：三台触摸设备同时注册时，必须能分清笔画/抬手来自哪个设备。</summary>
+    private string _curDevice = "";
     private int _rawWmInputCount;             // WM_INPUT 消息总数（不管解没解出来），用来区分"没来"与"来了解不出"
     private Stopwatch? _probeWatch;
 
@@ -203,6 +212,13 @@ public partial class MainWindow : Window, IMouseHost
 
     /// <summary>上一批 RawInput 消息到达的时刻（用来把一次批量里的多个子帧还原成时间正序）。</summary>
     private long _lastRawBatchTicks;
+
+    // ---- 输入投递延迟探针：输入线程收到 WM_INPUT → UI 线程真正开始处理 ----
+    // 这一段纯粹是"WakeMessage 排到 UI 消息队列后面"的等待，和渲染无关；画一笔就能看出它有多少。
+    private readonly long[] _uiHop = new long[256];
+    private int _uiHopCount, _uiHopIndex, _uiHopSamples;
+    // 最近一次 [输入延迟] 窗口的 P50/P95（ticks），调试浮层用
+    private long _uiHopP50Ticks, _uiHopP95Ticks;
 
     // 厂商时间戳 0x0D:0x80 → QPC 时间轴（按 ~1ms/单位映射，跳变时回退到消息到达时间）
     private bool _hasScanTime;
@@ -240,6 +256,8 @@ public partial class MainWindow : Window, IMouseHost
     public MainWindow()
     {
         InkSettings.Load();
+        RawHidTouch.OverflowMergeEnabled = InkSettings.OverflowMerge;
+        Log.Write($"[输入算法] CID0算法={InkSettings.CidZeroAlgorithm} 接触数>槽位合并={InkSettings.OverflowMerge}");
         _vm = new InkToolViewModel();
         _widthMode = InkSettings.WidthMode;
         _widthScale = InkSettings.WidthScale;
@@ -295,7 +313,7 @@ public partial class MainWindow : Window, IMouseHost
         _vh = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CYVIRTUALSCREEN));
         _layerW = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CXSCREEN));
         _layerH = Math.Max(1, Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
-        _tracker = new ContactTracker(_layerW, _layerH);
+        _tracker = new ContactTracker(_layerW, _layerH) { CidZeroAlgorithm = InkSettings.CidZeroAlgorithm };
         if (InputTrace.Enabled)
             _tracker.Trace = s => InputTrace.Write("K " + s);
         StartLiftWatch();
@@ -319,14 +337,14 @@ public partial class MainWindow : Window, IMouseHost
             Log.Write("[AOT] 未找到或无法加载 TouchSuite.Ink.Core.dll，等待用户确认后回退托管渲染");
             MessageBox.Show(
                 "未找到或无法加载 AOT 画布核心 TouchSuite.Ink.Core.dll。\n\n"
-                + "点“确定”后将以托管渲染实现继续启动（DComp 不可用时再回退到 ULW + GDI+）。\n\n"
+                + "点“确定”后将以托管渲染实现继续启动（DComp 不可用时再回退到 D2D + ULW）。\n\n"
                 + "如果这台机器应该有原生核心，请确认该 DLL 与 TouchSuite.Ink.exe 位于同一目录。",
                 "TouchSuite 画布核心缺失",
                 MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
-        // 后端选择顺序：DComp（GPU 合成）→ D2D + ULW（无 DComp 的 GPU 路径）→ GDI+（CPU 回退）。
-        // 三种后端都是独立的纯 Win32 窗口，WPF 窗口只负责工具栏。
+        // 后端选择顺序：DComp（GPU 合成）→ D2D + ULW（无 DComp 的 GPU 路径）。
+        // 两个后端都是独立的纯 Win32 窗口，WPF 窗口只负责工具栏。
         _inkWindow = CreateSurface(layered: false);
 
         IInkLayer? dcomp = null;
@@ -338,7 +356,7 @@ public partial class MainWindow : Window, IMouseHost
         }
         else if (_inkWindow.Handle != IntPtr.Zero)
         {
-            dcomp = CreateLayer(_inkWindow, gdi: false);
+            dcomp = CreateLayer(_inkWindow);
             Log.Write("准备初始化 DComp 墨迹层……");
             if (dcomp.Initialize())
             {
@@ -379,21 +397,11 @@ public partial class MainWindow : Window, IMouseHost
                 }
                 else
                 {
-                    Log.Write($"D2D+ULW 回退层初始化失败：{ulwGpu.LastError} → 再退 GDI+");
+                    // 没有第三个后端了：D2D 连 WARP 都起不来（无 WDDM 驱动的虚拟机、部分远程桌面）
+                    // 就只能没有画布 —— 这类机器本来也没有可用的 GPU 合成路径。
+                    Log.Write($"D2D+ULW 回退层初始化失败：{ulwGpu.LastError} → 无可用的墨迹后端");
+                    _backendReason = ulwGpu.LastError;
                     ulwGpu.Dispose();
-
-                    IInkLayer? gdi = CreateLayer(_inkWindow, gdi: true);
-                    Log.Write("准备初始化 GDI+ 回退层……");
-                    if (gdi.Initialize())
-                    {
-                        _layer = gdi;
-                        Log.Write($"墨迹层后端 = {gdi.BackendName}");
-                    }
-                    else
-                    {
-                        Log.Write($"GDI+ 回退层初始化失败：{gdi.LastError}");
-                        gdi.Dispose();
-                    }
                 }
             }
             else
@@ -423,6 +431,9 @@ public partial class MainWindow : Window, IMouseHost
 
         if (App.SelfTest)
             RunSelfTest();
+
+        _perfTimer.Tick += OnPerfTick;
+        _perfTimer.Start();
     }
 
     /// <summary>
@@ -433,13 +444,11 @@ public partial class MainWindow : Window, IMouseHost
         NativeCanvas.Available ? new NativeSurface(layered) : new InkSurfaceWindow(layered);
 
     /// <summary>墨迹层：原生核心可用时走 P/Invoke，否则直接在宿主里 new 托管后端。</summary>
-    private static IInkLayer CreateLayer(IInkSurface surface, bool gdi)
+    private static IInkLayer CreateLayer(IInkSurface surface)
     {
         int x = surface.X, y = surface.Y, w = surface.Width, h = surface.Height;
         if (NativeCanvas.Available)
-            return new NativeLayer(surface.Handle, x, y, w, h, gdi);
-        if (gdi)
-            return new GdiInkLayer(surface.Handle, x, y, w, h);
+            return new NativeLayer(surface.Handle, x, y, w, h);
         return new DCompInkLayer(surface.Handle, x, y, w, h);
     }
 
@@ -448,7 +457,7 @@ public partial class MainWindow : Window, IMouseHost
     {
         int x = surface.X, y = surface.Y, w = surface.Width, h = surface.Height;
         if (NativeCanvas.Available)
-            return new NativeLayer(surface.Handle, x, y, w, h, gdi: false, d2dUlw: true);
+            return new NativeLayer(surface.Handle, x, y, w, h, d2dUlw: true);
         return new DCompInkLayer(surface.Handle, x, y, w, h, ulwMode: true);
     }
 
@@ -500,6 +509,7 @@ public partial class MainWindow : Window, IMouseHost
 
     private void OnClosed(object? sender, EventArgs e)
     {
+        _perfTimer.Stop();
         InputThread.Stop();
         _layer?.Dispose();
         _inkWindow?.Dispose();
@@ -570,6 +580,9 @@ public partial class MainWindow : Window, IMouseHost
 
         try
         {
+            // 只记本批第一个触摸项：它才是"输入线程 → UI 线程"这一跳的真实等待；
+            // 同一批后面的项要等前面的处理完，记进去会把排队时间算成本跳延迟。
+            bool hopRecorded = false;
             foreach (InputItem item in _inputBatch)
             {
                 if (item.IsMouse)
@@ -581,6 +594,11 @@ public partial class MainWindow : Window, IMouseHost
                 }
                 else
                 {
+                    if (!hopRecorded)
+                    {
+                        hopRecorded = true;
+                        NoteUiHop(Stopwatch.GetTimestamp() - item.Ticks);
+                    }
                     OnHidFrames(item.Frames!, item.Ticks);
                 }
             }
@@ -589,6 +607,31 @@ public partial class MainWindow : Window, IMouseHost
         {
             _inputBatch.Clear();
         }
+    }
+
+    private void NoteUiHop(long ticks)
+    {
+        if (ticks <= 0 || ticks > Stopwatch.Frequency)
+            return;
+        _uiHop[_uiHopIndex] = ticks;
+        _uiHopIndex = (_uiHopIndex + 1) % _uiHop.Length;
+        if (_uiHopCount < _uiHop.Length)
+            _uiHopCount++;
+        _uiHopSamples++;
+        if (_uiHopCount < 64 || _uiHopSamples % 120 != 0)
+            return;
+
+        long[] a = new long[_uiHopCount];
+        Array.Copy(_uiHop, a, _uiHopCount);
+        Array.Sort(a);
+        double ToMs(long t) => t * 1000.0 / Stopwatch.Frequency;
+        Log.Write($"[输入延迟] 输入线程→UI线程 样本={a.Length} P50={ToMs(a[a.Length / 2]):0.0}ms "
+                + $"P95={ToMs(a[Math.Min(a.Length - 1, (int)(a.Length * 0.95))]):0.0}ms 最大={ToMs(a[^1]):0.0}ms");
+        // 缓存给调试浮层用；日志窗口照旧重置，浮层用的是"最近一次窗口"的结果。
+        _uiHopP50Ticks = a[a.Length / 2];
+        _uiHopP95Ticks = a[Math.Min(a.Length - 1, (int)(a.Length * 0.95))];
+        _uiHopCount = 0;
+        _uiHopIndex = 0;
     }
 
     /// <summary>屏幕坐标是否落在工具栏上。只在落笔时调用一次，不在每个移动事件上做视觉树命中。</summary>
@@ -600,12 +643,125 @@ public partial class MainWindow : Window, IMouseHost
         return InputHitTest(local) is DependencyObject hit && ToolbarBorder.IsAncestorOf(hit);
     }
 
+    private const uint GA_ROOT = 2;
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TRANSPARENT = 0x00000020;
+    private const int WS_EX_LAYERED = 0x00080000;
+    private const uint LWA_ALPHA = 0x00000002;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT32 { public int X, Y; }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT32 pt);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll")]
+    private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")]
+    private static extern bool GetLayeredWindowAttributes(IntPtr hWnd, out uint colorKey, out byte alpha, out uint flags);
+
+    private int _coverLog;
+
+    /// <summary>
+    /// 这个窗口在命中测试里是否"穿过去"：置顶全屏的悬浮层、录制/投屏叠加层、OSD 提示条常这么写。
+    /// <para>判定依据：<c>WS_EX_TRANSPARENT</c>（显式声明鼠标穿透），或者分层窗整窗 alpha=0
+    /// （命中测试按 alpha 走，等于整块点穿）。它挡不住输入，所以不能算遮挡。</para>
+    /// </summary>
+    private static bool IsClickThrough(IntPtr h)
+    {
+        int ex = GetWindowLong(h, GWL_EXSTYLE);
+        if ((ex & WS_EX_TRANSPARENT) != 0)
+            return true;
+        if ((ex & WS_EX_LAYERED) != 0
+            && GetLayeredWindowAttributes(h, out _, out byte alpha, out uint flags)
+            && (flags & LWA_ALPHA) != 0 && alpha == 0)
+            return true;
+        return false;
+    }
+
+    /// <summary>
+    /// RawInput 是 RIDEV_INPUTSINK 的全局低级输入：不管焦点、不管命中测试，任何时刻都会送到我们这。
+    /// 所以落笔时必须自己判断"这一点上是不是压着别的窗口"（设置窗、下拉弹层、任务管理器、悬浮球…），
+    /// 是就整笔作废 —— 否则会隔着别人的窗口在画布上偷偷落墨。
+    ///
+    /// <para>口径直接对齐系统给 pointer/鼠标派发消息时的命中测试：用 <see cref="WindowFromPoint"/>
+    /// 问"这一点会交给谁"。分层窗按像素 alpha、显式穿透窗按穿透处理，和真实输入完全一致 ——
+    /// 不会因为一个置顶全屏但可穿透的悬浮层就把整屏判成遮挡。</para>
+    ///
+    /// <para>命中自己（主窗 / 墨迹层）= 画布；命中别的窗口（含本进程的弹层 Popup）= 被挡。</para>
+    /// </summary>
+    private bool IsCoveredByOtherWindow(Point screenPx)
+    {
+        IntPtr hit = WindowFromPoint(new POINT32 { X = (int)screenPx.X, Y = (int)screenPx.Y });
+        if (hit == IntPtr.Zero)
+            return false;
+
+        IntPtr root = GetAncestor(hit, GA_ROOT);
+        IntPtr self = GetAncestor(_hwnd, GA_ROOT);
+        IntPtr ink = _inkWindow is null ? IntPtr.Zero : GetAncestor(_inkWindow.Handle, GA_ROOT);
+        if (root == self || root == ink)
+            return false;                           // 这一点按 pointer 的命中就是画布自己
+
+        // WindowFromPoint 对"非分层 + WS_EX_TRANSPARENT"窗口各版本口径不完全一致，这里再兜一层。
+        if (IsClickThrough(root))
+            return false;
+
+        if (_coverLog < 5)
+        {
+            _coverLog++;
+            Log.Write($"[输入] 落笔点命中上层窗口 hwnd=0x{root.ToInt64():X}，本笔作废");
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 落点是否压在本进程自己的弹层上：笔菜单（Popup）、几何菜单（ContextMenu）、打开的下拉框弹层。
+    /// <para>主判定已经是 <see cref="WindowFromPoint"/>（Popup 是独立 HWND，系统会把它当命中目标）；
+    /// 这里再按控件自身的屏幕矩形补一次，避免某些分层/透明组合下系统把命中还给我们主窗。</para>
+    /// </summary>
+    private bool IsOwnOverlayHit(Point screenPx)
+    {
+        if (PenMenu is { IsOpen: true } && ElementHit(PenMenu.Child as FrameworkElement, screenPx))
+            return true;
+        if (_shapeMenu is { IsOpen: true } && ElementHit(_shapeMenu, screenPx))
+            return true;
+        if (ComboDropDownHit(CmbEraserMode, screenPx) || ComboDropDownHit(CmbTwoFinger, screenPx)
+            || ComboDropDownHit(_openCombo, screenPx))
+            return true;
+        return false;
+    }
+
+    private static bool ComboDropDownHit(ComboBox? combo, Point screenPx)
+    {
+        if (combo is not { IsDropDownOpen: true })
+            return false;
+        Popup? popup = combo.Template?.FindName("PART_Popup", combo) as Popup;
+        return popup is not null && ElementHit(popup.Child as FrameworkElement, screenPx);
+    }
+
+    private static bool ElementHit(FrameworkElement? el, Point screenPx)
+    {
+        if (el is null || !el.IsVisible || el.ActualWidth <= 0 || el.ActualHeight <= 0)
+            return false;
+        try
+        {
+            Point tl = el.PointToScreen(new Point(0, 0));
+            return screenPx.X >= tl.X && screenPx.X < tl.X + el.ActualWidth
+                && screenPx.Y >= tl.Y && screenPx.Y < tl.Y + el.ActualHeight;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;   // 还没挂到 PresentationSource 上
+        }
+    }
+
     /// <summary>落笔在工具栏内则整笔抑制到抬笔；返回 true 表示本次事件不落笔。</summary>
     private bool Blocked(int id, Point screenPx, bool down, bool up)
     {
         if (down)
         {
-            if (IsToolbarHit(screenPx))
+            if (IsToolbarHit(screenPx) || IsOwnOverlayHit(screenPx) || IsCoveredByOtherWindow(screenPx))
                 _toolbarSuppressed.Add(id);
             else
                 _toolbarSuppressed.Remove(id);
@@ -1342,6 +1498,7 @@ public partial class MainWindow : Window, IMouseHost
         for (int f = 0; f < frames.Count; f++)
         {
             RawHidTouch.RawFrame frame = frames[f];
+            _curDevice = frame.Device;
             _probeContacts += frame.Contacts.Count;
             ins.Clear();
             foreach (RawHidTouch.RawContact c in frame.Contacts)
@@ -1354,7 +1511,7 @@ public partial class MainWindow : Window, IMouseHost
                 {
                     RawHidTouch.RawContact c = frame.Contacts[i];
                     ContactTracker.TrackIn t = ins[i];
-                    Log.Write($"[RawInput明细] 子帧{frame.SubIndex}/{frame.SubCount} 槽={c.Link} CID={c.ContactId} "
+                    Log.Write($"[RawInput明细] 设备={_curDevice} 子帧{frame.SubIndex}/{frame.SubCount} 槽={c.Link} CID={c.ContactId} "
                             + $"按下={c.Down} 原始({c.XLogical}/{c.XLogMax}, {c.YLogical}/{c.YLogMax}) "
                             + $"→ px=({t.X:0.#},{t.Y:0.#}) 尺寸={t.W:0.#}x{t.H:0.#} 压感={t.Pressure01:0.###}");
                 }
@@ -1365,7 +1522,7 @@ public partial class MainWindow : Window, IMouseHost
                 InputTrace.Frames++;
                 InputTrace.Contacts += frame.Contacts.Count;
                 InputTrace.Write($"F sub={frame.SubIndex}/{frame.SubCount} zero={(frame.CountZero ? 1 : 0)} "
-                               + $"n={frame.Contacts.Count} dev={RawHidTouch.LastDeviceName}");
+                               + $"n={frame.Contacts.Count} dev={_curDevice}");
                 for (int i = 0; i < frame.Contacts.Count && i < ins.Count; i++)
                 {
                     RawHidTouch.RawContact c = frame.Contacts[i];
@@ -1594,17 +1751,20 @@ public partial class MainWindow : Window, IMouseHost
                 _palmPointers.Add(e.StableId);
                 _lastPointOf[e.StableId] = p;
                 _layer!.Erase((float)p.X, (float)p.Y, radius);
+                ShowEraserCursor(e.StableId, p, radius, circle: true);
                 break;
             case ContactTracker.Kind.Move:
                 if (_palmPointers.Contains(e.StableId))
                 {
                     _lastPointOf[e.StableId] = p;
                     _layer!.Erase((float)p.X, (float)p.Y, radius);
+                    ShowEraserCursor(e.StableId, p, radius, circle: true);
                 }
                 break;
             case ContactTracker.Kind.Up:
                 _palmPointers.Remove(e.StableId);
                 _lastPointOf.Remove(e.StableId);
+                HideEraserCursor(e.StableId);
                 break;
         }
     }
@@ -2037,8 +2197,9 @@ public partial class MainWindow : Window, IMouseHost
                 _palmPointers.Add(pointerId);
                 _strokeOfPointer[pointerId] = 0;
                 _lastPointOf[pointerId] = screenPx;
-                _layer.Erase((float)screenPx.X, (float)screenPx.Y,
-                    Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)EraserRadius));
+                float palmRadius = Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)EraserRadius);
+                _layer.Erase((float)screenPx.X, (float)screenPx.Y, palmRadius);
+                ShowEraserCursor(pointerId, screenPx, palmRadius, circle: true);
                 return;
             }
         }
@@ -2075,7 +2236,7 @@ public partial class MainWindow : Window, IMouseHost
         // 预测按输入源分开：触摸屏与鼠标各自独立开关。
         bool predict = src == 0 ? InkSettings.PredictionMouse : InkSettings.PredictionTouch;
         _layer.Begin(strokeId, firstSample, predict);
-        Log.Write($"[落笔] 触点={pointerId} 来源={SourceName(src)} 笔画={strokeId} "
+        Log.Write($"[落笔] 触点={pointerId} 来源={SourceName(src)} 设备={_curDevice} 笔画={strokeId} "
                 + $"px=({screenPx.X:0.#},{screenPx.Y:0.#}) 压感={pressure:0.##} 宽度={_vm.StrokeWidth:0.#} "
                 + $"接触尺寸={contactWpx:0.#}x{contactHpx:0.#}px 同时在场={_strokeOfPointer.Count}");
         if (InputTrace.Enabled)
@@ -2127,8 +2288,9 @@ public partial class MainWindow : Window, IMouseHost
         if (_palmPointers.Contains(pointerId))
         {
             _lastPointOf[pointerId] = screenPx;
-            _layer.Erase((float)screenPx.X, (float)screenPx.Y,
-                Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)EraserRadius));
+            float palmRadius = Math.Max(Math.Max(contactWpx, contactHpx) * 0.55f, (float)EraserRadius);
+            _layer.Erase((float)screenPx.X, (float)screenPx.Y, palmRadius);
+            ShowEraserCursor(pointerId, screenPx, palmRadius, circle: true);
             return;
         }
         if (_gestureActive && (pointerId == _gestureA || pointerId == _gestureB))
@@ -2509,8 +2671,8 @@ public partial class MainWindow : Window, IMouseHost
             _layer.Erase((float)screenPx.X, (float)screenPx.Y, radius);
     }
 
-    /// <summary>橡皮光标：形状/尺寸跟当前模式走（线擦/圆形擦画圆，矩形擦画方框）。</summary>
-    private void ShowEraserCursor(int pointerId, Point screenPx, float radius)
+    /// <summary>橡皮光标：形状/尺寸跟当前模式走（线擦/圆形擦画圆，矩形擦画方框）。手掌擦始终是圆形。</summary>
+    private void ShowEraserCursor(int pointerId, Point screenPx, float radius, bool circle = false)
     {
         if (PresentationSource.FromVisual(this) is not HwndSource src)
             return;
@@ -2520,7 +2682,7 @@ public partial class MainWindow : Window, IMouseHost
         Point c = PointFromScreen(new Point(screenPx.X, screenPx.Y));
         double r = Math.Max(2.0, radius * scale);
 
-        if (_vm.EraserShape == EraserShape.Rect)
+        if (!circle && _vm.EraserShape == EraserShape.Rect)
         {
             EraserCursorCircle.Visibility = Visibility.Collapsed;
             EraserCursorRect.Visibility = Visibility.Visible;
@@ -3093,6 +3255,10 @@ public partial class MainWindow : Window, IMouseHost
         _widthScale = InkSettings.WidthScale;
         _pressureInfluence = InkSettings.PressureInfluence;
         _eraserAreaSize = InkSettings.EraserAreaSize;
+        // 输入算法开关：改完立即生效（影响后续报文解码与触点合成）。
+        RawHidTouch.OverflowMergeEnabled = InkSettings.OverflowMerge;
+        if (_tracker is not null)
+            _tracker.CidZeroAlgorithm = InkSettings.CidZeroAlgorithm;
         // AOT 核心有自己的一份 InkSettings 静态状态，必须显式让它重读文件。
         NativeCanvas.ReloadSettings();
         UpdateMouseMode();   // 多鼠标开关可能变了：立即在系统指针/软件光标之间切换
@@ -3179,6 +3345,50 @@ public partial class MainWindow : Window, IMouseHost
 
     private void OnExit(object sender, RoutedEventArgs e) => Close();
 
+    /// <summary>
+    /// 右下/右上浮层的帧统计。口径是"真正上屏的帧"：没有脏区时渲染线程不 Present，
+    /// 所以停笔后帧率会掉到 0 并标"空闲"，这是正常的。
+    /// </summary>
+    private void OnPerfTick(object? sender, EventArgs e)
+    {
+        if (PerfText is null)
+            return;
+
+        if (_layer is null)
+        {
+            PerfText.Text = "帧率：无墨迹层";
+            return;
+        }
+
+        _layer.GetFrameStats(out long frames, out long busy, out long last);
+        long now = Stopwatch.GetTimestamp();
+        long dtTicks = _perfStamp == 0 ? 0 : now - _perfStamp;
+        long dFrames = _perfStamp == 0 ? 0 : frames - _perfFrames;
+        long dBusy = _perfStamp == 0 ? 0 : busy - _perfBusyTicks;
+        _perfFrames = frames;
+        _perfBusyTicks = busy;
+        _perfStamp = now;
+
+        double fps = dtTicks > 0 ? dFrames * (double)Stopwatch.Frequency / dtTicks : 0;
+        string frameTime = dFrames > 0
+            ? (dBusy * 1000.0 / Stopwatch.Frequency / dFrames).ToString("0.0")
+            : "-";
+        double lastMs = last * 1000.0 / Stopwatch.Frequency;
+        string idle = dFrames > 0 ? "" : "（空闲）";
+
+        // 输入延迟：输入线程→UI 线程这一段（宿主自己记的），以及 采样→墨水提交（原生层记的）。
+        double ToMs(long t) => t * 1000.0 / Stopwatch.Frequency;
+        string hop = _uiHopP50Ticks > 0
+            ? $"{ToMs(_uiHopP50Ticks):0.0}/{ToMs(_uiHopP95Ticks):0.0}ms"
+            : "-";
+        _layer.GetLatencyStats(out long latP50, out long latP95, out _);
+        string inkLat = latP50 > 0 ? $"{ToMs(latP50):0.0}/{ToMs(latP95):0.0}ms" : "-";
+
+        PerfText.Text = $"帧率 {fps:0.0}fps{idle} · 帧时间 {frameTime}ms · 最近 {lastMs:0.0}ms"
+            + $" · 上限 {InkSettings.MaxFps}fps\n"
+            + $"输入 {hop} · 墨迹 {inkLat}（P50/P95） · 接触 {_strokeOfPointer.Count}";
+    }
+
     private void UpdateStatus()
     {
         if (StatusText is null)
@@ -3206,10 +3416,8 @@ public partial class MainWindow : Window, IMouseHost
                 InkSettings.D3DRender ? "GPU：是（纯 D3D11 渲染 + ULW 脏区提交）" : "GPU：是（D2D 渲染 + ULW 脏区提交）",
             NativeLayer { IsD2DUlw: true } =>
                 InkSettings.D3DRender ? "GPU：否（D3D11/WARP 软件光栅 + ULW）" : "GPU：否（D2D/WARP 软件光栅 + ULW）",
-            NativeLayer { IsDComp: false } => "GPU：否（GDI+ CPU 软件绘制）",
             NativeLayer { IsHardwareGpu: true } => "GPU：是（纯 GPU：硬件 D3D11 + D2D）",
             NativeLayer => "GPU：否（WARP 软件光栅）",
-            GdiInkLayer => "GPU：否（GDI+ CPU 软件绘制）",
             DCompInkLayer { IsUlwGpu: true, IsHardwareGpu: true } =>
                 InkSettings.D3DRender ? "GPU：是（纯 D3D11 渲染 + ULW 脏区提交）" : "GPU：是（D2D 渲染 + ULW 脏区提交）",
             DCompInkLayer { IsUlwGpu: true } =>

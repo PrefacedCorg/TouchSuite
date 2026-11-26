@@ -15,16 +15,34 @@
           <StackPanel Margin="16">
             <TextBlock Text="墨迹层" FontWeight="SemiBold" FontSize="14" Margin="0,0,0,8" />
             <CheckBox x:Name="ChkDComp" Content="DComp 墨迹层（GPU）" Margin="0,0,0,4" Click="OnToggle" />
-            <TextBlock Text="关闭后改用 D2D + ULW（GPU）回退层，失败再退 GDI+，重启生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
+            <TextBlock Text="关闭后改用 D2D + ULW（GPU）回退层，重启生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
             <CheckBox x:Name="ChkD3DRender" Content="实验：纯 D3D11 三角形渲染（关掉 DComp 后生效）" Margin="0,0,0,4" Click="OnToggle" />
             <TextBlock Text="只替换 D2D+ULW 回退层的绘制；DComp 后端仍是 D2D，改完立即生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
             <CheckBox x:Name="ChkMultiMouse" Content="启用多鼠标支持" Margin="0,0,0,4" Click="OnToggle" />
             <TextBlock Text="只有 1 只鼠标时仍用系统指针；≥2 只才隐藏系统指针并为每只画软件光标，改完立即生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
 
+            <TextBlock Text="帧率限制" FontWeight="SemiBold" Margin="0,0,0,4" />
+            <ComboBox x:Name="CmbMaxFps" Width="180" HorizontalAlignment="Left" Margin="0,0,0,4" SelectionChanged="OnMaxFpsChanged">
+              <ComboBoxItem Content="60 fps" />
+              <ComboBoxItem Content="90 fps" />
+              <ComboBoxItem Content="120 fps" />
+              <ComboBoxItem Content="240 fps" />
+            </ComboBox>
+            <TextBlock Text="只约束墨迹层的最小呈现间隔（默认 240）；实际帧率仍受合成器 vblank 与单帧呈现耗时限制，改完立即生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" TextWrapping="Wrap" />
+
+            <CheckBox x:Name="ChkDwmSync" Content="跟随 DWM 合成节拍（垂直同步，最多 1 帧在途）" Margin="0,0,0,4" Click="OnToggle" />
+            <TextBlock Text="每帧等上一帧真正被 DWM 合成完再画下一帧，避免 BeginDraw 撞上合成器而阻塞几十毫秒；停笔后自动不等，不给落笔加延迟。只对 DComp 后端生效，改完立即生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" TextWrapping="Wrap" />
+
+            <TextBlock Text="触摸输入算法" Margin="0,0,0,4" FontWeight="SemiBold" />
+            <CheckBox x:Name="ChkCidZero" Content="CID 恒为 0 时启用位置区分算法" Margin="0,0,0,4" Click="OnInputAlgoChanged" />
+            <TextBlock Text="仅用于所有槽位 CID 都报 0 的屏（CID 无法区分手指）：勾上后把 CID=0 当“没报身份”，改由位置最近邻/抬手补位认人。两款屏 CID 都正常时不勾，直接按 CID 认人" Foreground="#FF777777" FontSize="11" Margin="24,0,0,8" TextWrapping="Wrap" />
+            <CheckBox x:Name="ChkOverflowMerge" Content="接触数量多于槽位时合并多出来的手指" Margin="0,0,0,4" Click="OnInputAlgoChanged" />
+            <TextBlock Text="关闭后每条 HID 子报文各自成帧，不再跨报文等续报补齐（6 槽位屏 7 指时会频繁误抬手），改完立即生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" TextWrapping="Wrap" />
+
             <TextBlock Text="笔迹预测" Margin="0,0,0,4" FontWeight="SemiBold" />
             <CheckBox x:Name="ChkPredictTouch" Content="启用触摸屏预测" Margin="0,0,0,4" Click="OnPredictionChanged" />
             <CheckBox x:Name="ChkPredictMouse" Content="启用鼠标预测" Margin="0,0,0,8" Click="OnPredictionChanged" />
-            <TextBlock Text="DComp 与 D2D+ULW 墨迹层生效（GDI+ 回退层不预测）" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
+            <TextBlock Text="DComp 与 D2D+ULW 墨迹层生效" Foreground="#FF777777" FontSize="11" Margin="24,0,0,12" />
 
             <CheckBox x:Name="ChkSmoothing" Content="平滑（贝塞尔）" Margin="0,0,0,8" Click="OnToggle" />
             <CheckBox x:Name="ChkTaper" Content="笔锋（收笔渐细）" Margin="0,0,0,16" Click="OnToggle" />

@@ -177,6 +177,9 @@ internal static class Vtbl
     /// <summary>IUnknown::QueryInterface（槽位 0）。</summary>
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int QueryInterface(IntPtr self, ref Guid iid, out IntPtr ppv);
 
+    /// <summary>IDXGIAdapter::GetDesc（槽位 8）：desc 指向 DXGI_ADAPTER_DESC（x64 下 304 字节）。</summary>
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate int AdapterGetDesc(IntPtr self, IntPtr desc);
+
     /// <summary>无参、返回 void 的方法（例如 ID2D1RenderTarget::PopAxisAlignedClip）。</summary>
     [UnmanagedFunctionPointer(CallingConvention.StdCall)] public delegate void V0(IntPtr self);
 

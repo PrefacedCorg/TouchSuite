@@ -30,7 +30,7 @@
   </ItemGroup>
 
   <!--
-    画布实现（DCompInkLayer / GdiInkLayer / InkSurfaceWindow / StrokeModeler / 几何 / Interop 下的
+    画布实现（DCompInkLayer / InkSurfaceWindow / StrokeModeler / 几何 / Interop 下的
     D2D·DComp 互操作 / Input 的触点解析）只归 TouchSuite.Ink.Core 所有：Core 用它编 NativeAOT 原生库，
     宿主在这里按文件链接同一份源码编托管回退实现——有 AOT 原生核心时走 P/Invoke（快），
     没有时（本机没装 MSVC 链接器、原生核心没发布）托管实现直接跑，画布照样能画。

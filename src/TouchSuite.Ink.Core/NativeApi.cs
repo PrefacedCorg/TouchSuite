@@ -9,8 +9,8 @@ namespace TouchSuite.Ink;
 /// 画布核心的原生导出面（NativeAOT <c>-p:NativeLib=Shared</c>）。
 ///
 /// <para><b>这里只是导出壳，不是整个画布</b>。真正的画布实现由 csproj 链接进来的源文件共同编译：
-/// <see cref="InkSurfaceWindow"/>（纯 Win32 全屏窗口）、<see cref="DCompInkLayer"/>（DComp + D2D）、
-/// <see cref="GdiInkLayer"/>（ULW + GDI+ 回退）、<see cref="InkLayerBase"/> / <see cref="StrokeModeler"/>
+/// <see cref="InkSurfaceWindow"/>（纯 Win32 全屏窗口）、<see cref="DCompInkLayer"/>（DComp + D2D，
+/// 兼 D2D+ULW 的脏区读回提交）、<see cref="InkLayerBase"/> / <see cref="StrokeModeler"/>
 /// （笔迹模型与脏矩形渲染）。本文件只负责把托管对象包成 GC 句柄，再用 C ABI 暴露给 WPF 宿主。</para>
 /// </summary>
 internal static class NativeApi
@@ -70,28 +70,6 @@ internal static class NativeApi
         catch (Exception ex)
         {
             _lastError = $"DComp 层异常：{ex.GetType().Name}: {ex.Message}";
-            return IntPtr.Zero;
-        }
-    }
-
-    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_create_gdi")]
-    public static IntPtr LayerCreateGdi(IntPtr hwnd, int x, int y, int width, int height)
-    {
-        try
-        {
-            _lastError = "";
-            var layer = new GdiInkLayer(hwnd, x, y, width, height);
-            if (!layer.Initialize())
-            {
-                _lastError = layer.LastError;
-                layer.Dispose();
-                return IntPtr.Zero;
-            }
-            return Alloc(layer);
-        }
-        catch (Exception ex)
-        {
-            _lastError = $"ULW 层异常：{ex.GetType().Name}: {ex.Message}";
             return IntPtr.Zero;
         }
     }
@@ -260,6 +238,35 @@ internal static class NativeApi
         => Layer(layer).Resize(width, height);
 
     /// <summary>
+    /// 取渲染线程的帧统计：累计上屏帧数、累计呈现耗时、最近一帧耗时（都是 Stopwatch ticks）。
+    /// 供宿主调试浮层算 FPS / 帧时间；宿主与 AOT 的静态变量不共享，所以只能从这里取。
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_stats")]
+    public static unsafe void LayerStats(IntPtr layer, long* frames, long* busyTicks, long* lastTicks)
+    {
+        long f = 0, b = 0, l = 0;
+        if (layer != IntPtr.Zero)
+            Layer(layer).GetFrameStats(out f, out b, out l);
+        if (frames != null) *frames = f;
+        if (busyTicks != null) *busyTicks = b;
+        if (lastTicks != null) *lastTicks = l;
+    }
+
+    /// <summary>
+    /// 取最近一次统计窗口内"采样 → 墨水提交"的 P50/P95/最大值（Stopwatch ticks），调试浮层用。
+    /// </summary>
+    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_latency")]
+    public static unsafe void LayerLatency(IntPtr layer, long* p50, long* p95, long* max)
+    {
+        long a = 0, b = 0, c = 0;
+        if (layer != IntPtr.Zero)
+            Layer(layer).GetLatencyStats(out a, out b, out c);
+        if (p50 != null) *p50 = a;
+        if (p95 != null) *p95 = b;
+        if (max != null) *max = c;
+    }
+
+    /// <summary>
     /// 导出当前墨迹为 SVG。AOT 边界上不能传托管字符串，path 是 UTF-8 字节串（不要求结尾 0）。
     /// </summary>
     [UnmanagedCallersOnly(EntryPoint = "tsink_layer_export_svg")]
@@ -300,7 +307,6 @@ internal static class NativeApi
     /// 返回处理出的墨迹点数量（&gt;0 表示成功），负数为异常。
     /// </summary>
     [UnmanagedCallersOnly(EntryPoint = "tsink_selfcheck")]
-    [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(GdiInkLayer))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(DCompInkLayer))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(InkSurfaceWindow))]
     [DynamicDependency(DynamicallyAccessedMemberTypes.All, typeof(RawHidTouch))]

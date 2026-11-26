@@ -23,11 +23,15 @@ public partial class SettingsWindow : Window
         ChkDComp.IsChecked = InkSettings.DComp;
         ChkD3DRender.IsChecked = InkSettings.D3DRender;
         ChkMultiMouse.IsChecked = InkSettings.MultiMouse;
+        ChkDwmSync.IsChecked = InkSettings.DwmSync;
+        ChkCidZero.IsChecked = InkSettings.CidZeroAlgorithm;
+        ChkOverflowMerge.IsChecked = InkSettings.OverflowMerge;
         ChkPredictTouch.IsChecked = InkSettings.PredictionTouch;
         ChkPredictMouse.IsChecked = InkSettings.PredictionMouse;
         ChkSmoothing.IsChecked = InkSettings.Smoothing;
         ChkTaper.IsChecked = InkSettings.Taper;
         CmbWidthMode.SelectedIndex = InkSettings.WidthMode;
+        CmbMaxFps.SelectedIndex = FpsToIndex(InkSettings.MaxFps);
         SliderWidth.Value = InkSettings.Width;
         SliderWidthScale.Value = InkSettings.WidthScale;
         SliderPressure.Value = InkSettings.PressureInfluence;
@@ -47,8 +51,18 @@ public partial class SettingsWindow : Window
         InkSettings.DComp = ChkDComp.IsChecked == true;
         InkSettings.D3DRender = ChkD3DRender.IsChecked == true;
         InkSettings.MultiMouse = ChkMultiMouse.IsChecked == true;
+        InkSettings.DwmSync = ChkDwmSync.IsChecked == true;
         InkSettings.Smoothing = ChkSmoothing.IsChecked == true;
         InkSettings.Taper = ChkTaper.IsChecked == true;
+        InkSettings.Save();
+        _main?.ApplyInkSettings();
+    }
+
+    private void OnInputAlgoChanged(object sender, RoutedEventArgs e)
+    {
+        if (_initializing) return;
+        InkSettings.CidZeroAlgorithm = ChkCidZero.IsChecked == true;
+        InkSettings.OverflowMerge = ChkOverflowMerge.IsChecked == true;
         InkSettings.Save();
         _main?.ApplyInkSettings();
     }
@@ -66,6 +80,28 @@ public partial class SettingsWindow : Window
     {
         if (_initializing) return;
         InkSettings.WidthMode = CmbWidthMode.SelectedIndex;
+        InkSettings.Save();
+        _main?.ApplyInkSettings();
+    }
+
+    private static readonly int[] FpsOptions = { 60, 90, 120, 240 };
+
+    private static int FpsToIndex(int fps)
+    {
+        int best = 0;
+        for (int i = 1; i < FpsOptions.Length; i++)
+        {
+            if (Math.Abs(FpsOptions[i] - fps) < Math.Abs(FpsOptions[best] - fps))
+                best = i;
+        }
+        return best;
+    }
+
+    private void OnMaxFpsChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing) return;
+        int index = Math.Clamp(CmbMaxFps.SelectedIndex, 0, FpsOptions.Length - 1);
+        InkSettings.MaxFps = FpsOptions[index];
         InkSettings.Save();
         _main?.ApplyInkSettings();
     }

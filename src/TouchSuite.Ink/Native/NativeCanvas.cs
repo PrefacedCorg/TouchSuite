@@ -128,9 +128,6 @@ internal static class NativeCanvas
     private static extern IntPtr tsink_layer_create_dcomp(IntPtr hwnd, int x, int y, int width, int height);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr tsink_layer_create_gdi(IntPtr hwnd, int x, int y, int width, int height);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr tsink_layer_create_d2d_ulw(IntPtr hwnd, int x, int y, int width, int height);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -184,6 +181,13 @@ internal static class NativeCanvas
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int tsink_layer_hardware_gpu(IntPtr layer);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void tsink_layer_stats(IntPtr layer, long* frames, long* busyTicks,
+        long* lastTicks);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void tsink_layer_latency(IntPtr layer, long* p50, long* p95, long* max);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_layer_transform(IntPtr layer, float m11, float m12, float m21,
@@ -256,9 +260,6 @@ internal static class NativeCanvas
     internal static IntPtr LayerCreateDComp(IntPtr hwnd, int x, int y, int width, int height)
         => Available ? tsink_layer_create_dcomp(hwnd, x, y, width, height) : IntPtr.Zero;
 
-    internal static IntPtr LayerCreateGdi(IntPtr hwnd, int x, int y, int width, int height)
-        => Available ? tsink_layer_create_gdi(hwnd, x, y, width, height) : IntPtr.Zero;
-
     /// <summary>无 DComp 的 GPU 路径（D2D 纹理渲染 + ULW 脏区提交）。</summary>
     internal static IntPtr LayerCreateD2DUlw(IntPtr hwnd, int x, int y, int width, int height)
         => Available ? tsink_layer_create_d2d_ulw(hwnd, x, y, width, height) : IntPtr.Zero;
@@ -287,6 +288,28 @@ internal static class NativeCanvas
     internal static void LayerHoldPrediction(IntPtr layer, int id) => tsink_layer_hold_prediction(layer, id);
     internal static void LayerReleasePrediction(IntPtr layer, int id) => tsink_layer_release_prediction(layer, id);
     internal static bool LayerHardwareGpu(IntPtr layer) => tsink_layer_hardware_gpu(layer) != 0;
+
+    /// <summary>渲染线程帧统计（累计帧数 / 累计耗时 / 最近一帧耗时，单位 Stopwatch ticks）。</summary>
+    internal static unsafe void LayerStats(IntPtr layer, out long frames, out long busyTicks, out long lastTicks)
+    {
+        long f = 0, b = 0, l = 0;
+        if (layer != IntPtr.Zero)
+            tsink_layer_stats(layer, &f, &b, &l);
+        frames = f;
+        busyTicks = b;
+        lastTicks = l;
+    }
+
+    /// <summary>最近一次统计窗口内"采样 → 墨水提交"的 P50/P95/最大值（Stopwatch ticks）。</summary>
+    internal static unsafe void LayerLatency(IntPtr layer, out long p50, out long p95, out long max)
+    {
+        long a = 0, b = 0, c = 0;
+        if (layer != IntPtr.Zero)
+            tsink_layer_latency(layer, &a, &b, &c);
+        p50 = a;
+        p95 = b;
+        max = c;
+    }
     internal static void LayerTransform(IntPtr layer, InkMatrix m)
         => tsink_layer_transform(layer, m.M11, m.M12, m.M21, m.M22, m.OffsetX, m.OffsetY);
     internal static void LayerUndo(IntPtr layer) => tsink_layer_undo(layer);
@@ -371,7 +394,6 @@ internal sealed class NativeLayer : IInkLayer
 {
     private readonly IntPtr _hwnd;
     private readonly int _x, _y, _width, _height;
-    private readonly bool _gdi;
     private readonly bool _d2dUlw;
     private IntPtr _layer;
 
@@ -379,22 +401,21 @@ internal sealed class NativeLayer : IInkLayer
     public string LastError { get; private set; } = "";
 
     /// <summary>这个层是不是 DComp 后端（false = ULW 回退）。</summary>
-    public bool IsDComp => !_gdi && !_d2dUlw;
+    public bool IsDComp => !_d2dUlw;
 
     /// <summary>无 DComp 时的 GPU 路径（D2D 渲染 + ULW 脏区提交）。</summary>
     public bool IsD2DUlw => _d2dUlw;
 
-    /// <summary>是不是 GPU 层（DComp / D2D+ULW 都算；GDI 回退不算）。</summary>
+    /// <summary>是不是 GPU 层（DComp / D2D+ULW 都算）。</summary>
     public bool IsHardwareGpu { get; private set; }
 
-    public NativeLayer(IntPtr hwnd, int x, int y, int width, int height, bool gdi, bool d2dUlw = false)
+    public NativeLayer(IntPtr hwnd, int x, int y, int width, int height, bool d2dUlw = false)
     {
         _hwnd = hwnd;
         _x = x;
         _y = y;
         _width = width;
         _height = height;
-        _gdi = gdi;
         _d2dUlw = d2dUlw;
     }
 
@@ -402,23 +423,20 @@ internal sealed class NativeLayer : IInkLayer
     {
         _layer = _d2dUlw
             ? NativeCanvas.LayerCreateD2DUlw(_hwnd, _x, _y, _width, _height)
-            : _gdi
-                ? NativeCanvas.LayerCreateGdi(_hwnd, _x, _y, _width, _height)
-                : NativeCanvas.LayerCreateDComp(_hwnd, _x, _y, _width, _height);
+            : NativeCanvas.LayerCreateDComp(_hwnd, _x, _y, _width, _height);
 
         if (_layer == IntPtr.Zero)
         {
             string detail = NativeCanvas.LastError();
-            string which = _d2dUlw ? "AOT D2D+ULW 层" : _gdi ? "AOT ULW 回退层" : "AOT DComp 层";
+            string which = _d2dUlw ? "AOT D2D+ULW 层" : "AOT DComp 层";
             LastError = which + "初始化失败"
                 + (string.IsNullOrEmpty(detail) ? "" : $"：{detail}");
             return false;
         }
 
         BackendName = _d2dUlw ? "AOT · D2D + ULW（无 DComp 的 GPU 路径）"
-            : _gdi ? "AOT · ULW + GDI+ 回退层"
             : "AOT · DirectComposition + D2D";
-        IsHardwareGpu = !_gdi && NativeCanvas.LayerHardwareGpu(_layer);
+        IsHardwareGpu = NativeCanvas.LayerHardwareGpu(_layer);
         return true;
     }
 
@@ -538,6 +556,12 @@ internal sealed class NativeLayer : IInkLayer
     {
         if (_layer != IntPtr.Zero) NativeCanvas.LayerResize(_layer, width, height);
     }
+
+    public void GetFrameStats(out long frames, out long busyTicks, out long lastTicks)
+        => NativeCanvas.LayerStats(_layer, out frames, out busyTicks, out lastTicks);
+
+    public void GetLatencyStats(out long p50Ticks, out long p95Ticks, out long maxTicks)
+        => NativeCanvas.LayerLatency(_layer, out p50Ticks, out p95Ticks, out maxTicks);
 
     public void ExportSvg(string path)
     {
