@@ -155,6 +155,9 @@ internal interface IInkLayer : IDisposable
     /// <summary>最近一次统计窗口内"采样 → 墨水提交"的 P50/P95/最大值（Stopwatch ticks），调试浮层用。</summary>
     void GetLatencyStats(out long p50Ticks, out long p95Ticks, out long maxTicks);
 
+    /// <summary>最近一段"等上一帧被 DWM 合成"的 P50/P95 耗时（Stopwatch ticks），调试浮层用。</summary>
+    void GetSyncStats(out long p50Ticks, out long p95Ticks);
+
     /// <summary>导出当前墨迹为 SVG（坐标 1:1 屏幕物理像素），由渲染线程同步写文件。</summary>
     void ExportSvg(string path);
 
@@ -272,6 +275,12 @@ internal abstract class InkLayerBase : IInkLayer
         p50Ticks = 0;
         p95Ticks = 0;
         maxTicks = 0;
+    }
+
+    public virtual void GetSyncStats(out long p50Ticks, out long p95Ticks)
+    {
+        p50Ticks = 0;
+        p95Ticks = 0;
     }
     public void ExportSvg(string path) => Post(new CmdExportSvg(path));
     public void HoldPrediction(int id) => Post(new CmdHoldPrediction(id));

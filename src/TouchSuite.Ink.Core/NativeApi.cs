@@ -266,6 +266,17 @@ internal static class NativeApi
         if (max != null) *max = c;
     }
 
+    /// <summary>导出最近一段"等上一帧被 DWM 合成"的 P50/P95（Stopwatch ticks），调试浮层用。</summary>
+    [UnmanagedCallersOnly(EntryPoint = "tsink_layer_sync")]
+    public static unsafe void LayerSync(IntPtr layer, long* p50, long* p95)
+    {
+        long a = 0, b = 0;
+        if (layer != IntPtr.Zero)
+            Layer(layer).GetSyncStats(out a, out b);
+        if (p50 != null) *p50 = a;
+        if (p95 != null) *p95 = b;
+    }
+
     /// <summary>
     /// 导出当前墨迹为 SVG。AOT 边界上不能传托管字符串，path 是 UTF-8 字节串（不要求结尾 0）。
     /// </summary>

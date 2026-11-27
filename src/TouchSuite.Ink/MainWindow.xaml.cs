@@ -45,6 +45,61 @@ public partial class MainWindow : Window, IMouseHost
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extraInfo);
     [DllImport("user32.dll")] private static extern int ShowCursor(bool show);
 
+    // ---- DWM 合成计时：区分"显示/合成器只有 30Hz"和"我们自己画得慢" ----
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DWM_RATE
+    {
+        public uint Numerator, Denominator;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DWM_TIMING_INFO
+    {
+        public uint cbSize;
+        public DWM_RATE rateRefresh;
+        public ulong qpcRefreshPeriod;
+        public DWM_RATE rateCompose;
+        public ulong qpcVBlank;
+        public ulong cRefresh;
+        public uint cDXRefresh;
+        public ulong qpcCompose;
+        public ulong cFrame;
+        public uint cDXPresent;
+        public ulong cRefreshFrame;
+        public ulong cFrameSubmitted;
+        public uint cDXPresentSubmitted;
+        public ulong cFrameConfirmed;
+        public uint cDXPresentConfirmed;
+        public ulong cRefreshConfirmed;
+        public uint cDXRefreshConfirmed;
+        public ulong cFramesLate;
+        public uint cFramesOutstanding;
+        public ulong cFrameDisplayed;
+        public ulong cRefreshFrameDisplayed;
+        public ulong cFrameComplete;
+        public ulong cFramePending;
+        public ulong cFrameUpdates;
+        public ulong qpcFrameComplete;
+        public ulong qpcFramePending;
+        public ulong cFramesDisplayed;
+        public ulong cFramesComplete;
+        public ulong cFramesPending;
+        public ulong cFramesAvailable;
+        public ulong cFramesDropped;
+        public ulong cFramesMissed;
+        public ulong cRefreshNextDisplayed;
+        public ulong cRefreshNextPresented;
+        public ulong cRefreshesDisplayed;
+        public ulong cRefreshesPresented;
+        public ulong cRefreshStarted;
+        public ulong cPixelsReceived;
+        public ulong cPixelsDrawn;
+        public ulong cBuffersEmpty;
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetCompositionTimingInfo(IntPtr hwnd, ref DWM_TIMING_INFO info);
+
     private IInkSurface? _inkWindow;
     private IInkLayer? _layer;
 
@@ -115,6 +170,14 @@ public partial class MainWindow : Window, IMouseHost
     private Rect _toolbarScreenRect;
     private DispatcherTimer? _rawMouseWatch;
     private DispatcherTimer? _liftWatch;
+
+    /// <summary>
+    /// 诊断开关（TSSUITE_SMALL_WINDOW=1）：把上层窗口缩成工具栏大小，等于把整张全屏 layered WPF 层
+    /// 从 DWM 合成里摘掉。用来对比 DWM 的 GPU 占用，判断 4K 掉帧的成本在这层 WPF 还是墨迹的 DComp 表面。
+    /// 代价：ShapeGrid / 光标层这些全屏覆盖层会被窗口裁掉，落笔遮挡判定也要临时关闭。
+    /// </summary>
+    private readonly bool _diagSmallWindow =
+        Environment.GetEnvironmentVariable("TSSUITE_SMALL_WINDOW") == "1";
 
     private IntPtr _hwnd;
     private HwndSource? _hwndSrc;
@@ -264,6 +327,24 @@ public partial class MainWindow : Window, IMouseHost
         _pressureInfluence = InkSettings.PressureInfluence;
         InitializeComponent();
         DataContext = _vm;
+
+        // 诊断：窗口缩成工具栏大小（只用于测量 DWM 合成成本，见字段注释）
+        if (_diagSmallWindow)
+        {
+            WindowState = WindowState.Normal;
+            SizeToContent = SizeToContent.WidthAndHeight;
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            Left = 0;
+            Top = 0;
+            // 窗口只有工具栏那么大，调试浮层挪到工具栏下方，免得盖住右侧按钮。
+            DebugPanel.Margin = new Thickness(0, 96, 16, 0);
+            Loaded += (_, _) =>
+            {
+                Left = (SystemParameters.PrimaryScreenWidth - ActualWidth) / 2;
+                Log.Write($"[诊断] 上层窗口缩为工具栏大小 {ActualWidth:0}x{ActualHeight:0}（TSSUITE_SMALL_WINDOW=1）");
+            };
+        }
+
         ToolbarBorder.LayoutUpdated += (_, _) => PublishToolbarHits();
         // 系统光标临时交还 WPF 期间，鼠标抬起就收回（下拉弹层/菜单开着时等它们关闭）。
         // 用一次性的 Dispatcher 回调而不是定时器：等这一轮输入（含 Button.Click 弹菜单）处理完再判断。
@@ -761,7 +842,9 @@ public partial class MainWindow : Window, IMouseHost
     {
         if (down)
         {
-            if (IsToolbarHit(screenPx) || IsOwnOverlayHit(screenPx) || IsCoveredByOtherWindow(screenPx))
+            // 窗口化诊断模式下桌面本来就露在外面，遮挡判定必然命中桌面，这里临时放行。
+            if (IsToolbarHit(screenPx) || IsOwnOverlayHit(screenPx)
+                || (!_diagSmallWindow && IsCoveredByOtherWindow(screenPx)))
                 _toolbarSuppressed.Add(id);
             else
                 _toolbarSuppressed.Remove(id);
@@ -3384,9 +3467,25 @@ public partial class MainWindow : Window, IMouseHost
         _layer.GetLatencyStats(out long latP50, out long latP95, out _);
         string inkLat = latP50 > 0 ? $"{ToMs(latP50):0.0}/{ToMs(latP95):0.0}ms" : "-";
 
+        // DWM 自己的合成/刷新节拍：合成速率掉到 30 还是显示本身就是 30，一眼能分开。
+        string dwm = "-";
+        if (_hwnd != IntPtr.Zero)
+        {
+            var ti = new DWM_TIMING_INFO { cbSize = (uint)Marshal.SizeOf<DWM_TIMING_INFO>() };
+            if (DwmGetCompositionTimingInfo(_hwnd, ref ti) == 0)
+            {
+                double Rate(DWM_RATE r) => r.Denominator == 0 ? 0 : (double)r.Numerator / r.Denominator;
+                dwm = $"合成 {Rate(ti.rateCompose):0}Hz/刷新 {Rate(ti.rateRefresh):0}Hz";
+            }
+        }
+
+        // 渲染线程"等上一帧被 DWM 合成"的耗时：它直接等于实际帧周期的下限。
+        _layer.GetSyncStats(out long syncP50, out long syncP95);
+        string sync = syncP50 > 0 ? $"{ToMs(syncP50):0.0}/{ToMs(syncP95):0.0}ms" : "-";
+
         PerfText.Text = $"帧率 {fps:0.0}fps{idle} · 帧时间 {frameTime}ms · 最近 {lastMs:0.0}ms"
-            + $" · 上限 {InkSettings.MaxFps}fps\n"
-            + $"输入 {hop} · 墨迹 {inkLat}（P50/P95） · 接触 {_strokeOfPointer.Count}";
+            + $" · 上限 {InkSettings.MaxFps}fps · DWM {dwm}\n"
+            + $"输入 {hop} · 墨迹 {inkLat} · 等合成 {sync}（P50/P95） · 接触 {_strokeOfPointer.Count}";
     }
 
     private void UpdateStatus()

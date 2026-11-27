@@ -133,7 +133,7 @@
     </Popup>
 
     <!-- 右上角调试信息浮层：后端 / DComp / GPU / RawInput 实际生效情况 -->
-    <Border HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,16,16,0"
+    <Border x:Name="DebugPanel" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,16,16,0"
             Background="#CC1B1B20" CornerRadius="10" Padding="12,7" IsHitTestVisible="False">
       <StackPanel>
         <TextBlock x:Name="StatusText" Foreground="#E6FFFFFF" FontSize="12" FontFamily="Consolas"

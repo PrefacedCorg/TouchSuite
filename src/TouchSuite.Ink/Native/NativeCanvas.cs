@@ -190,6 +190,9 @@ internal static class NativeCanvas
     private static extern unsafe void tsink_layer_latency(IntPtr layer, long* p50, long* p95, long* max);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe void tsink_layer_sync(IntPtr layer, long* p50, long* p95);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void tsink_layer_transform(IntPtr layer, float m11, float m12, float m21,
         float m22, float offsetX, float offsetY);
 
@@ -309,6 +312,16 @@ internal static class NativeCanvas
         p50 = a;
         p95 = b;
         max = c;
+    }
+
+    /// <summary>最近一段"等上一帧被 DWM 合成"的 P50/P95（Stopwatch ticks）。</summary>
+    internal static unsafe void LayerSync(IntPtr layer, out long p50, out long p95)
+    {
+        long a = 0, b = 0;
+        if (layer != IntPtr.Zero)
+            tsink_layer_sync(layer, &a, &b);
+        p50 = a;
+        p95 = b;
     }
     internal static void LayerTransform(IntPtr layer, InkMatrix m)
         => tsink_layer_transform(layer, m.M11, m.M12, m.M21, m.M22, m.OffsetX, m.OffsetY);
@@ -562,6 +575,9 @@ internal sealed class NativeLayer : IInkLayer
 
     public void GetLatencyStats(out long p50Ticks, out long p95Ticks, out long maxTicks)
         => NativeCanvas.LayerLatency(_layer, out p50Ticks, out p95Ticks, out maxTicks);
+
+    public void GetSyncStats(out long p50Ticks, out long p95Ticks)
+        => NativeCanvas.LayerSync(_layer, out p50Ticks, out p95Ticks);
 
     public void ExportSvg(string path)
     {

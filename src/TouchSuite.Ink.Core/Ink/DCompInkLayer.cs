@@ -171,6 +171,12 @@ internal sealed class DCompInkLayer : InkLayerBase
     // ---- 最近一次 [延迟] 统计的结果，缓存下来给调试浮层读（ticks） ----
     private long _latP50Ticks, _latP95Ticks, _latMaxTicks;
 
+    // ---- "等上一帧被 DWM 合成"的耗时样本与 P50/P95，缓存给调试浮层（ticks） ----
+    private readonly long[] _syncWaits = new long[256];
+    private readonly long[] _syncScratch = new long[256];
+    private int _syncCount, _syncIndex, _syncSinceSort;
+    private long _syncP50Ticks, _syncP95Ticks;
+
     // ---- 呈现分段耗时（只记最近一次 Present，用来定位阻塞在哪个调用） ----
     private long _segBegin, _segDraw, _segEnd, _segCommit;
 
@@ -342,6 +348,8 @@ internal sealed class DCompInkLayer : InkLayerBase
         long start = Stopwatch.GetTimestamp();
         int hr = _device.WaitForCommitCompletion();
         long cost = Stopwatch.GetTimestamp() - start;
+        if (cost > 0)
+            NoteSyncWait(cost);
         if (hr < 0 && _syncLog < 20)
         {
             _syncLog++;
@@ -2155,6 +2163,31 @@ internal sealed class DCompInkLayer : InkLayerBase
         p50Ticks = _latP50Ticks;
         p95Ticks = _latP95Ticks;
         maxTicks = _latMaxTicks;
+    }
+
+    /// <summary>最近一段"等上一帧被 DWM 合成"的 P50/P95（Stopwatch ticks）。</summary>
+    public override void GetSyncStats(out long p50Ticks, out long p95Ticks)
+    {
+        p50Ticks = _syncP50Ticks;
+        p95Ticks = _syncP95Ticks;
+    }
+
+    /// <summary>记录一次合成等待耗时；每 16 个样本重算一次 P50/P95（排序在复用的缓冲上做，不分配）。</summary>
+    private void NoteSyncWait(long cost)
+    {
+        _syncWaits[_syncIndex] = cost;
+        _syncIndex = (_syncIndex + 1) % _syncWaits.Length;
+        if (_syncCount < _syncWaits.Length)
+            _syncCount++;
+        if (++_syncSinceSort < 16 || _syncCount == 0)
+            return;
+
+        _syncSinceSort = 0;
+        int n = _syncCount;
+        Array.Copy(_syncWaits, _syncScratch, n);
+        Array.Sort(_syncScratch, 0, n);
+        _syncP50Ticks = _syncScratch[n / 2];
+        _syncP95Ticks = _syncScratch[Math.Min(n - 1, (int)(n * 0.95))];
     }
 
     /// <summary>在指定表面上重画一个更新区；失败返回 false，由调用方把区域重新标脏。</summary>
