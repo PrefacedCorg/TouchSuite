@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <!-- net462 覆盖 HidDump / HidTouchBridge 这类 .NET Framework 工具；
+         net6.0-windows 覆盖 Win7 腿；net10.0-windows 给现代宿主。
+         本库不引用 WPF / WinForms，可独立打包成 DLL 给其他触摸软件复用。 -->
+    <TargetFrameworks>net462;net6.0-windows;net10.0-windows</TargetFrameworks>
+    <!-- AOT 发布画布核心时，-p:PublishAot=true 是全局属性会流到本库；net6/net462 不支持 AOT。
+         此时把目标收敛到 net10（内层构建），避免外层调度也去编它们（NETSDK1207）。 -->
+    <TargetFrameworks Condition="'$(PublishAot)' == 'true'">net10.0-windows</TargetFrameworks>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>TouchSuite.RawInput</RootNamespace>
+    <AssemblyName>TouchSuite.RawInput</AssemblyName>
+    <UseWPF>false</UseWPF>
+    <UseWindowsForms>false</UseWindowsForms>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+    <Version>0.1.0</Version>
+    <Product>TouchSuite RawInput 输入封装</Product>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
+    <!-- 没装 .NET Framework 目标包的机器也能编译 -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <!-- net462 无内置 ValueTuple（RawMouseInput.SnapshotPositions 等公开 API 用到） -->
+    <PackageReference Include="System.ValueTuple" Version="4.5.0" />
+  </ItemGroup>
+
+</Project>

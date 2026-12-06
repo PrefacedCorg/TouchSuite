@@ -11,6 +11,7 @@ on:
       - 'src/TouchSuite.HidTouchBridge/**'
       - 'src/TouchSuite.Ink/**'
       - 'src/TouchSuite.Ink.Core/**'
+      - 'src/TouchSuite.RawInput/**'
       - 'android/**'
       - '.github/workflows/build.yml'
   pull_request:
@@ -23,6 +24,7 @@ on:
       - 'src/TouchSuite.HidTouchBridge/**'
       - 'src/TouchSuite.Ink/**'
       - 'src/TouchSuite.Ink.Core/**'
+      - 'src/TouchSuite.RawInput/**'
       - 'android/**'
       - '.github/workflows/build.yml'
 
@@ -54,17 +56,21 @@ jobs:
           filters: |
             app:
               - 'src/TouchSuite.App/**'
+              - 'src/TouchSuite.RawInput/**'
             app_old:
               - 'src/TouchSuite.App.old/**'
             receiver:
               - 'src/TouchSuite.Receiver/**'
             hidump:
               - 'src/TouchSuite.HidDump/**'
+              - 'src/TouchSuite.RawInput/**'
             bridge:
               - 'src/TouchSuite.HidTouchBridge/**'
+              - 'src/TouchSuite.RawInput/**'
             ink:
               - 'src/TouchSuite.Ink/**'
               - 'src/TouchSuite.Ink.Core/**'
+              - 'src/TouchSuite.RawInput/**'
             android:
               - 'android/**'
 

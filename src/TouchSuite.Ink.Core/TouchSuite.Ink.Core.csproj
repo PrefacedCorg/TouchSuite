@@ -12,10 +12,20 @@
     <UseWPF>false</UseWPF>
     <!-- D3D11CreateDevice 等以 [ComImport] 空接口接收对象，NativeAOT 需要开启内建 COM 互操作 -->
     <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
-    <!-- 画布源码归本项目所有（渲染器 / 几何 / 输入解析 / Win32·D2D 互操作 / 设置），
+    <!-- 画布源码归本项目所有（渲染器 / 几何 / Win32·D2D 互操作 / 设置 / 输入跟踪与鼠标路由），
+         RawInput 报文解析本身在共享库 TouchSuite.RawInput。
          WPF 宿主按文件链接同一份源码编托管回退实现，避免出现第二份副本。 -->
     <Version>0.1.0</Version>
     <Product>TouchSuite 墨迹画布核心</Product>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- RawInput 解析（HID 触摸 / RAWMOUSE / 输入线程 / 触点合成）是共享库，
+         画布核心与 WPF 宿主都引用同一份实现，不再各存副本。
+         Core 只有 net10 腿，固定取库的 net10 构建：否则 AOT 发布时 -p:PublishAot=true
+         会流到库的 net6 目标上（net6 不支持 AOT，报 NETSDK1207）。 -->
+    <ProjectReference Include="..\TouchSuite.RawInput\TouchSuite.RawInput.csproj"
+                      SetTargetFramework="TargetFramework=net10.0-windows" />
+  </ItemGroup>
 
 </Project>

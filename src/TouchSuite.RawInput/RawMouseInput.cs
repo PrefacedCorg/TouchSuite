@@ -1,8 +1,9 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
 
-namespace TouchSuite.Ink;
+namespace TouchSuite.RawInput;
 
 /// <summary>
 /// 鼠标 RawInput（预解析）：不自己解 HID 报告，直接用系统给的 RAWMOUSE。
@@ -13,7 +14,7 @@ namespace TouchSuite.Ink;
 /// 物理鼠标（相对位移）不受影响。
 /// </para>
 /// </summary>
-internal static class RawMouseInput
+public static class RawMouseInput
 {
     private const int WM_INPUT = 0x00FF;
     private const uint RID_INPUT = 0x10000003;
@@ -30,6 +31,65 @@ internal static class RawMouseInput
 
     /// <summary>软件合成点击的标记：带这个 ulExtraInformation 的报文不再当成物理输入。</summary>
     public const uint InjectedMarker = 0x54534D31;
+
+    /// <summary>触摸提升鼠标报文的判定依据，用于统计到底是哪一条判据在起作用。</summary>
+    public enum PromotedFilter
+    {
+        /// <summary>报文自带 ulExtraInformation = 0xFF515700。</summary>
+        ExtraInfo = 0,
+        /// <summary>GetMessageExtraInfo() 带 0xFF515700。</summary>
+        MessageExtraInfo = 1,
+        /// <summary>设备路径与触摸数字化器同 VID/PID。</summary>
+        DevicePath = 2,
+        /// <summary>usFlags 多出 0x10（驱动经验标记）。</summary>
+        DriverMark = 3,
+        /// <summary>绝对坐标落在 48px 触点影子内。</summary>
+        TouchShadow = 4,
+        /// <summary>零句柄流定型：hDevice=0 的绝对坐标报文，来源确认后一律拦截，不再逐条判。</summary>
+        ZeroHandleLatch = 5
+    }
+
+    private static readonly long[] _promotedCounts = new long[6];
+
+    private static long _zeroHandleReports;
+
+    /// <summary>
+    /// 句柄为 0 的鼠标报文累计数。触摸提升出来的副本经常就是这样，
+    /// 此时无法按设备识别，只能退化到驱动标记/坐标影子判定。
+    /// </summary>
+    public static long ZeroHandleMouseReports => Interlocked.Read(ref _zeroHandleReports);
+
+    // 零句柄提升流定型：本机触摸提升副本 hDevice=0，拿不到设备路径，没有可拉黑的设备句柄。
+    // 前几条由五判据确认后，整条流定型为触摸提升；此后 hDevice=0 的绝对坐标报文不再逐条判、
+    // 一律拦截——识别一次，之后一直屏蔽。物理鼠标只发相对位移，进不了这条规则。
+    private const int ZeroHandlePromotedConfirmThreshold = 4;
+    private static int _zeroHandlePromotedHits;
+    private static bool _zeroHandlePromotedConfirmed;
+    private static int _latchDropLogged;
+
+    /// <summary>一条 hDevice=0 的报文被判为提升：累计确认次数，够阈值后整条流定型屏蔽。</summary>
+    private static void ConfirmZeroHandleStream(IntPtr hDevice, bool absolute)
+    {
+        if (hDevice != IntPtr.Zero || !absolute || _zeroHandlePromotedConfirmed) return;
+        if (++_zeroHandlePromotedHits < ZeroHandlePromotedConfirmThreshold) return;
+        _zeroHandlePromotedConfirmed = true;
+        RawInputDiagnostics.Write(
+            "[鼠标分类] 零句柄提升流已定型：hDevice=0 的绝对坐标鼠标报文此后一律按提升丢弃");
+    }
+
+    private static void CountPromoted(PromotedFilter filter)
+        => Interlocked.Increment(ref _promotedCounts[(int)filter]);
+
+    /// <summary>
+    /// 取得各判据累计拦下的报文数，索引与 <see cref="PromotedFilter"/> 一致。
+    /// 供宿主 HUD 显示“实际是哪条判据在工作”。
+    /// </summary>
+    public static void GetPromotedCounts(long[] destination)
+    {
+        if (destination == null || destination.Length < _promotedCounts.Length) return;
+        for (int i = 0; i < _promotedCounts.Length; i++)
+            destination[i] = Interlocked.Read(ref _promotedCounts[i]);
+    }
 
     /// <summary>
     /// 一条已解析的鼠标报文。
@@ -83,6 +143,19 @@ internal static class RawMouseInput
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint GetRawInputData(IntPtr hRawInput, uint command, IntPtr data, ref uint size, uint headerSize);
+
+    private const uint RIDI_DEVICENAME = 0x20000007;
+
+    [DllImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW", SetLastError = true)]
+    private static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint command, IntPtr data, ref uint size);
+
+    /// <summary>
+    /// 当前线程最近一条消息附带的信息。触摸/笔提升出来的鼠标消息会带
+    /// 0xFF515700，与 RAWMOUSE.ulExtraInformation 同源，作为第二判据。
+    /// 这里只当"是提升副本"的正向证据用，返回值不可靠时不产生反向结论。
+    /// </summary>
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetMessageExtraInfo();
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT point);
@@ -247,6 +320,8 @@ internal static class RawMouseInput
         if (RegisterRawInputDevices(new[] { device }, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
         {
             _registered = true;
+            // 重新注册后设备句柄可能被复用，清空分类缓存重新判一次。
+            ResetDeviceKinds();
             error = 0;
             return true;
         }
@@ -286,6 +361,82 @@ internal static class RawMouseInput
     /// </summary>
     private const int TouchShadowRadiusPx = 48;
     private static bool _promotedDown;
+
+    /// <summary>
+    /// 设备分类缓存：一旦确定某句柄是「触摸屏挂出来的鼠标集合」或「真实鼠标」，后续报文直接命中缓存，
+    /// 不再逐条做标记位/坐标判定。
+    /// <para>触摸屏普遍把触摸和鼠标挂在同一个 VID/PID 下（例如 VID_3632&amp;PID_0203&amp;MI_01），
+    /// 因此同一厂商型号的鼠标集合可以确定是触摸提升的来源，比按坐标猜更可靠。</para>
+    /// <para>仅当 hDevice 非 0 时可用；报文 hDevice=0 时拿不到设备路径，必须回退到后续判据。</para>
+    /// </summary>
+    private const byte DeviceKindUnknown = 0;
+    private const byte DeviceKindTouchMirror = 1;
+    private const byte DeviceKindRealMouse = 2;
+
+    private static readonly Dictionary<IntPtr, byte> _deviceKinds = new();
+
+    private static byte GetDeviceKind(IntPtr hDevice)
+    {
+        if (hDevice == IntPtr.Zero) return DeviceKindUnknown;
+
+        lock (_deviceKinds)
+        {
+            if (_deviceKinds.TryGetValue(hDevice, out byte cached))
+                return cached;
+        }
+
+        byte kind = DeviceKindUnknown;
+        string? name = GetDevicePath(hDevice);
+        if (!string.IsNullOrEmpty(name) && RawHidTouch.ShareVendorWithTouchDevice(name!))
+            kind = DeviceKindTouchMirror;
+
+        lock (_deviceKinds)
+            _deviceKinds[hDevice] = kind;
+
+        // 只在新设备首次出现时记一条，便于确认设备判据到底匹配到了什么。
+        RawInputDiagnostics.Write($"[鼠标分类] hwnd=0x{hDevice.ToInt64():X} "
+            + $"path={name ?? "<null>"} → {(kind == DeviceKindTouchMirror ? "触摸屏鼠标集合" : "未知")}");
+        return kind;
+    }
+
+    /// <summary>确认是真实鼠标（收到过相对位移），后续不再走提升判定。</summary>
+    private static void MarkRealMouse(IntPtr hDevice)
+    {
+        if (hDevice == IntPtr.Zero) return;
+        lock (_deviceKinds)
+            _deviceKinds[hDevice] = DeviceKindRealMouse;
+    }
+
+    /// <summary>重新注册输入设备时清空分类缓存，避免句柄复用导致误判。</summary>
+    private static void ResetDeviceKinds()
+    {
+        lock (_deviceKinds)
+            _deviceKinds.Clear();
+        _zeroHandlePromotedHits = 0;
+        _zeroHandlePromotedConfirmed = false;
+    }
+
+    private static string? GetDevicePath(IntPtr hDevice)
+    {
+        if (hDevice == IntPtr.Zero) return null;
+
+        uint size = 0;
+        GetRawInputDeviceInfo(hDevice, RIDI_DEVICENAME, IntPtr.Zero, ref size);
+        if (size == 0) return null;
+
+        // Unicode 版本：pcbSize 以字符为单位。
+        IntPtr buffer = Marshal.AllocHGlobal((int)size * 2 + 2);
+        try
+        {
+            if (GetRawInputDeviceInfo(hDevice, RIDI_DEVICENAME, buffer, ref size) == uint.MaxValue)
+                return null;
+            return Marshal.PtrToStringUni(buffer);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
 
     // 触摸提升时系统指针会被挪到触点上。记下这个位置：指针还停在那里时，
     // GetCursorPos 反映的是手指而不是鼠标，不能拿来落笔。
@@ -334,7 +485,7 @@ internal static class RawMouseInput
             return;
         if (_touchShadow.Count > 0)
         {
-            (double px, double py) = _touchShadow[^1];
+            (double px, double py) = _touchShadow[_touchShadow.Count - 1];
             if (Math.Abs(px - nx) <= 0.0005 && Math.Abs(py - ny) <= 0.0005)
                 return;
         }
@@ -435,6 +586,16 @@ internal static class RawMouseInput
             var mouse = Marshal.PtrToStructure<RAWMOUSE>(buf + (int)header);
 
             uint extra = mouse.ulExtraInformation;
+
+            if (headerData.hDevice == IntPtr.Zero)
+            {
+                if (Interlocked.Increment(ref _zeroHandleReports) == 1)
+                {
+                    RawInputDiagnostics.Write(
+                        "[鼠标分类] 检测到 hDevice=0 的鼠标报文：设备判据不可用，回退驱动标记/坐标影子");
+                }
+            }
+
             if (extra == InjectedMarker)
             {
                 // 软件合成点击：标记出来交给路由丢弃；不能返回 false，否则会被当成触摸报文。
@@ -444,33 +605,80 @@ internal static class RawMouseInput
             }
 
             // 触摸提升出来的鼠标报文不要，否则 RawInput 触摸 + 提升鼠标会画两遍。
-            // 标准触摸注入带 0xFF515700；本机驱动的提升报文不带这个标记，靠下面的坐标影子识别。
+            // 判定按可靠性从高到低：
+            //   1) 报文自带 ulExtraInformation = 0xFF515700（标准触摸注入标记）；
+            //   2) GetMessageExtraInfo() 带同标记（部分驱动只在这里写）；
+            //   3) 设备路径与已登记的触摸数字化器同 VID/PID（触摸屏把鼠标集合挂在同一个复合设备下）；
+            //   4) 本机驱动特有标记 usFlags 多出 0x10；
+            //   5) 绝对坐标 + 落在 48px 触点影子内（hDevice=0、拿不到设备路径时唯一可用的兜底）。
             // 注意必须返回 true：返回 false 会被画布当成 HID 触摸报文去解析、触发设备重扫。
-            if ((extra & 0xFFFFFF00) == 0xFF515700)
+            bool promotedDown = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
+            bool promotedUp = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) != 0;
+            bool absolute = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
+
+            bool promotedByExtra = (extra & 0xFFFFFF00) == 0xFF515700;
+            if (promotedByExtra)
             {
+                CountPromoted(PromotedFilter.ExtraInfo);
+                ConfirmZeroHandleStream(headerData.hDevice, absolute);
                 NotePromotedCursor();
                 ev = PromotedEvent(headerData.hDevice, mouse);
                 return true;
             }
 
-            bool promotedDown = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
-            bool promotedUp = (mouse.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP) != 0;
-            bool absolute = (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0;
-
-            // 本机的触摸提升副本有一个稳定标记：usFlags 多出 0x10（实测 0x13 = 绝对 + 虚拟桌面 + 0x10），
-            // 而且 lLastX/lLastY 填的是**屏幕像素**。真正的绝对鼠标是 0x3 + 0..65535 归一值，
-            // 两者的原始坐标量纲差了 17 倍 —— 之前直接比原始坐标，就把鼠标在左上角那一小块
-            // （数值正好落在某个触点的像素坐标附近）误判成提升副本，表现就是"那里画不出墨"。
-            bool promotedMark = absolute && (mouse.usFlags & 0x10) != 0;
-
-            // 提升副本：绝对坐标 + 与近期 HID 接触落在同一个屏幕位置（归一后比较）。
-            // 物理鼠标报相对位移，不会命中这里；一旦认出按下，就锁到这次提升的抬起。
-            if (promotedMark || (absolute && (_promotedDown || IsTouchShadow(mouse.lLastX, mouse.lLastY))))
+            // 零句柄流定型后的长期屏蔽：确认过来源（阈值见 ConfirmZeroHandleStream）之后，
+            // 带 0x10 驱动标记的 hDevice=0 绝对报文直接按提升丢弃，不再逐条跑判据。
+            // 必须带 0x10——这是本机触摸提升的指纹（usFlags=0x13）；UU 远程/软件注入的绝对报文
+            // 是 0x01/0x03 + 0..65535 归一坐标，不带 0x10，必须放行给真实鼠标路径，否则远程工具全哑。
+            if (_zeroHandlePromotedConfirmed && headerData.hDevice == IntPtr.Zero
+                && absolute && (mouse.usFlags & 0x10) != 0)
             {
+                CountPromoted(PromotedFilter.ZeroHandleLatch);
+                if (++_latchDropLogged <= 30)
+                    RawInputDiagnostics.Write(
+                        $"[Raw鼠标] 定型拦截 flags=0x{mouse.usFlags:X} coord=({mouse.lLastX},{mouse.lLastY}) buttons=0x{mouse.usButtonFlags:X}");
+                if (promotedDown) _promotedDown = true;
+                else if (promotedUp) _promotedDown = false;
+                NotePromotedCursor();
+                ev = PromotedEvent(headerData.hDevice, mouse);
+                return true;
+            }
+
+            // 设备一旦定型就长期生效：命中缓存的触摸屏鼠标集合直接当提升副本丢掉，
+            // 已确认的真实鼠标则跳过后面所有提升判据，避免每条报文重复计算。
+            byte deviceKind = GetDeviceKind(headerData.hDevice);
+            bool promotedByDevice = deviceKind == DeviceKindTouchMirror;
+
+            bool promotedByMessage = false;
+            bool promotedMark = false;
+            bool promotedByShadow = false;
+            if (deviceKind != DeviceKindRealMouse)
+            {
+                promotedByMessage =
+                    ((uint)(GetMessageExtraInfo().ToInt64() & 0xFFFFFF00)) == 0xFF515700;
+
+                // 本机的触摸提升副本有一个稳定标记：usFlags 多出 0x10（实测 0x13 = 绝对 + 虚拟桌面 + 0x10），
+                // 而且 lLastX/lLastY 填的是**屏幕像素**。真正的绝对鼠标是 0x3 + 0..65535 归一值，
+                // 两者的原始坐标量纲差了 17 倍 —— 之前直接比原始坐标，就把鼠标在左上角那一小块
+                // （数值正好落在某个触点的像素坐标附近）误判成提升副本，表现就是"那里画不出墨"。
+                promotedMark = absolute && (mouse.usFlags & 0x10) != 0;
+                promotedByShadow = absolute
+                    && (_promotedDown || IsTouchShadow(mouse.lLastX, mouse.lLastY));
+            }
+
+            if (promotedByDevice || promotedByMessage || promotedMark || promotedByShadow)
+            {
+                // 统计哪一条判据真正拦下的，供 HUD 显示。
+                if (promotedByDevice) CountPromoted(PromotedFilter.DevicePath);
+                else if (promotedByMessage) CountPromoted(PromotedFilter.MessageExtraInfo);
+                else if (promotedMark) CountPromoted(PromotedFilter.DriverMark);
+                else CountPromoted(PromotedFilter.TouchShadow);
+
                 if (promotedDown)
                     _promotedDown = true;
                 else if (promotedUp)
                     _promotedDown = false;
+                ConfirmZeroHandleStream(headerData.hDevice, absolute);
                 NotePromotedCursor();
                 ev = PromotedEvent(headerData.hDevice, mouse);
                 return true;
@@ -478,6 +686,11 @@ internal static class RawMouseInput
             // 提升的抬起偶尔是相对报文：清掉锁，但事件本身按真实鼠标继续走（抬起本身无害）。
             if (_promotedDown && promotedUp)
                 _promotedDown = false;
+
+            // 相对位移只能由真实鼠标产生（触摸提升永远是绝对坐标）：
+            // 一次确认后长期缓存，后续报文直接跳过所有提升判据。
+            if (!absolute && (mouse.lLastX != 0 || mouse.lLastY != 0))
+                MarkRealMouse(headerData.hDevice);
 
             DeviceState st = GetDevice(headerData.hDevice);
 
@@ -636,8 +849,8 @@ internal static class RawMouseInput
         int height = GetSystemMetrics(79);
         if (width > 0 && height > 0)
         {
-            st.X = Math.Clamp(st.X, left, left + width - 1);
-            st.Y = Math.Clamp(st.Y, top, top + height - 1);
+            st.X = RawInputMath.Clamp(st.X, left, left + width - 1);
+            st.Y = RawInputMath.Clamp(st.Y, top, top + height - 1);
         }
     }
 }

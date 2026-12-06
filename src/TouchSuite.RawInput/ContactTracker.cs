@@ -1,4 +1,4 @@
-namespace TouchSuite.Ink;
+namespace TouchSuite.RawInput;
 
 /// <summary>
 /// 把「一帧原始触点」合成「稳定的手指事件」。
@@ -12,7 +12,7 @@ namespace TouchSuite.Ink;
 /// <para><b>两条不能违反的经验</b>：位置<b>绝不</b>滤波（滤波会滞后约 2 帧，导致末梢漏点）；
 /// 宽高做中值滤波（稳定手掌/书写判定）。</para>
 /// </summary>
-internal sealed class ContactTracker
+public sealed class ContactTracker
 {
     public enum Kind { Down, Move, Up }
 
@@ -175,7 +175,7 @@ internal sealed class ContactTracker
     /// </summary>
     public void Sync(IReadOnlyList<TrackIn> contacts, bool countZero, List<ContactEvent> outEvents)
     {
-        long now = Environment.TickCount64;
+        long now = RawInputClock.NowMs;
         outEvents.Clear();
 
         // CID 恒为 0 的适配算法：把 CID=0 降级成“没报身份”，一律走位置最近邻。
@@ -211,7 +211,7 @@ internal sealed class ContactTracker
         }
         if (dupCids.Count > 0)
         {
-            Trace?.Invoke($"dupCid cids={string.Join(',', dupCids)}");
+            Trace?.Invoke($"dupCid cids={string.Join(",", dupCids)}");
             foreach (Track t in _byStable.Values)
             {
                 if (t.HasCid && dupCids.Contains(t.Cid))
@@ -435,7 +435,7 @@ internal sealed class ContactTracker
     /// <returns>是否产生了事件（宿主据此决定要不要跑 PointerUp 流程）。</returns>
     public bool FlushPendingLifts(List<ContactEvent> outEvents)
     {
-        long now = Environment.TickCount64;
+        long now = RawInputClock.NowMs;
         outEvents.Clear();
 
         List<int>? done = null;
@@ -522,7 +522,7 @@ internal sealed class ContactTracker
     /// <summary>按身份优先级找轨道：CID 可用时直接用 CID（0 也算）；否则位置最近邻（同槽位视为弱证据，优先）。</summary>
     private Track? Match(TrackIn c, HashSet<int> taken, HashSet<int> dupCids, bool relaxed = false)
     {
-        long now = Environment.TickCount64;
+        long now = RawInputClock.NowMs;
 
         // 静默太久的轨道一律不再匹配（它就是"上一笔"，不是这根手指）。
         // 抬手补位（relaxed）例外：那一帧本来就是紧跟最后一次按压的。

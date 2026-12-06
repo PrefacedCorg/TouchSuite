@@ -6,6 +6,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using TouchSuite.RawInput;
 
 namespace TouchSuite.HidDump;
 
@@ -287,7 +288,7 @@ public partial class MainWindow : Window
         }
 
         IntPtr hwnd = new WindowInteropHelper(this).Handle;
-        bool ok = RawInput.Register(hwnd, dev.UsagePage, dev.Usage);
+        bool ok = RawHidTouch.RegisterUsage(hwnd, dev.UsagePage, dev.Usage);
         Log.Info($"选中 [{i + 1}] {HidApi.TlcText(dev.UsagePage, dev.Usage)} 原始输入注册={ok}；日志文件 {Log.Path}");
         SetStatus($"原始输入注册 = {ok}（{HidApi.UsageText(dev.UsagePage, dev.Usage)}）。在左边触摸，表格“当前值”列实时刷新。日志：{Log.Path}");
     }
@@ -892,7 +893,7 @@ public partial class MainWindow : Window
             return IntPtr.Zero;
 
         // 收报路径只做"抠字节 + 入队"，绝不解码、不写盘 —— 消息泵不被拖住，WM_INPUT 不堆积。
-        if (!RawInput.TryGetHidData(lParam, out IntPtr hDevice, out byte[][] reports))
+        if (!RawHidTouch.TryGetHidData(lParam, out IntPtr hDevice, out byte[][] reports))
             return IntPtr.Zero;
 
         HidApi.HidDevice? sel;

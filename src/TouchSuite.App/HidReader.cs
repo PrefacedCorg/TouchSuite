@@ -1,33 +1,27 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using TouchSuite.RawInput;
 
 namespace TouchSuite.App;
 
 /// <summary>
-/// 原始 HID 触摸读取（与 TouchSuite.HidDump 完全同一套读法）。
-/// 职责：RawInput 枚举设备 + 能力探测 + WM_INPUT 报文解码，
-/// 只取五样：接触尺寸（Digitizer Width 0x48 / Height 0x49）、坐标（0x01:0x30/0x31）、压感（TipPressure 0x0D:0x30）。
+/// 校准用的 HID 设备能力表 + 实时样本适配。
 /// <para>
-/// 关键点（与 HidDump 对齐）：
-/// ① 一份 WM_INPUT 可带多份子报文（dwCount），逐份解；
-/// ② 每个 usage 必须按**自己的 LinkCollection（触点槽位）**取，绝不能全传 0
-///    —— 多触点设备的 0x48/0x49 声明在 L1..L6，传 0 会取不到；
-/// ③ 单位制取 Units 低 4 位（1=cm、3=in），不是 0xF000。
+/// 实时 RawInput 枚举/注册/WM_INPUT 解码已统一走共享库 <see cref="RawHidTouch"/>；
+/// 本类只负责两件校准特有的事：
+/// ① 枚举设备的完整能力（宽/高/压感的物理量程、逻辑屏分组），供界面展示与 mm 换算；
+/// ② 把共享库解出的 <see cref="RawHidTouch.RawFrame"/> 适配成 <see cref="RawTouchSample"/>（取面积最大的一根）。
 /// </para>
-/// 面积 = W×H；物理量程换算优先用驱动声明的物理量程，缺物理量程时回退到标定比例 <see cref="CountsToMmScale"/>。
 /// 不打开设备、不依赖 WM_POINTER。
 /// </summary>
 public static class HidReader
 {
     private const uint RIDI_PREPARSEDDATA = 0x20000005;
     private const uint RIDI_DEVICENAME = 0x20000007;
-    private const uint RIM_TYPEHID = 2;
+    private const int RIM_TYPEHID = 2;
     private const int HidP_Input = 0;
     private const int HIDP_STATUS_SUCCESS = 0x00110000;
     private const int HidP_ValueCapsSize = 72;
-
-    private const uint RID_INPUT = 0x10000003;
-    private const uint RIDEV_INPUTSINK = 0x00000100;
 
     public sealed record HidDeviceInfo(
         string DeviceName, bool IsTouchScreen,
@@ -54,12 +48,6 @@ public static class HidReader
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RAWINPUTDEVICELIST { public IntPtr hDevice; public uint dwType; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RAWINPUTHEADER { public uint dwType; public uint dwSize; public IntPtr hDevice; public IntPtr wParam; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RAWINPUTDEVICE { public ushort usUsagePage; public ushort usUsage; public uint dwFlags; public IntPtr hwndTarget; }
 
     /// <summary>
     /// HIDP_CAPS：中间是 USHORT Reserved[17]。这里刻意展平成 17 个独立字段，
@@ -98,21 +86,8 @@ public static class HidReader
         /// <summary>设备声明的全部触点槽位（LinkCollection，升序）。</summary>
         public ushort[] Links = Array.Empty<ushort>();
 
-        /// <summary>声明了「笔尖接触 0x0D:0x42」的槽位：只有这些槽位才需要用 TipSwitch 判"真的按下"。</summary>
+        /// <summary>声明了「笔尖接触 0x0D:0x42」的槽位（仅供能力表展示）。</summary>
         public readonly HashSet<ushort> TipSwitchLinks = new();
-
-        /// <summary>是否曾经见过某个槽位 TipSwitch=1。一旦见过，就严格按 TipSwitch 判活，
-        /// 不再对"整帧都没按下"的帧做兜底（否则抬手帧会被驱动残留的 W/H 重新当成接触）。</summary>
-        public bool TipEverSeen;
-
-        /// <summary>上一帧「真的按下」的各槽位取值。抬手过渡帧用它补出最后一组坐标 / 尺寸。</summary>
-        public readonly Dictionary<ushort, LinkValues> LastValues = new();
-
-        /// <summary>上一帧是否有「真的按下」的槽位：用来识别抬手过渡帧（只补一帧）。</summary>
-        public bool HadPress;
-
-        /// <summary>接触数量 0x0D:0x54 所在的 LinkCollection（未声明则 null）。抬手信号之一：它掉到 0。</summary>
-        public ushort? ContactCountLink;
 
         /// <summary>数字化器自己声明的屏幕物理宽高（X/Y 坐标量程的物理满量程，mm）：屏幕长度的 HID 依据。</summary>
         public double? XPhysMm, YPhysMm;
@@ -241,12 +216,6 @@ public static class HidReader
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetRawInputDeviceInfo(IntPtr device, uint command, IntPtr data, ref uint size);
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] devices, uint numDevices, uint size);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint GetRawInputData(IntPtr hRawInput, uint command, IntPtr data, ref uint size, uint headerSize);
-
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int nIndex);
 
@@ -272,15 +241,7 @@ public static class HidReader
     [DllImport("hid.dll")]
     private static extern int HidP_GetButtonCaps(int reportType, byte[] buttonCaps, ref ushort buttonCapsLength, IntPtr preparsedData);
 
-    [DllImport("hid.dll")]
-    private static extern int HidP_GetUsageValue(int reportType, ushort usagePage, ushort linkCollection, ushort usage,
-        out uint usageValue, IntPtr preparsedData, byte[] report, uint reportLength);
-
-    [DllImport("hid.dll")]
-    private static extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection,
-        [Out] ushort[] usageList, ref uint usageLength, IntPtr preparsedData, byte[] report, uint reportLength);
-
-    private const ushort UsageTipSwitch = 0x42;   // 0x0D:0x42 笔尖接触（该槽位真的按下）
+    private const ushort UsageTipSwitch = 0x42;   // 0x0D:0x42 笔尖接触（仅能力表展示）
 
     // ================= 枚举 + 能力探测 =================
 
@@ -356,7 +317,6 @@ public static class HidReader
                             cap = cap with { LogMax = pixelSpanX };
                         if (pixelSpanY > 0 && usagePage == 0x01 && usage == 0x31)
                             cap = cap with { LogMax = pixelSpanY };
-                        if (usagePage == 0x0D && usage == 0x54) ctx.ContactCountLink = link;   // 接触数量：抬手信号
                         if (usagePage == 0x0D && usage == 0x48) ctx.Widths.Add(cap);
                         if (usagePage == 0x0D && usage == 0x49) ctx.Heights.Add(cap);
                         if (usagePage == 0x0D && usage == 0x30) ctx.Pressures.Add(cap);
@@ -366,7 +326,7 @@ public static class HidReader
                 }
             }
 
-            // 全部触点槽位（升序）：报文解码时逐个槽位取，而不是一律传 0
+            // 全部触点槽位（升序）：只用于能力表展示；实时解码在共享库里按槽位取。
             ctx.Links = ctx.Widths.Concat(ctx.Heights).Concat(ctx.Xs).Concat(ctx.Ys).Concat(ctx.Pressures)
                 .Select(c => c.Link).Distinct().OrderBy(x => x).ToArray();
 
@@ -437,21 +397,14 @@ public static class HidReader
                 ctx.GroupKey, ctx.GroupKey));
         }
 
+        // 同步共享库的设备表：实时 WM_INPUT 解码由 RawHidTouch.TryReadFrames 完成。
+        // 两边都在同一线程上扫描，避免和报文解析并发改设备表。
+        RawHidTouch.Scan();
         return results;
     }
 
     /// <summary>注册触摸数字化器的原始输入，窗口不在前台也能收到（RIDEV_INPUTSINK）。</summary>
-    public static bool Register(IntPtr hwnd)
-    {
-        var devices = new[]
-        {
-            new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x04, dwFlags = RIDEV_INPUTSINK, hwndTarget = hwnd },
-            new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x20, dwFlags = RIDEV_INPUTSINK, hwndTarget = hwnd },
-            new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x22, dwFlags = RIDEV_INPUTSINK, hwndTarget = hwnd },
-            new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x05, dwFlags = RIDEV_INPUTSINK, hwndTarget = hwnd },
-        };
-        return RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-    }
+    public static bool Register(IntPtr hwnd) => RawHidTouch.Register(hwnd, out _);
 
     public enum WmInputResult
     {
@@ -463,299 +416,117 @@ public static class HidReader
         UnknownDevice,
     }
 
-    private static long _lastAutoRescanTicks;
+    /// <summary>自动重扫节流：交给共享库统一节流（800ms）。</summary>
+    public static bool TryBeginAutoRescan() => RawHidTouch.TryBeginAutoRescan();
 
-    /// <summary>自动重扫节流：距上次不足 800ms 返回 false。</summary>
-    public static bool TryBeginAutoRescan()
-    {
-        long now = Environment.TickCount64;
-        if (now - _lastAutoRescanTicks < 800)
-            return false;
-        _lastAutoRescanTicks = now;
-        return true;
-    }
-
-    /// <summary>一个触点槽位本帧读到的值。</summary>
-    private readonly record struct LinkValues(
-        ushort Link,
-        int WLogical, int HLogical, int WLogMax, int HLogMax, double? Wmm, double? Hmm,
-        int XLogical, int YLogical, int XLogMax, int YLogMax, double? Pressure01, int ContactId);
-
-    /// <summary>处理 WM_INPUT：逐份子报文 × 逐触点槽位解码，取「接触尺寸乘积最大」的槽位（手掌就是最大的那个接触）。</summary>
+    /// <summary>
+    /// 处理 WM_INPUT：共享库逐份子报文解成 RawFrame，这里取「接触尺寸乘积最大」的一根
+    /// （手掌就是最大的那个接触），并补上校准用的 mm / 逻辑屏压感。
+    /// </summary>
     public static WmInputResult TryHandleWmInput(IntPtr lParam, out RawTouchSample? sample)
     {
         sample = null;
 
-        uint size = 0;
-        uint header = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
-        GetRawInputData(lParam, RID_INPUT, IntPtr.Zero, ref size, header);
-        if (size == 0)
-            return WmInputResult.NotForUs;
-
-        IntPtr buf = Marshal.AllocHGlobal((int)size);
-        try
+        if (!RawHidTouch.TryReadFrames(lParam, out List<RawHidTouch.RawFrame> frames))
         {
-            if (GetRawInputData(lParam, RID_INPUT, buf, ref size, header) != size)
-                return WmInputResult.NotForUs;
-            if (Marshal.ReadInt32(buf, 0) != RIM_TYPEHID)
-                return WmInputResult.NotForUs;
-
-            IntPtr hDevice = Marshal.ReadIntPtr(buf, 8);
-            if (!Ctx.TryGetValue(hDevice, out DeviceCtx? ctx) || ctx is null)
-                return WmInputResult.UnknownDevice;
-            if (!ctx.IsTouch)
-                return WmInputResult.NotForUs;
-
-            uint sizeHid = (uint)Marshal.ReadInt32(buf, (int)header);
-            uint reportCount = (uint)Marshal.ReadInt32(buf, (int)header + 4);
-            if (sizeHid == 0 || reportCount == 0)
-                return WmInputResult.Handled;
-
-            IntPtr dataPtr = buf + (int)header + 8;
-            var reports = new List<byte[]>((int)reportCount);
-            for (int i = 0; i < reportCount; i++)
-            {
-                var report = new byte[sizeHid];
-                Marshal.Copy(dataPtr + (int)(i * sizeHid), report, 0, (int)sizeHid);
-                reports.Add(report);
-            }
-
-            // 本集合带压感 → 先把本帧压感按 ContactID 记进「同一逻辑屏」的缓存，
-            // 供不带压感的兄弟集合（如希沃 Col04 只有尺寸）补齐压感。
-            if (ctx.Pressures.Count > 0)
-                CacheFramePressure(ctx, reports);
-
-            // 第一遍：按 TipSwitch 过滤（只认真的按下的槽位，排除残留幽灵槽）；同时记住本帧各槽位取值
-            bool requireTip = ctx.TipSwitchLinks.Count > 0;
-            RawTouchSample? pressed = PickBest(ctx, reports, requireTip, remember: true);
-
-            // 兜底：**只在这台设备从来没置过 TipSwitch** 时忽略它再挑一次（个别驱动的怪癖）。
-            if (pressed is null && requireTip && !ctx.TipEverSeen)
-                pressed = PickBest(ctx, reports, requireTip: false);
-
-            // 抬手判定（两个信号取其一，覆盖两类设备）：
-            //   ① 本帧读不到任何接触；
-            //   ② 接触数量 0x0D:0x54 掉到 0（有"残留幽灵槽"的设备抬手帧仍能读到 W/H，只能靠这个）。
-            bool noContact = pressed is null;
-            bool countZero = ContactCountIsZero(ctx, reports);
-            bool lift = ctx.HadPress && (noContact || countZero);
-
-            sample = pressed ?? (lift ? BuildLiftSample(ctx, reports) : null);
-
-            // 置位规则：本帧有接触且"接触数"未归零 → 有活跃按压；抬手/收尾帧清零。
-            // 清零后不会重复补位（下一帧即使 countZero 仍为真，HadPress 已是 false）。
-            ctx.HadPress = pressed is not null && !countZero;
-
-            if (lift && sample is not null)
-                Log.Info($"[抬手补位] 触发={(noContact ? "无接触帧" : "接触数=0")} L={sample.LinkCollection} "
-                       + $"X={sample.XLogical}/{sample.XLogMax} Y={sample.YLogical}/{sample.YLogMax} "
-                       + $"W={sample.WidthLogical}/{sample.WidthLogMax} H={sample.HeightLogical}/{sample.HeightLogMax}");
-
-            // 本集合无压感、但同一逻辑屏的别的集合有 → 用最近的压感补齐（同 ContactID 优先，退化为最新值）
-            if (sample is not null && sample.Pressure01 is null && ctx.Pressures.Count == 0 && ctx.GroupKey.Length > 0)
-            {
-                double? gp = LookupGroupPressure(ctx.GroupKey, sample.ContactId);
-                if (gp is double g)
-                    sample = sample with { Pressure01 = g };
-            }
-
-            return WmInputResult.Handled;
+            return RawHidTouch.LastUnknownDevice != IntPtr.Zero
+                ? WmInputResult.UnknownDevice
+                : WmInputResult.NotForUs;
         }
-        finally
+
+        RawHidTouch.RawFrame? bestFrame = null;
+        RawHidTouch.RawContact? bestContact = null;
+        long bestScore = -1;
+        bool bestDown = false;
+
+        foreach (RawHidTouch.RawFrame frame in frames)
         {
-            Marshal.FreeHGlobal(buf);
-        }
-    }
-
-    /// <summary>
-    /// 逐份子报文 × 逐触点槽位挑出「接触面积最大」的那根（手掌就是最大的接触）。
-    /// requireTip=true 时只认 TipSwitch 真的按下的槽位；
-    /// remember=true 时把本帧各成功读到槽位的取值记进 <see cref="DeviceCtx.LastValues"/> 供抬手帧补位。
-    /// </summary>
-    private static RawTouchSample? PickBest(DeviceCtx ctx, List<byte[]> reports, bool requireTip, bool remember = false)
-    {
-        long bestScore = 0;
-        RawTouchSample? best = null;
-
-        for (int i = 0; i < reports.Count; i++)
-        {
-            byte[] report = reports[i];
-            long reportBest = 0;
-            LinkValues? pick = null;
-            var frames = new List<string>();
-            var contacts = new List<RawLink>();
-
-            foreach (ushort link in ctx.Links)
+            CacheFramePressure(frame);
+            foreach (RawHidTouch.RawContact c in frame.Contacts)
             {
-                if (!TryReadLink(ctx, report, (uint)report.Length, link, requireTip, out LinkValues v))
+                long score = (long)c.WLogical * c.HLogical;
+                // 按下帧优先于抬手补位帧；同为按下/补位时取面积最大。
+                bool better = bestContact is null
+                    || (c.Down && !bestDown)
+                    || (c.Down == bestDown && score > bestScore);
+                if (!better)
                     continue;
-
-                if (remember)
-                    ctx.LastValues[link] = v;   // 记下"真的按下"时的取值，供下一步抬手过渡帧补位
-
-                frames.Add($"L{v.Link} W={v.WLogical} H={v.HLogical}");
-                contacts.Add(new RawLink(v.Link, v.ContactId, v.WLogical, v.HLogical, v.Wmm, v.Hmm,
-                    v.XLogMax > 0 ? (double)v.XLogical / v.XLogMax : null,
-                    v.YLogMax > 0 ? (double)v.YLogical / v.YLogMax : null, v.Pressure01));
-
-                long score = (long)v.WLogical * v.HLogical;
-                if (score > reportBest)
-                {
-                    reportBest = score;
-                    pick = v;
-                }
-            }
-
-            if (pick is null || reportBest <= bestScore)
-                continue;
-
-            bestScore = reportBest;
-            LinkValues bw = pick.Value;
-            best = new RawTouchSample(ctx.Name, bw.Wmm, bw.Hmm,
-                bw.XLogMax > 0 ? (double)bw.XLogical / bw.XLogMax : null,
-                bw.YLogMax > 0 ? (double)bw.YLogical / bw.YLogMax : null,
-                bw.Pressure01,
-                bw.WLogical, bw.HLogical, bw.XLogical, bw.YLogical, bw.XLogMax, bw.YLogMax,
-                bw.WLogMax, bw.HLogMax,
-                ctx.XPhysMm, ctx.YPhysMm,
-                bw.Link, $"子报文{i + 1}/{reports.Count}：" + string.Join("，", frames), ToHex(report), bw.ContactId,
-                contacts);
-        }
-        return best;
-    }
-
-    /// <summary>本帧的接触数量 0x0D:0x54 是否为 0（设备未声明该 usage 则返回 false）。</summary>
-    private static bool ContactCountIsZero(DeviceCtx ctx, List<byte[]> reports)
-    {
-        if (ctx.ContactCountLink is not ushort link)
-            return false;
-        foreach (byte[] rep in reports)
-            if (HidP_GetUsageValue(HidP_Input, 0x0D, link, 0x54, out uint cc, ctx.Preparsed, rep, (uint)rep.Length) == HIDP_STATUS_SUCCESS)
-                return cc == 0;
-        return false;
-    }
-
-    /// <summary>
-    /// 抬手过渡帧的补位样本：只取「上一帧真的读到过」的槽位（<see cref="DeviceCtx.LastValues"/>），
-    /// 尺寸沿用上一帧、坐标用本帧（非 0 才采用），从而让画布能画出最后一个抬起的点。
-    /// </summary>
-    private static RawTouchSample? BuildLiftSample(DeviceCtx ctx, List<byte[]> reports)
-    {
-        RawTouchSample? best = null;
-        long bestScore = 0;
-
-        for (int i = 0; i < reports.Count; i++)
-        {
-            byte[] report = reports[i];
-            uint len = (uint)report.Length;
-
-            foreach (ushort link in ctx.Links)
-            {
-                if (!ctx.LastValues.TryGetValue(link, out LinkValues last)
-                    || last.WLogical <= 0 || last.HLogical <= 0)
-                    continue;
-
-                Cap? xc = ctx.Xs.FirstOrDefault(c => c.Link == link);
-                Cap? yc = ctx.Ys.FirstOrDefault(c => c.Link == link);
-                uint xv = 0, yv = 0;
-                bool hasX = xc is not null && Get(0x01, link, 0x30, out xv);
-                bool hasY = yc is not null && Get(0x01, link, 0x31, out yv);
-
-                LinkValues v = last with
-                {
-                    XLogical = hasX && xv > 0 ? (int)xv : last.XLogical,
-                    YLogical = hasY && yv > 0 ? (int)yv : last.YLogical,
-                };
-
-                long score = (long)v.WLogical * v.HLogical;
-                if (score <= bestScore)
-                    continue;
+                bestFrame = frame;
+                bestContact = c;
                 bestScore = score;
-                best = new RawTouchSample(ctx.Name, v.Wmm, v.Hmm,
-                    v.XLogMax > 0 ? (double)v.XLogical / v.XLogMax : null,
-                    v.YLogMax > 0 ? (double)v.YLogical / v.YLogMax : null,
-                    v.Pressure01,
-                    v.WLogical, v.HLogical, v.XLogical, v.YLogical, v.XLogMax, v.YLogMax,
-                    v.WLogMax, v.HLogMax,
-                    ctx.XPhysMm, ctx.YPhysMm,
-                    v.Link, "抬手帧补位：尺寸沿用上一帧、坐标用本帧", ToHex(report), v.ContactId,
-                    new[] { new RawLink(v.Link, v.ContactId, v.WLogical, v.HLogical, v.Wmm, v.Hmm,
-                        v.XLogMax > 0 ? (double)v.XLogical / v.XLogMax : null,
-                        v.YLogMax > 0 ? (double)v.YLogical / v.YLogMax : null, v.Pressure01) });
-
-                bool Get(ushort page, ushort lc, ushort usage, out uint value)
-                    => HidP_GetUsageValue(HidP_Input, page, lc, usage, out value, ctx.Preparsed, report, len)
-                       == HIDP_STATUS_SUCCESS;
+                bestDown = c.Down;
             }
         }
-        return best;
-    }
 
-    /// <summary>
-    /// 按**该触点自己的 LinkCollection** 读一个槽位的尺寸/坐标/压感。
-    /// <para>① requireTip 且该槽位声明了「笔尖接触 0x0D:0x42」时，必须 TipSwitch 真的按下才算有效
-    /// —— 否则设备会把上一次接触的残留 W/H 留在别的槽位里，把坐标抢走（表现为坐标卡在某个固定点）。</para>
-    /// <para>② 尺寸（0x48/0x49）必须两个都读到且非 0。</para>
-    /// </summary>
-    private static bool TryReadLink(DeviceCtx ctx, byte[] report, uint len, ushort link, bool requireTip, out LinkValues v)
-    {
-        v = default;
+        if (bestFrame is null || bestContact is null)
+            return WmInputResult.Handled;
 
-        // 该槽位是否真的按下（只对声明了 TipSwitch 的槽位做这个判断）
-        if (requireTip && ctx.TipSwitchLinks.Contains(link))
+        Ctx.TryGetValue(bestFrame.DeviceHandle, out DeviceCtx? ctx);
+        sample = BuildSample(bestFrame, bestContact, ctx);
+
+        if (!bestContact.Down)
         {
-            if (!TipPressed(ctx, report, len, link))
-                return false;
-            ctx.TipEverSeen = true;   // 见过真按下 → 之后抬手帧不再走兜底
+            Log.Info($"[抬手补位] L={sample.LinkCollection} "
+                   + $"X={sample.XLogical}/{sample.XLogMax} Y={sample.YLogical}/{sample.YLogMax} "
+                   + $"W={sample.WidthLogical}/{sample.WidthLogMax} H={sample.HeightLogical}/{sample.HeightLogMax}");
         }
 
-        Cap? wc = ctx.Widths.FirstOrDefault(c => c.Link == link);
-        Cap? hc = ctx.Heights.FirstOrDefault(c => c.Link == link);
-        Cap? xc = ctx.Xs.FirstOrDefault(c => c.Link == link);
-        Cap? yc = ctx.Ys.FirstOrDefault(c => c.Link == link);
-        Cap? pc = ctx.Pressures.FirstOrDefault(c => c.Link == link);
+        // 本集合无压感、但同一逻辑屏的别的集合有 → 用最近的压感补齐（同 ContactID 优先，退化为最新值）
+        if (sample.Pressure01 is null && ctx is not null
+            && ctx.Pressures.Count == 0 && ctx.GroupKey.Length > 0)
+        {
+            double? gp = LookupGroupPressure(ctx.GroupKey, sample.ContactId);
+            if (gp is double g)
+                sample = sample with { Pressure01 = g };
+        }
 
-        uint w = 0, h = 0, x = 0, y = 0, p = 0;
-        bool hasW = wc is not null && Get(0x0D, link, 0x48, out w);
-        bool hasH = hc is not null && Get(0x0D, link, 0x49, out h);
-        if (!hasW || !hasH || w == 0 || h == 0)
-            return false;
-
-        bool hasX = xc is not null && Get(0x01, link, 0x30, out x);
-        bool hasY = yc is not null && Get(0x01, link, 0x31, out y);
-        bool hasP = pc is not null && Get(0x0D, link, 0x30, out p);
-        bool hasCid = Get(0x0D, link, 0x51, out uint cid);
-
-        v = new LinkValues(link,
-            (int)w, (int)h, wc!.LogMax, hc!.LogMax,
-            ToMm(w, wc.LogMax, wc.PhysMax, wc.Exp, wc.Units),
-            ToMm(h, hc.LogMax, hc.PhysMax, hc.Exp, hc.Units),
-            (int)x, (int)y, hasX ? xc!.LogMax : 0, hasY ? yc!.LogMax : 0,
-            hasP && pc!.LogMax > pc.LogMin ? Math.Clamp((double)(p - (uint)pc.LogMin) / (pc.LogMax - pc.LogMin), 0, 1) : null,
-            hasCid ? (int)cid : 0);
-        return true;
-
-        bool Get(ushort page, ushort lc, ushort usage, out uint value)
-            => HidP_GetUsageValue(HidP_Input, page, lc, usage, out value, ctx.Preparsed, report, len) == HIDP_STATUS_SUCCESS;
+        return WmInputResult.Handled;
     }
 
-    /// <summary>该槽位本帧的「笔尖接触 0x0D:0x42」是否按下（读不到就当未按下）。</summary>
-    private static bool TipPressed(DeviceCtx ctx, byte[] report, uint len, ushort link)
+    /// <summary>把一个共享库触点适配成校准样本（保留区域/接触列表/原始报文）。</summary>
+    private static RawTouchSample BuildSample(RawHidTouch.RawFrame frame, RawHidTouch.RawContact c, DeviceCtx? ctx)
     {
-        var usages = new ushort[64];
-        uint n = (uint)usages.Length;
-        if (HidP_GetUsages(HidP_Input, 0x0D, link, usages, ref n, ctx.Preparsed, report, len) != HIDP_STATUS_SUCCESS)
-            return false;
-        for (uint i = 0; i < n; i++)
-            if (usages[i] == UsageTipSwitch)
-                return true;
-        return false;
+        Cap? wc = ctx?.Widths.FirstOrDefault(x => x.Link == c.Link);
+        Cap? hc = ctx?.Heights.FirstOrDefault(x => x.Link == c.Link);
+
+        var contacts = new List<RawLink>(frame.Contacts.Count);
+        // 抬手补位只保留被选中的那一根（与旧实现一致：补位样本只带一个接触）。
+        IEnumerable<RawHidTouch.RawContact> source = c.Down ? frame.Contacts : new[] { c };
+        foreach (RawHidTouch.RawContact item in source)
+        {
+            Cap? iw = ctx?.Widths.FirstOrDefault(x => x.Link == item.Link);
+            Cap? ih = ctx?.Heights.FirstOrDefault(x => x.Link == item.Link);
+            double? iwmm = iw is null ? null : ToMm((uint)item.WLogical, iw.LogMax, iw.PhysMax, iw.Exp, iw.Units);
+            double? ihmm = ih is null ? null : ToMm((uint)item.HLogical, ih.LogMax, ih.PhysMax, ih.Exp, ih.Units);
+            contacts.Add(new RawLink(item.Link, item.ContactId, item.WLogical, item.HLogical,
+                iwmm, ihmm, item.Nx, item.Ny, item.Pressure01));
+        }
+
+        double? widthMm = wc is null ? null : ToMm((uint)c.WLogical, wc.LogMax, wc.PhysMax, wc.Exp, wc.Units);
+        double? heightMm = hc is null ? null : ToMm((uint)c.HLogical, hc.LogMax, hc.PhysMax, hc.Exp, hc.Units);
+        double? xNorm = c.XLogMax > 0 ? c.Nx : null;
+        double? yNorm = c.YLogMax > 0 ? c.Ny : null;
+
+        string detail = c.Down
+            ? $"子报文{frame.SubIndex + 1}/{frame.SubCount}：" + string.Join("，",
+                frame.Contacts.Select(x => $"L{x.Link} W={x.WLogical} H={x.HLogical}"))
+            : "抬手帧补位：尺寸沿用上一帧、坐标用本帧";
+
+        return new RawTouchSample(frame.DeviceName,
+            widthMm, heightMm, xNorm, yNorm, c.Pressure01,
+            c.WLogical, c.HLogical, c.XLogical, c.YLogical, c.XLogMax, c.YLogMax,
+            c.WLogMax, c.HLogMax,
+            ctx?.XPhysMm, ctx?.YPhysMm,
+            c.Link, detail, frame.Report is null ? "" : ToHex(frame.Report), c.ContactId,
+            contacts);
     }
 
     /// <summary>把本帧各按下触点的压感按 ContactID 记进「同一逻辑屏」缓存（供不带压感的兄弟集合补齐）。</summary>
-    private static void CacheFramePressure(DeviceCtx ctx, List<byte[]> reports)
+    private static void CacheFramePressure(RawHidTouch.RawFrame frame)
     {
-        if (ctx.GroupKey.Length == 0)
+        if (!Ctx.TryGetValue(frame.DeviceHandle, out DeviceCtx? ctx) || ctx is null)
+            return;
+        if (ctx.GroupKey.Length == 0 || ctx.Pressures.Count == 0)
             return;
         if (!_groupPressure.TryGetValue(ctx.GroupKey, out GroupPressureState? st))
         {
@@ -764,34 +535,18 @@ public static class HidReader
         }
 
         long now = Environment.TickCount64;
-        foreach (byte[] rep in reports)
+        foreach (RawHidTouch.RawContact c in frame.Contacts)
         {
-            uint len = (uint)rep.Length;
-            foreach (ushort link in ctx.Links)
+            if (!c.Down || c.Pressure01 is not double pf)
+                continue;
+            // 没有 TipSwitch 的设备：0 压感只代表"没有接触"，不写进同屏缓存。
+            if (ctx.TipSwitchLinks.Count == 0 && pf <= 0)
+                continue;
+            st.ByContact[c.ContactId] = (pf, now);
+            if (pf > 0)
             {
-                Cap? pc = ctx.Pressures.FirstOrDefault(c => c.Link == link);
-                if (pc is null || pc.LogMax <= pc.LogMin)
-                    continue;
-
-                // 声明了 TipSwitch 就按它判「真的按下」；否则按 pressure 值判
-                if (ctx.TipSwitchLinks.Contains(link) && !TipPressed(ctx, rep, len, link))
-                    continue;
-                if (HidP_GetUsageValue(HidP_Input, 0x0D, link, 0x30, out uint p, ctx.Preparsed, rep, len) != HIDP_STATUS_SUCCESS)
-                    continue;
-                if (ctx.TipSwitchLinks.Count == 0 && p <= (uint)pc.LogMin)
-                    continue;
-
-                int cid = 0;
-                if (HidP_GetUsageValue(HidP_Input, 0x0D, link, 0x51, out uint c, ctx.Preparsed, rep, len) == HIDP_STATUS_SUCCESS)
-                    cid = (int)c;
-
-                double pf = Math.Clamp((double)(p - (uint)pc.LogMin) / (pc.LogMax - pc.LogMin), 0, 1);
-                st.ByContact[cid] = (pf, now);
-                if (pf > 0)
-                {
-                    st.Latest = pf;
-                    st.LatestTicks = now;
-                }
+                st.Latest = pf;
+                st.LatestTicks = now;
             }
         }
     }

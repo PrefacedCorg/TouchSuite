@@ -1,14 +1,14 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
-namespace TouchSuite.Ink;
+namespace TouchSuite.RawInput;
 
 /// <summary>
 /// 输入线程投递的一项：一次 WM_INPUT（触摸的那一份可能带多个子帧）或一条鼠标报文。
 /// <para>整个队列按到达顺序排列，触摸与鼠标共用同一个顺序，所以"同一根手指的两份报告"
 /// 不会再因为两条线程的时钟不同而错位。</para>
 /// </summary>
-internal readonly struct InputItem
+public readonly struct InputItem
 {
     /// <summary>触摸：一条 WM_INPUT 解出的全部子帧（null 表示这是鼠标项）。</summary>
     public readonly IReadOnlyList<RawHidTouch.RawFrame>? Frames;
@@ -48,7 +48,7 @@ internal readonly struct InputItem
 /// <para>线程只做解析，不做业务：坐标换算、<see cref="ContactTracker"/>、工具栏命中、
 /// 手势判定都留在 UI 线程，保持既有语义不变。</para>
 /// </summary>
-internal static class InputThread
+public static class InputThread
 {
     private const string ClassName = "TouchSuiteInput";
     private const int MaxQueue = 512;
@@ -58,7 +58,7 @@ internal static class InputThread
 
     private static int RegisterWakeMessage()
     {
-        int id = Win32.RegisterWindowMessageW("TouchSuite.Input.Wake");
+        int id = RawInputWin32.RegisterWindowMessageW("TouchSuite.Input.Wake");
         return id != 0 ? id : 0x8000 + 0x5A2;
     }
 
@@ -71,17 +71,30 @@ internal static class InputThread
     private static IntPtr _hwnd;
     private static uint _threadId;
     private static volatile bool _stopping;
+    private static bool _registerMouse = true;
     private static ManualResetEventSlim? _startSignal;
     private static bool _startOk;
     private static string _startDetail = "";
     private static List<RawHidTouch.HidDeviceInfo> _devices = new();
 
     /// <summary>
-    /// 启动输入线程并等它完成注册。
+    /// 启动输入线程并等它完成注册（触摸 + RAWMOUSE）。
     /// <paramref name="devices"/> 是它在自己线程上枚举出来的 HID 设备（放在同一条线程里扫，
     /// 避免和报文解析并发改设备表）。
     /// </summary>
     public static bool Start(IntPtr uiHwnd, out string detail, out List<RawHidTouch.HidDeviceInfo> devices)
+        => Start(uiHwnd, registerMouse: true, out detail, out devices);
+
+    /// <summary>
+    /// 启动输入线程并等它完成注册。
+    /// <para><paramref name="registerMouse"/>=false 时只注册 0x0D 数字化器系列，不碰 RAWMOUSE。
+    /// 宿主若自己已有完整的鼠标/触摸提升处理（如 WPF 宿主），注册 RAWMOUSE 只会造成两边争抢，
+    /// 这时传 false，触摸解析链路完全不受影响。</para>
+    /// <paramref name="devices"/> 是它在自己线程上枚举出来的 HID 设备（放在同一条线程里扫，
+    /// 避免和报文解析并发改设备表）。
+    /// </summary>
+    public static bool Start(IntPtr uiHwnd, bool registerMouse, out string detail,
+        out List<RawHidTouch.HidDeviceInfo> devices)
     {
         ManualResetEventSlim signal;
         lock (Gate)
@@ -92,6 +105,7 @@ internal static class InputThread
                 devices = new List<RawHidTouch.HidDeviceInfo>(_devices);
                 return _startOk;
             }
+            _registerMouse = registerMouse;
             _uiHwnd = uiHwnd;
             _stopping = false;
             _startOk = false;
@@ -126,7 +140,7 @@ internal static class InputThread
             _stopping = true;
         }
 
-        _ = Win32.PostThreadMessageW(_threadId, 0x0012 /* WM_QUIT */, IntPtr.Zero, IntPtr.Zero);
+        _ = RawInputWin32.PostThreadMessageW(_threadId, RawInputWin32.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
         thread.Join(500);
 
         lock (Gate)
@@ -170,31 +184,31 @@ internal static class InputThread
             _wakeQueued = true;
         }
         if (wake && _uiHwnd != IntPtr.Zero)
-            _ = Win32.PostMessageW(_uiHwnd, (uint)WakeMessage, IntPtr.Zero, IntPtr.Zero);
+            _ = RawInputWin32.PostMessageW(_uiHwnd, (uint)WakeMessage, IntPtr.Zero, IntPtr.Zero);
     }
 
     private static void ThreadProc()
     {
-        _threadId = Win32.GetCurrentThreadId();
-        IntPtr instance = Win32.GetModuleHandleW(null);
+        _threadId = RawInputWin32.GetCurrentThreadId();
+        IntPtr instance = RawInputWin32.GetModuleHandleW(null);
         string detail;
         bool ok;
 
-        var wc = new Win32.WNDCLASS
+        var wc = new RawInputWin32.WNDCLASS
         {
             lpfnWndProc = System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(StaticWndProc),
             hInstance = instance,
             lpszClassName = ClassName,
         };
-        if (Win32.RegisterClassW(ref wc) == 0)
+        if (RawInputWin32.RegisterClassW(ref wc) == 0)
         {
             // 类名冲突不致命：重复启动时窗口仍能创建。
-            Log.Write($"[输入线程] RegisterClass err={Marshal.GetLastWin32Error()}（继续尝试建窗口）");
+            RawInputDiagnostics.Write($"[输入线程] RegisterClass err={Marshal.GetLastWin32Error()}（继续尝试建窗口）");
         }
 
         // 普通隐藏窗口：RawInput 的 WM_INPUT 需要一个真实顶层窗口，
         // message-only 窗口在部分系统上收不到报文。
-        _hwnd = Win32.CreateWindowExW(0, ClassName, "TouchSuite Input", Win32.WS_POPUP,
+        _hwnd = RawInputWin32.CreateWindowExW(0, ClassName, "TouchSuite Input", RawInputWin32.WS_POPUP,
             0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
 
         if (_hwnd == IntPtr.Zero)
@@ -205,7 +219,10 @@ internal static class InputThread
         else
         {
             bool hid = RawHidTouch.Register(_hwnd, out int hidError);
-            bool mouse = RawMouseInput.Register(_hwnd, out int mouseError);
+            bool mouse = true;
+            int mouseError = 0;
+            if (_registerMouse)
+                mouse = RawMouseInput.Register(_hwnd, out mouseError);
             detail = hid
                 ? (mouse ? "" : $"鼠标注册失败 err={mouseError}")
                 : $"触摸注册失败 err={hidError}";
@@ -214,7 +231,8 @@ internal static class InputThread
             List<RawHidTouch.HidDeviceInfo> devices = hid ? RawHidTouch.Scan() : new();
             lock (Gate)
                 _devices = devices;
-            Log.Write($"[输入线程] 窗口=0x{_hwnd.ToInt64():X} 触摸={hid} 鼠标={mouse} {detail}");
+            RawInputDiagnostics.Write($"[输入线程] 窗口=0x{_hwnd.ToInt64():X} 触摸={hid} "
+                + $"鼠标={(_registerMouse ? mouse.ToString() : "跳过")} {detail}");
         }
 
         lock (Gate)
@@ -229,15 +247,15 @@ internal static class InputThread
 
         while (!_stopping)
         {
-            int ret = Win32.GetMessageW(out Win32.MSG msg, IntPtr.Zero, 0, 0);
+            int ret = RawInputWin32.GetMessageW(out RawInputWin32.MSG msg, IntPtr.Zero, 0, 0);
             if (ret <= 0)
                 break;
-            if (msg.message == Win32.WM_INPUT)
+            if (msg.message == RawInputWin32.WM_INPUT)
                 HandleRawInput(msg.lParam);
             else
             {
-                _ = Win32.TranslateMessage(ref msg);
-                _ = Win32.DispatchMessageW(ref msg);
+                _ = RawInputWin32.TranslateMessage(ref msg);
+                _ = RawInputWin32.DispatchMessageW(ref msg);
             }
         }
 
@@ -245,7 +263,7 @@ internal static class InputThread
         RawHidTouch.Unregister();
         if (_hwnd != IntPtr.Zero)
         {
-            _ = Win32.DestroyWindow(_hwnd);
+            _ = RawInputWin32.DestroyWindow(_hwnd);
             _hwnd = IntPtr.Zero;
         }
     }
@@ -275,7 +293,7 @@ internal static class InputThread
         catch (Exception ex)
         {
             // 非托管窗口过程的边界：异常不能逃出去。
-            Log.Write($"[输入线程] WM_INPUT 解析异常：{ex}");
+            RawInputDiagnostics.Write($"[输入线程] WM_INPUT 解析异常：{ex}");
         }
     }
 
@@ -287,14 +305,14 @@ internal static class InputThread
         IntPtr unknown = RawHidTouch.LastUnknownDevice;
         RawHidTouch.LastUnknownDevice = IntPtr.Zero;
         List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
-        Log.Write($"[输入线程] 未登记设备 0x{unknown.ToInt64():X} → 重扫，设备数={devices.Count}");
+        RawInputDiagnostics.Write($"[输入线程] 未登记设备 0x{unknown.ToInt64():X} → 重扫，设备数={devices.Count}");
     }
 
-    private static readonly Win32.WndProc StaticWndProc = WindowProc;
+    private static readonly RawInputWin32.WndProc StaticWndProc = WindowProc;
 
     private static IntPtr WindowProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam)
     {
         // 消息循环自己处理 WM_INPUT，这里不会被用到；其余交回系统。
-        return Win32.DefWindowProcW(hwnd, msg, wParam, lParam);
+        return RawInputWin32.DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }

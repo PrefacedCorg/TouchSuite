@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using TouchSuite.RawInput;
 
 namespace TouchSuite.HidTouchBridge;
 
@@ -29,11 +30,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private readonly ToolStripMenuItem _autoItem;
     private readonly ToolStripMenuItem _verboseItem;
 
-    /// <summary>当前枚举到的全部 HID 顶层集合（本上下文拥有其生命周期）。</summary>
-    private List<RawHidTouch.TouchDevice> _devices;
+    /// <summary>当前枚举到的全部 HID 触摸集合。</summary>
+    private List<RawHidTouch.HidDeviceInfo> _devices;
 
     /// <summary>当前转发中的触摸屏（可为 null：设备掉了且没重扫到）。</summary>
-    private RawHidTouch.TouchDevice? _device;
+    private RawHidTouch.HidDeviceInfo? _device;
 
     private bool _forwarding = true;   // 转发开关：false = 停止转发（不注入）
     /// <summary>全量日志开关：true = 逐帧记录触点/坐标/注入结果。</summary>
@@ -49,8 +50,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     public TrayApplicationContext(
         SyntheticPointerInjector injector,
-        List<RawHidTouch.TouchDevice> devices,
-        RawHidTouch.TouchDevice initialDevice,
+        List<RawHidTouch.HidDeviceInfo> devices,
+        RawHidTouch.HidDeviceInfo initialDevice,
         MonitorInfo monitor,
         Options opt,
         Config cfg)
@@ -64,7 +65,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _gateOriginal = TouchGate.Read();   // 只读，不改
 
         _msgWindow = new InputWindow { WmInput = OnWmInput };
-        if (!RawHidTouch.Register(_msgWindow.Handle, initialDevice.UsagePage, initialDevice.Usage))
+        if (!RawHidTouch.RegisterUsage(_msgWindow.Handle, initialDevice.UsagePage, initialDevice.Usage))
             throw new InvalidOperationException("RegisterRawInputDevices 失败（无法接收 HID 原始输入）。");
 
         _statusItem = new ToolStripMenuItem("状态：初始化…") { Enabled = false };
@@ -178,20 +179,25 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         if (!_forwarding || _device is null)
             return;
-        if (!RawHidTouch.TryGetHidData(lParam, out IntPtr hdev, out byte[][] reports))
-            return;
-        if (hdev != _device.RawHandle)
+        if (!RawHidTouch.TryReadFrames(lParam, out List<RawHidTouch.RawFrame> frames))
             return;
 
-        foreach (byte[] report in reports)
+        foreach (RawHidTouch.RawFrame frame in frames)
         {
-            RawHidTouch.Frame frame = RawHidTouch.Decode(_device, report);
+            // 只处理当前转发设备；同一 usage 下的其它设备报文直接忽略。
+            if (frame.DeviceHandle != _device.Handle)
+                continue;
+
             var actives = new List<(int ContactId, int X, int Y)>(frame.Contacts.Count);
             var nowActive = new HashSet<int>();
             var detail = _verbose ? new List<string>(frame.Contacts.Count) : null;
 
-            foreach (RawHidTouch.Contact c in frame.Contacts)
+            foreach (RawHidTouch.RawContact c in frame.Contacts)
             {
+                // 抬手补位帧里的 Down=false 触点不参与注入；它们只用于让上层画末点。
+                if (!c.Down)
+                    continue;
+
                 // 用触点槽位（Link）当 pointerId：同一次按下内稳定、天然唯一，规避设备 CID 复用/恒 0 的坑
                 int px = _monitor.Left + (int)Math.Round(c.Nx * (_monitor.Width - 1));
                 int py = _monitor.Top + (int)Math.Round(c.Ny * (_monitor.Height - 1));
@@ -202,10 +208,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 {
                     // 诊断：按下时把「原始 HID 坐标 → 归一化 → 最终屏幕像素」都记下来，
                     // 一跑一看就知道点到底落在哪、有没有真正的 DOWN。
-                    Log.Write($"DOWN L{c.Link} cid={c.ContactId} raw=({c.XRaw},{c.YRaw}) "
+                    Log.Write($"DOWN L{c.Link} cid={c.ContactId} raw=({c.XLogical},{c.YLogical}) "
                         + $"norm=({c.Nx:0.###},{c.Ny:0.###}) screen=({px},{py})");
                 }
-                detail?.Add($"L{c.Link} cid={c.ContactId} raw=({c.XRaw},{c.YRaw}) screen=({px},{py})");
+                detail?.Add($"L{c.Link} cid={c.ContactId} raw=({c.XLogical},{c.YLogical}) screen=({px},{py})");
             }
 
             foreach (int link in _activeLinks.Where(l => !nowActive.Contains(l)).ToList())
@@ -220,7 +226,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
             // 全量日志：逐帧记录（含空帧），便于把「看到的动作」和「实际注入」对齐
             if (detail is not null)
             {
-                Log.Write($"帧 {_frames} 报告接触数={frame.ContactCount} 按下={frame.Contacts.Count} "
+                Log.Write($"帧 {_frames} 报告接触数={frame.ContactCount} 按下={nowActive.Count} "
                     + $"活动={_injector.ActiveCount} 注入={_injector.InjectedFrames} 失败={_injector.FailedFrames}"
                     + (detail.Count > 0 ? " | " + string.Join(" | ", detail) : ""));
             }
@@ -229,18 +235,18 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     // ================= 转发设备 =================
 
-    private void BuildDeviceMenu(RawHidTouch.TouchDevice? selected)
+    private void BuildDeviceMenu(RawHidTouch.HidDeviceInfo? selected)
     {
         _deviceMenu.DropDownItems.Clear();
 
-        List<RawHidTouch.TouchDevice> candidates = _devices.Where(d => d.Links.Count > 0).ToList();
+        List<RawHidTouch.HidDeviceInfo> candidates = _devices.Where(d => d.LinkCount > 0).ToList();
         if (candidates.Count == 0)
         {
             _deviceMenu.DropDownItems.Add(new ToolStripMenuItem("（无可转发的设备：无带 X/Y 的触摸集合）") { Enabled = false });
         }
         else
         {
-            foreach (RawHidTouch.TouchDevice d in candidates)
+            foreach (RawHidTouch.HidDeviceInfo d in candidates)
             {
                 var item = new ToolStripMenuItem(DeviceLabel(d))
                 {
@@ -249,7 +255,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 };
                 item.Click += (s, _) =>
                 {
-                    if (((ToolStripMenuItem)s!).Tag is RawHidTouch.TouchDevice dev)
+                    if (((ToolStripMenuItem)s!).Tag is RawHidTouch.HidDeviceInfo dev)
                         SelectDevice(dev);
                 };
                 _deviceMenu.DropDownItems.Add(item);
@@ -260,10 +266,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _deviceMenu.DropDownItems.Add(new ToolStripMenuItem("重新扫描设备", null, (_, _) => RescanDevices()));
     }
 
-    private static string DeviceLabel(RawHidTouch.TouchDevice d)
-        => $"{d.TlcLabel} · {d.Links.Count} 槽位{(d.IsTouch ? "" : "（非触摸）")} · {RawHidTouch.ShortPath(d.Path)}";
+    private static string DeviceLabel(RawHidTouch.HidDeviceInfo d)
+        => $"{d.TlcLabel} · {d.LinkCount} 槽位 · {RawHidTouch.ShortPath(d.Name)}";
 
-    private void SelectDevice(RawHidTouch.TouchDevice dev)
+    private void SelectDevice(RawHidTouch.HidDeviceInfo dev)
     {
         if (ReferenceEquals(dev, _device))
             return;
@@ -271,43 +277,41 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _injector.ReleaseAll();   // 切换前抬起旧设备的触点，避免卡键
         _activeLinks.Clear();
         _device = dev;
-        RawHidTouch.Register(_msgWindow.Handle, dev.UsagePage, dev.Usage);
+        RawHidTouch.RegisterUsage(_msgWindow.Handle, dev.UsagePage, dev.Usage);
 
         foreach (ToolStripItem it in _deviceMenu.DropDownItems)
         {
-            if (it is ToolStripMenuItem mi && mi.Tag is RawHidTouch.TouchDevice)
+            if (it is ToolStripMenuItem mi && mi.Tag is RawHidTouch.HidDeviceInfo)
                 mi.Checked = ReferenceEquals(mi.Tag, dev);
         }
 
-        Log.Write($"切换转发设备：{dev.TlcLabel} {RawHidTouch.ShortPath(dev.Path)}（槽位 {dev.Links.Count}，触摸={dev.IsTouch}）");
+        Log.Write($"切换转发设备：{dev.TlcLabel} {RawHidTouch.ShortPath(dev.Name)}（槽位 {dev.LinkCount}）");
         if (_cfg.RememberDevice(dev))
             _cfg.Save();                     // 记住这次选择，下次启动沿用
-        _tray.ShowBalloonTip(3000, "转发设备", "已切换到：\n" + RawHidTouch.ShortPath(dev.Path), ToolTipIcon.Info);
+        _tray.ShowBalloonTip(3000, "转发设备", "已切换到：\n" + RawHidTouch.ShortPath(dev.Name), ToolTipIcon.Info);
         RefreshStatus();
     }
 
     /// <summary>重新枚举 HID（设备热插拔后句柄会变），尽量保持原设备，否则挑最优。</summary>
     private void RescanDevices()
     {
-        string oldPath = _device?.Path ?? "";
+        string oldPath = _device?.Name ?? "";
         _injector.ReleaseAll();
         _activeLinks.Clear();
 
-        foreach (RawHidTouch.TouchDevice d in _devices)
-            d.Dispose();
         _devices = RawHidTouch.Scan();
 
-        RawHidTouch.TouchDevice? keep =
-            _devices.FirstOrDefault(x => x.Path == oldPath && x.Links.Count > 0)
-            ?? _devices.Where(x => x.IsTouch && x.Links.Count > 0).OrderByDescending(x => x.Links.Count).FirstOrDefault()
-            ?? _devices.FirstOrDefault(x => x.Links.Count > 0);
+        RawHidTouch.HidDeviceInfo? keep =
+            _devices.FirstOrDefault(x => x.Name == oldPath && x.LinkCount > 0)
+            ?? _devices.Where(x => x.LinkCount > 0).OrderByDescending(x => x.LinkCount).FirstOrDefault()
+            ?? _devices.FirstOrDefault(x => x.LinkCount > 0);
 
-        _device = null;                 // 旧引用已释放，先失效
+        _device = null;                 // 旧引用先失效，SelectDevice 会按新枚举重新绑定
         BuildDeviceMenu(keep);
         if (keep is not null)
             SelectDevice(keep);
 
-        Log.Write($"重新扫描：HID 顶层集合 {_devices.Count} 个，转发 {(_device is null ? "（无）" : RawHidTouch.ShortPath(_device.Path))}");
+        Log.Write($"重新扫描：HID 触摸集合 {_devices.Count} 个，转发 {(_device is null ? "（无）" : RawHidTouch.ShortPath(_device.Name))}");
         RefreshStatus();
     }
 
@@ -389,7 +393,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     // ================= 状态 / 退出 =================
 
-    private string DeviceName() => _device is null ? "（无）" : RawHidTouch.ShortPath(_device.Path);
+    private string DeviceName() => _device is null ? "（无）" : RawHidTouch.ShortPath(_device.Name);
 
     private string StatusText(bool detailed = false)
     {
@@ -432,9 +436,6 @@ internal sealed class TrayApplicationContext : ApplicationContext
             _injector.Dispose();
             _tray.Dispose();
             _msgWindow.Dispose();
-
-            foreach (RawHidTouch.TouchDevice d in _devices)
-                d.Dispose();
             _devices.Clear();
         }
         catch (Exception ex)

@@ -19,6 +19,9 @@
 
   <ItemGroup>
     <ProjectReference Include="..\TouchSuite.App\TouchSuite.App.csproj" />
+    <!-- RawInput 共享库：宿主（net6 / net10 两条腿）与 Core 引用同一份实现。
+         AOT 发布 Core 时会自动把该库一起编译进原生核心。 -->
+    <ProjectReference Include="..\TouchSuite.RawInput\TouchSuite.RawInput.csproj" />
   </ItemGroup>
 
   <!-- net10 目标直接依赖 AOT 画布核心（只用于依赖/构建顺序，不引用它的托管输出） -->
@@ -31,9 +34,12 @@
 
   <!--
     画布实现（DCompInkLayer / InkSurfaceWindow / StrokeModeler / 几何 / Interop 下的
-    D2D·DComp 互操作 / Input 的触点解析）只归 TouchSuite.Ink.Core 所有：Core 用它编 NativeAOT 原生库，
-    宿主在这里按文件链接同一份源码编托管回退实现——有 AOT 原生核心时走 P/Invoke（快），
-    没有时（本机没装 MSVC 链接器、原生核心没发布）托管实现直接跑，画布照样能画。
+    D2D·DComp 互操作 / Input 下剩余的跟踪日志与鼠标路由）只归 TouchSuite.Ink.Core 所有：
+    Core 用它编 NativeAOT 原生库，宿主在这里按文件链接同一份源码编托管回退实现——
+    有 AOT 原生核心时走 P/Invoke（快），没有时（本机没装 MSVC 链接器、原生核心没发布）
+    托管实现直接跑，画布照样能画。
+    RawInput 报文解析（HID 触摸 / RAWMOUSE / 输入线程 / 触点合成）在 TouchSuite.RawInput
+    共享库里，由宿主与 Core 通过 ProjectReference 共用。
     两份是不同的程序集，不冲突；但源码只有一份，宿主目录里不再有副本。
   -->
   <ItemGroup>
@@ -66,6 +72,8 @@
     <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Settings\\*.cs" />
     <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\Log.cs" />
     <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.Ink.Core\\InkSurfaceWindow.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.RawInput\\*.cs" />
+    <InkCoreSource Include="$(MSBuildThisFileDirectory)..\\TouchSuite.RawInput\\TouchSuite.RawInput.csproj" />
     <InkCoreSource Include="$(AotCoreProject)" />
   </ItemGroup>
 

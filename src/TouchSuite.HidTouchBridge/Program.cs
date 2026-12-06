@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using TouchSuite.RawInput;
 
 namespace TouchSuite.HidTouchBridge;
 
@@ -65,102 +66,94 @@ internal static class Program
         Log.Write($"===== 启动 ===== args=[{string.Join(" ", args)}] 管理员={Elevation.IsElevated()}");
 
         List<MonitorInfo> monitors = MonitorMap.Enumerate();
-        List<RawHidTouch.TouchDevice> devices = RawHidTouch.Scan();
-        bool trayOwnsDevices = false;   // 托盘接管设备生命周期后，这里不再负责释放
-        try
+        // 桥只取坐标/压感：不要求设备上报宽高；没有 TipSwitch 的槽位按 InRange 判活；
+        // 不做「接触数 > 槽位数」的延迟合并（保持旧桥逐个子报文转发的行为）。
+        RawHidTouch.RequireContactSize = false;
+        RawHidTouch.UseInRangeWhenNoTip = true;
+        RawHidTouch.OverflowMergeEnabled = false;
+        List<RawHidTouch.HidDeviceInfo> devices = RawHidTouch.Scan();
+        if (opt.List)
         {
-            if (opt.List)
-            {
-                Cli.Output(BuildListText(monitors, devices));
-                return 0;
-            }
-
-            if (monitors.Count == 0)
-            {
-                Cli.Error("未枚举到显示器。");
-                return 1;
-            }
-
-            Config cfg = Config.Load();
-
-            // 选设备优先级：命令行 --device > 上次记住的那块 > 自动挑（触点槽位最多）
-            RawHidTouch.TouchDevice? target = opt.Device is not null
-                ? PickDevice(devices, opt.Device)
-                : cfg.FindRemembered(devices) ?? PickDevice(devices, null);
-            if (target is null)
-            {
-                Cli.Error(opt.Device is null
-                    ? "未找到触摸类 HID 设备（可用 --device <路径子串> 指定，或 --list 查看）。"
-                    : $"未找到匹配 \"{opt.Device}\" 的设备（--list 查看可用设备）。");
-                return 1;
-            }
-            if (opt.Device is null && cfg.DevicePath is not null && target.Path == cfg.DevicePath)
-                Log.Write("沿用上次记住的转发设备。");
-            if (target.Links.Count == 0)
-            {
-                Cli.Error($"设备 {RawHidTouch.ShortPath(target.Path)} 没有声明任何带 X/Y 的触点槽位，无法解码。");
-                return 1;
-            }
-
-            int monitorIndex = Compat.Clamp(opt.Monitor, 0, monitors.Count - 1);
-            MonitorInfo monitor = monitors[monitorIndex];
-
-            Log.Write($"设备：{target.TlcLabel} {RawHidTouch.ShortPath(target.Path)}（槽位 {target.Links.Count}，触摸={target.IsTouch}）");
-            Log.Write($"显示器：{monitor}；最大触点={opt.MaxContacts}；接触面积={opt.ContactPx}px");
-
-            // 不在这里自动改注册表 —— 关闭「原有触摸」(TouchGate=0) 只由托盘菜单触发。
-
-            // ---- 注入器 ----
-            using var injector = new SyntheticPointerInjector(opt.MaxContacts, opt.Feedback, opt.ContactPx, opt.DryRun);
-            if (!injector.Initialize())
-            {
-                Cli.Error($"初始化触摸注入失败：{injector.LastErrorText}{Environment.NewLine}"
-                    + "提示：需要运行在交互式桌面会话（已登录、未锁屏）中。");
-                return 1;
-            }
-            Log.Write($"注入接口：{injector.ApiName}");
-
-            // ---- 托盘常驻：隐藏消息窗收 HID，注入合成指针 ----
-            TrayApplicationContext tray;
-            try
-            {
-                tray = new TrayApplicationContext(injector, devices, target, monitor, opt, cfg);
-                trayOwnsDevices = true;   // 之后由托盘负责在切换/退出时释放设备
-            }
-            catch (Exception ex)
-            {
-                Cli.Error("托盘/原始输入初始化失败：" + ex.Message);
-                return 1;
-            }
-
-            using (tray)
-            {
-                if (Cli.HasConsole)
-                {
-                    Console.CancelKeyPress += (_, e) =>
-                    {
-                        e.Cancel = true;
-                        tray.RequestExit();
-                    };
-                }
-
-                Application.Run(tray);
-            }
-
+            Cli.Output(BuildListText(monitors, devices));
             return 0;
         }
-        finally
+
+        if (monitors.Count == 0)
         {
-            if (!trayOwnsDevices)
-            {
-                foreach (RawHidTouch.TouchDevice d in devices)
-                    d.Dispose();
-            }
+            Cli.Error("未枚举到显示器。");
+            return 1;
         }
+
+        Config cfg = Config.Load();
+
+        // 选设备优先级：命令行 --device > 上次记住的那块 > 自动挑（触点槽位最多）
+        RawHidTouch.HidDeviceInfo? target = opt.Device is not null
+            ? PickDevice(devices, opt.Device)
+            : cfg.FindRemembered(devices) ?? PickDevice(devices, null);
+        if (target is null)
+        {
+            Cli.Error(opt.Device is null
+                ? "未找到触摸类 HID 设备（可用 --device <路径子串> 指定，或 --list 查看）。"
+                : $"未找到匹配 \"{opt.Device}\" 的设备（--list 查看可用设备）。");
+            return 1;
+        }
+        if (opt.Device is null && cfg.DevicePath is not null && target.Name == cfg.DevicePath)
+            Log.Write("沿用上次记住的转发设备。");
+        if (target.LinkCount == 0)
+        {
+            Cli.Error($"设备 {RawHidTouch.ShortPath(target.Name)} 没有声明任何带 X/Y 的触点槽位，无法解码。");
+            return 1;
+        }
+
+        int monitorIndex = Compat.Clamp(opt.Monitor, 0, monitors.Count - 1);
+        MonitorInfo monitor = monitors[monitorIndex];
+
+        Log.Write($"设备：{target.TlcLabel} {RawHidTouch.ShortPath(target.Name)}（槽位 {target.LinkCount}）");
+        Log.Write($"显示器：{monitor}；最大触点={opt.MaxContacts}；接触面积={opt.ContactPx}px");
+
+        // 不在这里自动改注册表 —— 关闭「原有触摸」(TouchGate=0) 只由托盘菜单触发。
+
+        // ---- 注入器 ----
+        using var injector = new SyntheticPointerInjector(opt.MaxContacts, opt.Feedback, opt.ContactPx, opt.DryRun);
+        if (!injector.Initialize())
+        {
+            Cli.Error($"初始化触摸注入失败：{injector.LastErrorText}{Environment.NewLine}"
+                + "提示：需要运行在交互式桌面会话（已登录、未锁屏）中。");
+            return 1;
+        }
+        Log.Write($"注入接口：{injector.ApiName}");
+
+        // ---- 托盘常驻：隐藏消息窗收 HID，注入合成指针 ----
+        TrayApplicationContext tray;
+        try
+        {
+            tray = new TrayApplicationContext(injector, devices, target, monitor, opt, cfg);
+        }
+        catch (Exception ex)
+        {
+            Cli.Error("托盘/原始输入初始化失败：" + ex.Message);
+            return 1;
+        }
+
+        using (tray)
+        {
+            if (Cli.HasConsole)
+            {
+                Console.CancelKeyPress += (_, e) =>
+                {
+                    e.Cancel = true;
+                    tray.RequestExit();
+                };
+            }
+
+            Application.Run(tray);
+        }
+
+        return 0;
     }
 
     /// <summary>选设备：给了 --device 就按路径子串匹配；否则挑「触点槽位最多」的触摸类设备。</summary>
-    private static RawHidTouch.TouchDevice? PickDevice(List<RawHidTouch.TouchDevice> devices, string? filter)
+    private static RawHidTouch.HidDeviceInfo? PickDevice(List<RawHidTouch.HidDeviceInfo> devices, string? filter)
     {
         if (devices.Count == 0)
             return null;
@@ -168,33 +161,33 @@ internal static class Program
         if (!string.IsNullOrEmpty(filter))
         {
             return devices.FirstOrDefault(d =>
-                       d.Path.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
+                       d.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)
                    ?? devices.FirstOrDefault(d =>
-                       RawHidTouch.ShortPath(d.Path).IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0);
+                       RawHidTouch.ShortPath(d.Name).IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0);
         }
 
-        RawHidTouch.TouchDevice? best = null;
-        foreach (RawHidTouch.TouchDevice d in devices)
+        RawHidTouch.HidDeviceInfo? best = null;
+        foreach (RawHidTouch.HidDeviceInfo d in devices)
         {
-            if (!d.IsTouch || d.Links.Count == 0)
+            if (d.LinkCount == 0)
                 continue;
-            if (best is null || d.Links.Count > best.Links.Count)
+            if (best is null || d.LinkCount > best.LinkCount)
                 best = d;
         }
-        return best ?? devices.FirstOrDefault(d => d.IsTouch) ?? devices[0];
+        return best ?? devices.FirstOrDefault();
     }
 
-    private static string BuildListText(List<MonitorInfo> monitors, List<RawHidTouch.TouchDevice> devices)
+    private static string BuildListText(List<MonitorInfo> monitors, List<RawHidTouch.HidDeviceInfo> devices)
     {
         var sb = new StringBuilder();
         sb.AppendLine("显示器：");
         foreach (MonitorInfo m in monitors)
             sb.AppendLine("  " + m);
-        sb.AppendLine($"HID 顶层集合 {devices.Count} 个（触摸类 {devices.Count(d => d.IsTouch)}）：");
+        sb.AppendLine($"HID 触摸集合 {devices.Count} 个：");
         for (int i = 0; i < devices.Count; i++)
         {
-            RawHidTouch.TouchDevice d = devices[i];
-            sb.AppendLine($"  [{i + 1}] {d.TlcLabel} 触摸={d.IsTouch} 触点槽位={d.Links.Count} {RawHidTouch.ShortPath(d.Path)}");
+            RawHidTouch.HidDeviceInfo d = devices[i];
+            sb.AppendLine($"  [{i + 1}] {d.TlcLabel} 触点槽位={d.LinkCount} {RawHidTouch.ShortPath(d.Name)}");
         }
         return sb.ToString();
     }

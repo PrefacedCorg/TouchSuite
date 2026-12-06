@@ -25,6 +25,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- RawInput 枚举/注册/帧解码统一走共享库；本工具只保留合成指针注入与托盘业务。 -->
+    <ProjectReference Include="..\TouchSuite.RawInput\TouchSuite.RawInput.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- 没装 .NET Framework 目标包的机器也能编译 -->
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
     <!-- net462 无内置 ValueTuple（C# 元组需要） -->

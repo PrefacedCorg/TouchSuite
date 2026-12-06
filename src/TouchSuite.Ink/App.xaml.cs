@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Collections.Generic;
+using TouchSuite.RawInput;
 
 namespace TouchSuite.Ink;
 
@@ -49,6 +50,9 @@ public partial class App : Application
         Log.Write($"系统: {Environment.OSVersion}  .NET {Environment.Version}  64位={Environment.Is64BitProcess}");
         Log.Write($"参数: [{string.Join(' ', e.Args)}]  selftest={SelfTest} inputprobe={InputProbe} "
                 + $"inputtrace={InputTraceEnabled}");
+
+        // RawInput 共享库不依赖宿主的日志实现，这里把它的诊断输出接到 Ink 的日志文件。
+        RawInputDiagnostics.Sink = Log.Write;
 
         if (InputTraceEnabled)
         {

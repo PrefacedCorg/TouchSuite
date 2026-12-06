@@ -1,4 +1,5 @@
 using System.Text;
+using TouchSuite.RawInput;
 
 namespace TouchSuite.HidTouchBridge;
 
@@ -77,12 +78,12 @@ internal sealed class Config
     }
 
     /// <summary>记住某块设备；返回是否与已记录的值不同（用于避免无谓写盘）。</summary>
-    public bool RememberDevice(RawHidTouch.TouchDevice d)
+    public bool RememberDevice(RawHidTouch.HidDeviceInfo d)
     {
-        bool changed = DevicePath != d.Path
+        bool changed = DevicePath != d.Name
             || DeviceUsagePage != d.UsagePage
             || DeviceUsage != d.Usage;
-        DevicePath = d.Path;
+        DevicePath = d.Name;
         DeviceUsagePage = d.UsagePage;
         DeviceUsage = d.Usage;
         return changed;
@@ -111,24 +112,24 @@ internal sealed class Config
     }
 
     /// <summary>在已枚举设备里找上次记住的那块；找不到返回 null（交回自动挑选）。</summary>
-    public RawHidTouch.TouchDevice? FindRemembered(List<RawHidTouch.TouchDevice> devices)
+    public RawHidTouch.HidDeviceInfo? FindRemembered(List<RawHidTouch.HidDeviceInfo> devices)
     {
         string? path = DevicePath;
         if (path is null || path.Length == 0)
             return null;
 
-        RawHidTouch.TouchDevice? exact = devices.FirstOrDefault(d => d.Path == path && d.Links.Count > 0);
+        RawHidTouch.HidDeviceInfo? exact = devices.FirstOrDefault(d => d.Name == path && d.LinkCount > 0);
         if (exact is not null)
             return exact;
 
         // 路径变了（换口 / 重枚举）时退化匹配：同 VID&PID 段 + 同顶层集合，且唯一
         string vidpid = ExtractVidPid(path);
-        List<RawHidTouch.TouchDevice> byTlc = devices
-            .Where(d => d.Links.Count > 0
+        List<RawHidTouch.HidDeviceInfo> byTlc = devices
+            .Where(d => d.LinkCount > 0
                         && d.UsagePage == DeviceUsagePage
                         && d.Usage == DeviceUsage
                         && (vidpid.Length == 0
-                            || ExtractVidPid(d.Path).Equals(vidpid, StringComparison.OrdinalIgnoreCase)))
+                            || ExtractVidPid(d.Name).Equals(vidpid, StringComparison.OrdinalIgnoreCase)))
             .ToList();
         return byTlc.Count == 1 ? byTlc[0] : null;
     }

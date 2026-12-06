@@ -17,4 +17,9 @@
     <CheckEolTargetFramework>false</CheckEolTargetFramework>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- 实时 RawInput 解析统一走共享库；校准向导只保留设备能力表与 mm/分组适配。 -->
+    <ProjectReference Include="..\TouchSuite.RawInput\TouchSuite.RawInput.csproj" />
+  </ItemGroup>
+
 </Project>

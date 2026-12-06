@@ -19,6 +19,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- RawInput 注册与 WM_INPUT 解包统一走共享库；本工具只保留报告描述符/能力表的诊断解析。 -->
+    <ProjectReference Include="..\TouchSuite.RawInput\TouchSuite.RawInput.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- 没装 .NET Framework 目标包的机器也能编译 -->
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
     <!-- net462 无内置 ValueTuple（C# 元组需要） -->
