@@ -18,11 +18,13 @@ public sealed class ContactTracker
 
     /// <summary>一帧里的一根触点（来自 RawInput）。Transport = LinkCollection 槽位，只当容器。</summary>
     public readonly record struct TrackIn(int Transport, bool HasCid, int ContactId, bool Down,
-        float X, float Y, float W, float H, float Pressure01);
+        float X, float Y, float W, float H, float Pressure01,
+        int RawW = 0, int RawH = 0);
 
     /// <summary>合成后交给上层的"手指事件"。StableId 在按下→抬起期间保持不变，且恒 &gt;= 1（0 留给鼠标）。</summary>
     public readonly record struct ContactEvent(int StableId, Kind Kind,
-        float X, float Y, float W, float H, float Pressure01);
+        float X, float Y, float W, float H, float Pressure01,
+        int RawW = 0, int RawH = 0);
 
     private const int MedianWindow = 5;
 
@@ -103,6 +105,8 @@ public sealed class ContactTracker
         public int Cid;
         public int Transport = -1;
         public float X, Y, Pressure01;
+        /// <summary>最近一帧设备上报的原始宽/高计数（未做量程换算，调试用）。</summary>
+        public int RawW, RawH;
         /// <summary>上一次采样位置（判断最近是否静止）；Samples=已收到的采样数。</summary>
         public float PrevX, PrevY;
         public int Samples;
@@ -483,6 +487,8 @@ public sealed class ContactTracker
         t.PrevY = c.Y;
         t.Samples = 1;
         t.Pressure01 = c.Pressure01;
+        t.RawW = c.RawW;
+        t.RawH = c.RawH;
         t.Ws.Enqueue(c.W);
         t.Hs.Enqueue(c.H);
     }
@@ -496,6 +502,8 @@ public sealed class ContactTracker
         t.Y = c.Y;
         t.Samples++;
         t.Pressure01 = c.Pressure01;
+        t.RawW = c.RawW;
+        t.RawH = c.RawH;
         Push(t.Ws, c.W);
         Push(t.Hs, c.H);
     }
@@ -517,7 +525,7 @@ public sealed class ContactTracker
     }
 
     private static ContactEvent Event(Track t, Kind kind) =>
-        new(t.StableId, kind, t.X, t.Y, Median(t.Ws), Median(t.Hs), t.Pressure01);
+        new(t.StableId, kind, t.X, t.Y, Median(t.Ws), Median(t.Hs), t.Pressure01, t.RawW, t.RawH);
 
     /// <summary>按身份优先级找轨道：CID 可用时直接用 CID（0 也算）；否则位置最近邻（同槽位视为弱证据，优先）。</summary>
     private Track? Match(TrackIn c, HashSet<int> taken, HashSet<int> dupCids, bool relaxed = false)
