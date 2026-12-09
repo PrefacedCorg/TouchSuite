@@ -53,6 +53,9 @@ public static class InputThread
     private const string ClassName = "TouchSuiteInput";
     private const int MaxQueue = 512;
 
+    /// <summary>要求输入线程重新注册 raw input 的窗口消息（仅进程内使用）。</summary>
+    private const int ReRegisterMessage = 0x8000 + 0x5A3;
+
     /// <summary>输入线程有新数据时 Post 给 UI 线程的消息。</summary>
     public static readonly int WakeMessage = RegisterWakeMessage();
 
@@ -151,6 +154,42 @@ public static class InputThread
             Queue.Clear();
             _wakeQueued = false;
         }
+    }
+
+    /// <summary>
+    /// 请求输入线程重新注册 0x0D 数字化器（不停止线程、不清空触点表）。
+    /// 同进程的其它窗口创建/激活时可能把同一设备类的 raw input 注册抢过去
+    /// （Windows 每个设备类在进程内只允许注册一个窗口），重新注册即可抢回。
+    /// 返回 false 表示输入线程未运行或消息投递失败。
+    /// </summary>
+    public static bool RequestReRegister()
+    {
+        IntPtr hwnd;
+        lock (Gate)
+        {
+            if (_thread is not { IsAlive: true } || _hwnd == IntPtr.Zero)
+                return false;
+            hwnd = _hwnd;
+        }
+        return RawInputWin32.PostMessageW(hwnd, (uint)ReRegisterMessage, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>在输入线程上重新注册触摸与鼠标，不重建窗口/线程。</summary>
+    private static void ReRegisterCore()
+    {
+        if (_hwnd == IntPtr.Zero)
+            return;
+
+        bool hid = RawHidTouch.Register(_hwnd, out int hidError);
+        bool mouse = true;
+        int mouseError = 0;
+        if (_registerMouse)
+            mouse = RawMouseInput.Register(_hwnd, out mouseError);
+        string detail = hid
+            ? (mouse ? "" : $"鼠标注册失败 err={mouseError}")
+            : $"触摸注册失败 err={hidError}";
+        RawInputDiagnostics.Write($"[输入线程] 重新注册 触摸={hid} "
+            + $"鼠标={(_registerMouse ? mouse.ToString() : "跳过")} {detail}");
     }
 
     /// <summary>UI 线程取走当前积压（保持到达顺序）。</summary>
@@ -252,6 +291,8 @@ public static class InputThread
                 break;
             if (msg.message == RawInputWin32.WM_INPUT)
                 HandleRawInput(msg.lParam);
+            else if (msg.message == ReRegisterMessage)
+                ReRegisterCore();
             else
             {
                 _ = RawInputWin32.TranslateMessage(ref msg);
