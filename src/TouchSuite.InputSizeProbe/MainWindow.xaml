@@ -1,0 +1,32 @@
+<Window x:Class="TouchSuite.InputSizeProbe.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="WPF × RawInput 触摸尺寸对照"
+        Width="760" Height="560"
+        Topmost="True"
+        WindowStartupLocation="CenterScreen"
+        Loaded="Window_Loaded"
+        Closed="Window_Closed"
+        PreviewTouchDown="Window_PreviewTouchDown"
+        PreviewTouchMove="Window_PreviewTouchMove"
+        PreviewStylusDown="Window_PreviewStylusDown"
+        PreviewStylusMove="Window_PreviewStylusMove">
+    <Grid Margin="10">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <StackPanel Orientation="Horizontal">
+            <Button x:Name="StartButton" Content="开始测试" Padding="16,6"
+                    Click="StartButton_Click"/>
+            <TextBlock Text="窗口客户区中心注入已知尺寸的触摸，同时记录 WPF 与 RawInput 上报尺寸。"
+                       Margin="12,0,0,0" VerticalAlignment="Center" Foreground="#666666"/>
+        </StackPanel>
+
+        <TextBox x:Name="ResultsBox" Grid.Row="1" Margin="0,8,0,0"
+                 IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                 FontFamily="Consolas, Microsoft YaHei UI" FontSize="13"/>
+    </Grid>
+</Window>

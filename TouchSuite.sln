@@ -35,6 +35,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TouchSuite.TouchReader", "s
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TouchSuite.RawInput", "src\TouchSuite.RawInput\TouchSuite.RawInput.csproj", "{CC4457A7-8714-4938-8309-6FC6C2B5F410}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "TouchSuite.InputSizeProbe", "src\TouchSuite.InputSizeProbe\TouchSuite.InputSizeProbe.csproj", "{F4285C1C-C1B6-4067-BCDF-846714635DFE}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -165,6 +167,18 @@ Global
 		{CC4457A7-8714-4938-8309-6FC6C2B5F410}.Release|x64.Build.0 = Release|Any CPU
 		{CC4457A7-8714-4938-8309-6FC6C2B5F410}.Release|x86.ActiveCfg = Release|Any CPU
 		{CC4457A7-8714-4938-8309-6FC6C2B5F410}.Release|x86.Build.0 = Release|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Debug|x64.Build.0 = Debug|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Debug|x86.Build.0 = Debug|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Release|x64.ActiveCfg = Release|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Release|x64.Build.0 = Release|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Release|x86.ActiveCfg = Release|Any CPU
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -180,5 +194,6 @@ Global
 		{CB5EA444-E06C-4D42-BBEA-CC21732832EB} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{B53BD4FF-54B1-44C8-9FCE-0CFDEEBA8510} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 		{CC4457A7-8714-4938-8309-6FC6C2B5F410} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
+		{F4285C1C-C1B6-4067-BCDF-846714635DFE} = {827E0CD3-B72D-47B6-A68D-7590B98EB39B}
 	EndGlobalSection
 EndGlobal

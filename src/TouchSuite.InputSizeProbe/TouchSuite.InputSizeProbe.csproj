@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>TouchSuite.InputSizeProbe</RootNamespace>
+    <AssemblyName>TouchSuite.InputSizeProbe</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <CheckEolTargetFramework>false</CheckEolTargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\TouchSuite.App\TouchSuite.App.csproj" />
+    <ProjectReference Include="..\TouchSuite.RawInput\TouchSuite.RawInput.csproj" />
+  </ItemGroup>
+
+</Project>
