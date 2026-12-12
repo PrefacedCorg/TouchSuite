@@ -11,6 +11,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>TouchSuite.RawInput</RootNamespace>
     <AssemblyName>TouchSuite.RawInput</AssemblyName>
     <UseWPF>false</UseWPF>

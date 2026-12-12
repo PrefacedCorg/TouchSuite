@@ -221,6 +221,11 @@ public static class RawMouseInput
     /// <para>输入线程每个报文都会读它，UI 线程改设置，声明成 volatile 避免读到旧值。</para>
     /// </summary>
     private static volatile bool _useSystemPointerPosition = true;
+    /// <summary>
+    /// helper 进程可通过该回调从共享内存实时读取宿主的坐标模式设置。
+    /// </summary>
+    public static Func<bool>? UseSystemPointerPositionProvider { get; set; }
+
     public static bool UseSystemPointerPosition
     {
         get => _useSystemPointerPosition;
@@ -710,7 +715,9 @@ public static class RawMouseInput
 
             // 系统指针模式：墨迹必须跟着真实光标，不能用裸计数累计（系统加速会导致两者漂移）。
             // 只有"指针可信"时才采用它：停在触点上的那个坐标属于触摸，不属于鼠标。
-            if (UseSystemPointerPosition && !staleCursor && GetCursorPos(out POINT systemPoint))
+            bool useSystemPointer = UseSystemPointerPositionProvider?.Invoke()
+                ?? UseSystemPointerPosition;
+            if (useSystemPointer && !staleCursor && GetCursorPos(out POINT systemPoint))
             {
                 st.X = systemPoint.X;
                 st.Y = systemPoint.Y;
@@ -851,6 +858,34 @@ public static class RawMouseInput
         {
             st.X = RawInputMath.Clamp(st.X, left, left + width - 1);
             st.Y = RawInputMath.Clamp(st.Y, top, top + height - 1);
+        }
+    }
+
+    /// <summary>
+    /// 共享内存模式下，helper 已完成分类和坐标计算；宿主用事件中的最终值同步本地设备表，
+    /// 让 DeviceCount / 并发鼠标数 / 软件光标位置等现有逻辑保持可用。
+    /// </summary>
+    public static void ObserveExternalEvent(Event ev, long ticks = 0)
+    {
+        lock (DeviceGate)
+        {
+            if (!_devices.TryGetValue(ev.Device, out DeviceState? state))
+            {
+                state = new DeviceState { PointerId = ev.PointerId };
+                _devices[ev.Device] = state;
+            }
+
+            state.PointerId = ev.PointerId;
+            state.X = ev.X;
+            state.Y = ev.Y;
+            state.LeftDown = ev.LeftDown;
+            state.Seeded = true;
+            if (ev.Down || ev.Up || ev.Move || ev.RawX != 0 || ev.RawY != 0
+                || ev.ButtonFlags != 0)
+            {
+                state.Moved = true;
+                state.LastActivityTicks = ticks > 0 ? ticks : Stopwatch.GetTimestamp();
+            }
         }
     }
 }

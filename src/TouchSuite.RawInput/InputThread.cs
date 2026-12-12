@@ -69,6 +69,12 @@ public static class InputThread
     private static readonly List<InputItem> Queue = new();
     private static bool _wakeQueued;
 
+    /// <summary>
+    /// 非空时输入项直接交给外部 sink，不再进入进程内队列，也不向宿主窗口投递唤醒消息。
+    /// RawInput helper 用它把报文写入跨进程共享内存。
+    /// </summary>
+    public static Action<InputItem>? ItemSink { get; set; }
+
     private static Thread? _thread;
     private static IntPtr _uiHwnd;
     private static IntPtr _hwnd;
@@ -211,6 +217,13 @@ public static class InputThread
 
     private static void Enqueue(InputItem item)
     {
+        Action<InputItem>? sink = ItemSink;
+        if (sink != null)
+        {
+            sink(item);
+            return;
+        }
+
         bool wake;
         lock (Gate)
         {
