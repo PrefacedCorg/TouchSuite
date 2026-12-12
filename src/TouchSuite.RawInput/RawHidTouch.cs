@@ -587,6 +587,22 @@ public static class RawHidTouch
         return RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
     }
 
+    /// <summary>反注册一个此前由 <see cref="RegisterUsage"/> 注册的顶层集合。</summary>
+    public static bool UnregisterUsage(IntPtr hwnd, ushort usagePage, ushort usage)
+    {
+        var devices = new[]
+        {
+            new RAWINPUTDEVICE
+            {
+                usUsagePage = usagePage,
+                usUsage = usage,
+                dwFlags = RIDEV_REMOVE,
+                hwndTarget = IntPtr.Zero,
+            },
+        };
+        return RegisterRawInputDevices(devices, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+    }
+
     /// <summary>
     /// 低层解包：不加设备过滤，直接把一条 WM_INPUT 里的设备句柄和全部子报文取出来。
     /// 给需要原始报文字节（自行按值帽解码）的宿主使用；正常输入请走 <see cref="TryReadFrames"/>。
