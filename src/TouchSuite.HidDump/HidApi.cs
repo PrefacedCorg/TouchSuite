@@ -25,6 +25,8 @@ internal static class HidApi
 
     private const uint RIDI_DEVICENAME = 0x20000007;
     private const uint RIDI_PREPARSEDDATA = 0x20000005;
+    private const uint RIM_TYPEMOUSE = 0;
+    private const uint RIM_TYPEKEYBOARD = 1;
     private const uint RIM_TYPEHID = 2;
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -42,7 +44,26 @@ internal static class HidApi
         public required ushort Usage;
         public required IntPtr Preparsed;
         public required HidCaps Caps;
-        public bool IsTouch => UsagePage == 0x0D && Usage is 0x04 or 0x05 or 0x20 or 0x22 or 0x23;
+
+        /// <summary>Windows Raw Input 直接给出的鼠标 / 键盘设备，没有 HID preparsed data。</summary>
+        public bool IsSynthetic { get; init; }
+        /// <summary>手写笔类顶层集合：Pen / Light Pen / White Board / Stylus / Puck / Digitizer。</summary>
+        public bool IsPen => UsagePage == 0x0D && Usage is (0x01 or 0x02 or 0x03 or 0x06 or 0x20 or 0x21);
+
+        /// <summary>触摸类顶层集合。</summary>
+        public bool IsTouch => UsagePage == 0x0D && Usage is (0x04 or 0x05 or 0x22 or 0x23);
+
+        /// <summary>HidDump 默认显示的笔 / 触摸数字化器。</summary>
+        public bool IsPointer => IsPen || IsTouch;
+
+        /// <summary>通用桌面鼠标顶层集合。</summary>
+        public bool IsMouse => UsagePage == 0x01 && Usage == 0x02;
+
+        /// <summary>通用桌面键盘顶层集合。</summary>
+        public bool IsKeyboard => UsagePage == 0x01 && Usage == 0x06;
+
+        /// <summary>HidDump 可实时解码的输入类顶层集合。</summary>
+        public bool IsSupportedInput => IsPointer || IsMouse || IsKeyboard;
 
         public void Dispose()
         {
@@ -54,7 +75,7 @@ internal static class HidApi
         }
     }
 
-    /// <summary>枚举当前所有 HID 顶层集合（按 路径+TLC 去重，触摸类排前面）。</summary>
+    /// <summary>枚举当前所有 HID 顶层集合（按 路径+TLC 去重）。</summary>
     public static List<HidDevice> Scan()
     {
         uint count = 0;
@@ -70,6 +91,26 @@ internal static class HidApi
         var seen = new HashSet<(string, ushort, ushort)>();
         for (int i = 0; i < raw.Length; i++)
         {
+            if (raw[i].dwType is RIM_TYPEMOUSE or RIM_TYPEKEYBOARD)
+            {
+                string semanticPath = GetDeviceName(raw[i].hDevice);
+                ushort usage = raw[i].dwType == RIM_TYPEMOUSE ? (ushort)0x02 : (ushort)0x06;
+                if (!seen.Add((semanticPath, 0x01, usage)))
+                    continue;
+
+                list.Add(new HidDevice
+                {
+                    Path = semanticPath,
+                    RawHandle = raw[i].hDevice,
+                    UsagePage = 0x01,
+                    Usage = usage,
+                    Preparsed = IntPtr.Zero,
+                    Caps = new HidCaps { UsagePage = 0x01, Usage = usage },
+                    IsSynthetic = true,
+                });
+                continue;
+            }
+
             if (raw[i].dwType != RIM_TYPEHID)
                 continue;
 
@@ -472,8 +513,10 @@ internal static class HidApi
     {
         (0x0D, 0x01) => "数字化器",
         (0x0D, 0x02) => "笔",
+        (0x0D, 0x03) => "光笔",
         (0x0D, 0x04) => "触摸屏",
         (0x0D, 0x05) => "触摸板",
+        (0x0D, 0x06) => "手写板",
         (0x0D, 0x20) => "触控笔",
         (0x0D, 0x21) => "游标器",
         (0x0D, 0x22) => "手指",
@@ -520,6 +563,8 @@ internal static class HidApi
         (0x01, 0x37) => "拨盘",
         (0x01, 0x38) => "滚轮",
         (0x01, 0x39) => "帽形开关",
+        (0x01, 0x02) => "鼠标",
+        (0x01, 0x06) => "键盘",
         (0x09, _) => $"按钮 #{usage}",
         _ => "",
     };

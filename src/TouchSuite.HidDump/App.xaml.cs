@@ -16,4 +16,10 @@ public partial class App : Application
             Log.Error("未处理的域异常", args.ExceptionObject as Exception);
         base.OnStartup(e);
     }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        Log.Shutdown();
+        base.OnExit(e);
+    }
 }
