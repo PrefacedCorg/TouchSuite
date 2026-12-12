@@ -16,6 +16,7 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
     private const int HeaderSize = 4096;
     private const int SlotHeaderSize = 16;
     private const int MaxErrorBytes = 768;
+    private const int MaxEncodedStringCacheEntries = 64;
 
     private const int OffsetVersion = 8;
     private const int OffsetHeaderSize = 12;
@@ -47,6 +48,7 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
     private readonly int _slotStride;
     private readonly MemoryStream _scratch;
     private readonly BinaryWriter _writer;
+    private readonly Dictionary<string, byte[]> _encodedStrings;
     private byte* _basePointer;
     private bool _hasPointer;
     private bool _disposed;
@@ -103,11 +105,16 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
         {
             _scratch = new MemoryStream(_slotCapacity);
             _writer = new BinaryWriter(_scratch, Encoding.UTF8, leaveOpen: true);
+            _encodedStrings = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+            {
+                [""] = Array.Empty<byte>()
+            };
         }
         else
         {
             _scratch = null!;
             _writer = null!;
+            _encodedStrings = null!;
         }
     }
 
@@ -167,7 +174,7 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
 
         _scratch.Position = 0;
         _scratch.SetLength(0);
-        WriteItem(_writer, item);
+        WriteItem(item);
         _writer.Flush();
 
         int length = checked((int)_scratch.Length);
@@ -211,10 +218,8 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
 
             try
             {
-                using var stream = new UnmanagedMemoryStream(
-                    slot + SlotHeaderSize, length, length, FileAccess.Read);
-                using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: false);
-                output.Add(ReadItem(reader));
+                var reader = new PayloadReader(slot + SlotHeaderSize, length);
+                output.Add(ReadItem(ref reader));
             }
             catch
             {
@@ -291,71 +296,71 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
             throw new ObjectDisposedException(nameof(RawInputSharedRingBuffer));
     }
 
-    private static void WriteItem(BinaryWriter writer, InputItem item)
+    private void WriteItem(InputItem item)
     {
-        writer.Write(item.IsMouse ? (byte)1 : (byte)0);
-        writer.Write(item.Ticks);
+        _writer.Write(item.IsMouse ? (byte)1 : (byte)0);
+        _writer.Write(item.Ticks);
         if (item.IsMouse)
         {
             var mouse = item.Mouse;
-            writer.Write(mouse.Device.ToInt64());
-            writer.Write(mouse.PointerId);
-            writer.Write(mouse.X);
-            writer.Write(mouse.Y);
-            writer.Write(mouse.Down);
-            writer.Write(mouse.Up);
-            writer.Write(mouse.Move);
-            writer.Write(mouse.ButtonFlags);
-            writer.Write(mouse.Extra);
-            writer.Write(mouse.LeftDown);
-            writer.Write(mouse.Flags);
-            writer.Write(mouse.RawX);
-            writer.Write(mouse.RawY);
-            writer.Write(mouse.Injected);
-            writer.Write(mouse.Promoted);
+            _writer.Write(mouse.Device.ToInt64());
+            _writer.Write(mouse.PointerId);
+            _writer.Write(mouse.X);
+            _writer.Write(mouse.Y);
+            _writer.Write(mouse.Down);
+            _writer.Write(mouse.Up);
+            _writer.Write(mouse.Move);
+            _writer.Write(mouse.ButtonFlags);
+            _writer.Write(mouse.Extra);
+            _writer.Write(mouse.LeftDown);
+            _writer.Write(mouse.Flags);
+            _writer.Write(mouse.RawX);
+            _writer.Write(mouse.RawY);
+            _writer.Write(mouse.Injected);
+            _writer.Write(mouse.Promoted);
             return;
         }
 
         IReadOnlyList<RawHidTouch.RawFrame> frames =
             item.Frames ?? Array.Empty<RawHidTouch.RawFrame>();
-        writer.Write(frames.Count);
+        _writer.Write(frames.Count);
         foreach (var frame in frames)
         {
-            writer.Write(frame.SubIndex);
-            writer.Write(frame.SubCount);
-            writer.Write(frame.CountZero);
-            writer.Write(frame.ScanTime.HasValue);
+            _writer.Write(frame.SubIndex);
+            _writer.Write(frame.SubCount);
+            _writer.Write(frame.CountZero);
+            _writer.Write(frame.ScanTime.HasValue);
             if (frame.ScanTime.HasValue)
-                writer.Write(frame.ScanTime.Value);
-            WriteString(writer, frame.Device);
-            writer.Write(frame.ContactCount);
-            writer.Write(frame.DeviceHandle.ToInt64());
-            WriteString(writer, frame.DeviceName);
-            writer.Write(frame.Contacts.Count);
+                _writer.Write(frame.ScanTime.Value);
+            WriteString(frame.Device);
+            _writer.Write(frame.ContactCount);
+            _writer.Write(frame.DeviceHandle.ToInt64());
+            WriteString(frame.DeviceName);
+            _writer.Write(frame.Contacts.Count);
             foreach (var contact in frame.Contacts)
             {
-                writer.Write(contact.Link);
-                writer.Write(contact.HasCid);
-                writer.Write(contact.ContactId);
-                writer.Write(contact.Down);
-                writer.Write(contact.XLogical);
-                writer.Write(contact.YLogical);
-                writer.Write(contact.XLogMax);
-                writer.Write(contact.YLogMax);
-                writer.Write(contact.WLogical);
-                writer.Write(contact.HLogical);
-                writer.Write(contact.Pressure01.HasValue);
+                _writer.Write(contact.Link);
+                _writer.Write(contact.HasCid);
+                _writer.Write(contact.ContactId);
+                _writer.Write(contact.Down);
+                _writer.Write(contact.XLogical);
+                _writer.Write(contact.YLogical);
+                _writer.Write(contact.XLogMax);
+                _writer.Write(contact.YLogMax);
+                _writer.Write(contact.WLogical);
+                _writer.Write(contact.HLogical);
+                _writer.Write(contact.Pressure01.HasValue);
                 if (contact.Pressure01.HasValue)
-                    writer.Write(contact.Pressure01.Value);
-                writer.Write(contact.XLogMin);
-                writer.Write(contact.YLogMin);
-                writer.Write(contact.WLogMax);
-                writer.Write(contact.HLogMax);
+                    _writer.Write(contact.Pressure01.Value);
+                _writer.Write(contact.XLogMin);
+                _writer.Write(contact.YLogMin);
+                _writer.Write(contact.WLogMax);
+                _writer.Write(contact.HLogMax);
             }
         }
     }
 
-    private static InputItem ReadItem(BinaryReader reader)
+    private static InputItem ReadItem(ref PayloadReader reader)
     {
         byte kind = reader.ReadByte();
         long ticks = reader.ReadInt64();
@@ -390,10 +395,10 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
             int subCount = reader.ReadInt32();
             bool countZero = reader.ReadBoolean();
             uint? scanTime = reader.ReadBoolean() ? reader.ReadUInt32() : null;
-            string device = ReadString(reader);
+            string device = ReadString(ref reader);
             int frameContactCount = reader.ReadInt32();
             IntPtr deviceHandle = new(reader.ReadInt64());
-            string deviceName = ReadString(reader);
+            string deviceName = ReadString(ref reader);
             int contactCount = reader.ReadInt32();
             if (contactCount < 0 || contactCount > 256)
                 throw new InvalidDataException("RawInput contact count 无效");
@@ -428,22 +433,106 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
         return new InputItem(frames, ticks);
     }
 
-    private static void WriteString(BinaryWriter writer, string? value)
+    private void WriteString(string? value)
     {
-        value ??= "";
-        byte[] bytes = Encoding.UTF8.GetBytes(value);
-        writer.Write(bytes.Length);
-        writer.Write(bytes);
+        string text = value ?? "";
+        if (!_encodedStrings.TryGetValue(text, out byte[]? bytes))
+        {
+            bytes = Encoding.UTF8.GetBytes(text);
+            if (_encodedStrings.Count < MaxEncodedStringCacheEntries)
+                _encodedStrings.Add(text, bytes);
+        }
+        byte[] encoded = bytes ?? Encoding.UTF8.GetBytes(text);
+        _writer.Write(encoded.Length);
+        _writer.Write(encoded);
     }
 
-    private static string ReadString(BinaryReader reader)
+    private static string ReadString(ref PayloadReader reader)
     {
         int length = reader.ReadInt32();
         if (length < 0 || length > 64 * 1024)
             throw new InvalidDataException("RawInput string length 无效");
-        byte[] bytes = reader.ReadBytes(length);
-        if (bytes.Length != length)
-            throw new EndOfStreamException();
-        return Encoding.UTF8.GetString(bytes);
+        return reader.ReadString(length);
+    }
+
+    private unsafe struct PayloadReader
+    {
+        private readonly byte* _start;
+        private readonly int _length;
+        private int _offset;
+
+        public PayloadReader(byte* start, int length)
+        {
+            _start = start;
+            _length = length;
+            _offset = 0;
+        }
+
+        public byte ReadByte()
+        {
+            Ensure(1);
+            return _start[_offset++];
+        }
+
+        public bool ReadBoolean() => ReadByte() != 0;
+
+        public int ReadInt32()
+        {
+            Ensure(sizeof(int));
+            int value;
+            Buffer.MemoryCopy(_start + _offset, &value, sizeof(int), sizeof(int));
+            _offset += sizeof(int);
+            return value;
+        }
+
+        public ushort ReadUInt16()
+        {
+            Ensure(sizeof(ushort));
+            ushort value;
+            Buffer.MemoryCopy(_start + _offset, &value, sizeof(ushort), sizeof(ushort));
+            _offset += sizeof(ushort);
+            return value;
+        }
+
+        public uint ReadUInt32()
+        {
+            Ensure(sizeof(uint));
+            uint value;
+            Buffer.MemoryCopy(_start + _offset, &value, sizeof(uint), sizeof(uint));
+            _offset += sizeof(uint);
+            return value;
+        }
+
+        public long ReadInt64()
+        {
+            Ensure(sizeof(long));
+            long value;
+            Buffer.MemoryCopy(_start + _offset, &value, sizeof(long), sizeof(long));
+            _offset += sizeof(long);
+            return value;
+        }
+
+        public double ReadDouble()
+        {
+            Ensure(sizeof(double));
+            double value;
+            Buffer.MemoryCopy(_start + _offset, &value, sizeof(double), sizeof(double));
+            _offset += sizeof(double);
+            return value;
+        }
+
+        public string ReadString(int length)
+        {
+            Ensure(length);
+            string value = Encoding.UTF8.GetString(_start + _offset, length);
+            _offset += length;
+            return value;
+        }
+
+        private void Ensure(int count)
+        {
+            if (count < 0 || _offset > _length - count)
+                throw new EndOfStreamException();
+        }
     }
 }
