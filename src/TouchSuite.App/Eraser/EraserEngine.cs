@@ -8,7 +8,7 @@ namespace TouchSuite.App.Eraser;
 /// 职责链：两路来源仲裁（自适应锁定 / 手动指定）→ 中值滤波 → K 定值放大 → 形状/长宽比 → 算出擦除区大小。
 /// <para>
 /// K 定值 = 手掌像素面积（a1×a2，外接矩形）÷ 标定时手掌按压上报的触摸尺寸乘积（b1×b2）。
-/// 系统报多少触摸像素面积，乘 K 就是手掌擦要显示的像素面积；随压感再放大（只放大不缩小）。
+/// 系统报多少触摸像素面积，乘 K 就是手掌擦要显示的像素面积；启用压感后再按压力高低缩小或放大。
 /// </para>
 /// </summary>
 public sealed class EraserEngine
@@ -69,7 +69,7 @@ public sealed class EraserEngine
     public EraserShape Shape { get; set; } = EraserShape.Rectangle;
 
     /// <summary>长宽比来源：跟随触摸尺寸 / 自定义（<see cref="CustomAspect"/>）。</summary>
-    public AspectSource Aspect { get; set; } = AspectSource.Contact;
+    public AspectSource Aspect { get; set; } = AspectSource.Custom;
 
     /// <summary>自定义长宽比 W/H（1:1 = 正圆）。</summary>
     public double CustomAspect { get; set; } = 1.0;
@@ -77,8 +77,8 @@ public sealed class EraserEngine
     /// <summary>手掌擦随触摸尺寸（按多大擦多大）：擦除面积 = 接触面积 × 生效 K；关闭则固定为手掌面积 × 倍率。</summary>
     public bool FollowSize { get; set; } = true;
 
-    /// <summary>手掌擦启用压感：压感按 [阈值..1] → [1×..max×] 放大擦除区（不缩小）。关闭则用模拟压感 0.5。</summary>
-    public bool PalmPressureEnabled { get; set; } = true;
+    /// <summary>手掌擦启用压感：低于 1× 压感会缩小，高于它会放大到满压倍率。关闭则固定 1×。</summary>
+    public bool PalmPressureEnabled { get; set; } = false;
 
     /// <summary>书写启用压感；关闭则用模拟压感 0.5（512/1024）。</summary>
     public bool WritingUsesPressure { get; set; } = true;
@@ -97,7 +97,7 @@ public sealed class EraserEngine
     public bool SmoothJitter { get; set; } = true;
 
     /// <summary>多触点求和（多点识别为手掌擦）：一帧里出现 ≥<see cref="MultiTouchPalmMin"/> 个接触时，整帧当一块手掌 → 判擦，并按其面积和。默认开。</summary>
-    public bool MultiTouchAsPalm { get; set; } = true;
+    public bool MultiTouchAsPalm { get; set; } = false;
 
     /// <summary>判手掌的最少触点数（2~5）。调大即可放过多指书写（如 3 → ≤2 指仍走书写）。</summary>
     public int MultiTouchPalmMin { get; set; } = 3;
@@ -132,7 +132,7 @@ public sealed class EraserEngine
     public bool HasThresholdRange
         => PalmContactAreaPx2 > 0 && FingerContactAreaPx2 > 0 && Math.Abs(PalmContactAreaPx2 - FingerContactAreaPx2) > 1e-9;
 
-    // ---- 压感归一：p ∈ [阈值..1] → 放大 [1×..max×]，p < 阈值 → 1×（不缩小）----
+    // ---- 压感缩放：p=阈值 → 1×；更低压感线性缩到 1/max，更高线性放大到 max ----
 
     public double PalmPressureThreshold { get; set; } = SimulatedPressure01;   // 默认 = b3（标定填入）
     public double PalmNormMax { get; set; } = 2.0;                            // 1~3
@@ -185,21 +185,45 @@ public sealed class EraserEngine
     /// <summary>书写实际使用的压感：启用→实测（过期按 0）；关闭→模拟 512/1024 = 0.5。</summary>
     public double WritingPressure01 => WritingUsesPressure ? EffectivePressure01 : SimulatedPressure01;
 
-    /// <summary>归一倍数：p ∈ [阈值..1] 线性映射到 [1×..max×]；p 低于阈值 = 1×（不缩小）。</summary>
+    /// <summary>
+    /// 压感倍数：阈值对应 1×；0 压感对应 1/max，满压对应 max。
+    /// 因此开启压感后既会缩小也会放大，关闭开关时由调用方固定为 1×。
+    /// </summary>
     public static double NormGain(double p01, double threshold, double normMax)
     {
         double max = Math.Clamp(normMax, 1, 3);
-        if (!(threshold < 1))
+        if (max <= 1)
             return 1.0;
-        double t = Math.Clamp((p01 - threshold) / (1 - threshold), 0, 1);
-        return 1.0 + t * (max - 1);
+
+        double min = 1 / max;
+        double pressure = Math.Clamp(p01, 0, 1);
+        double oneXPressure = Math.Clamp(threshold, 0, 1);
+
+        if (oneXPressure <= 0)
+            return 1 + pressure * (max - 1);
+
+        if (pressure < oneXPressure)
+        {
+            double t = pressure / oneXPressure;
+            return min + (1 - min) * t;
+        }
+
+        if (oneXPressure >= 1)
+            return 1.0;
+
+        double high = (pressure - oneXPressure) / (1 - oneXPressure);
+        return 1 + high * (max - 1);
     }
 
-    /// <summary>手掌擦当前压感倍数（1× ~ max×）。</summary>
-    public double PalmGain => NormGain(PalmPressure01, PalmPressureThreshold, PalmNormMax);
+    /// <summary>手掌擦当前压感倍数；关闭压感时固定 1×，开启后才按压力缩小或放大。</summary>
+    public double PalmGain => PalmPressureEnabled
+        ? NormGain(PalmPressure01, PalmPressureThreshold, PalmNormMax)
+        : 1.0;
 
-    /// <summary>书写当前压感倍数（1× ~ max×）。</summary>
-    public double WritingGain => NormGain(WritingPressure01, WritingPressureThreshold, WritingNormMax);
+    /// <summary>书写当前压感倍数；关闭压感时固定 1×，开启后才按压力缩小或放大。</summary>
+    public double WritingGain => WritingUsesPressure
+        ? NormGain(WritingPressure01, WritingPressureThreshold, WritingNormMax)
+        : 1.0;
 
     // ================= 结果状态 =================
 
@@ -943,9 +967,11 @@ public sealed class EraserEngine
     {
         var sb = new StringBuilder();
         sb.Append($"手掌擦 {(PalmPressureEnabled ? "启用" : "关闭")} p={Precision.Fmt(PalmPressure01, 3)} → ×{Precision.Fmt(PalmGain, 3)}"
-                + $"（阈值 {Precision.Fmt(PalmPressureThreshold, 2)}，max {Precision.Fmt(PalmNormMax, 2)}×）");
+                + $"（1× 压感 {Precision.Fmt(PalmPressureThreshold, 2)}，"
+                + $"范围 {Precision.Fmt(1 / Math.Max(1, PalmNormMax), 2)}×~{Precision.Fmt(PalmNormMax, 2)}×）");
         sb.Append($"\n书写 {(WritingUsesPressure ? "启用" : "关闭")} p={Precision.Fmt(WritingPressure01, 3)} → ×{Precision.Fmt(WritingGain, 3)}"
-                + $"（阈值 {Precision.Fmt(WritingPressureThreshold, 2)}，max {Precision.Fmt(WritingNormMax, 2)}×）");
+                + $"（1× 压感 {Precision.Fmt(WritingPressureThreshold, 2)}，"
+                + $"范围 {Precision.Fmt(1 / Math.Max(1, WritingNormMax), 2)}×~{Precision.Fmt(WritingNormMax, 2)}×）");
         return sb.ToString();
     }
 
@@ -956,9 +982,9 @@ public sealed class EraserEngine
         if (list.Count == 0)
             return "判定：—";
         if (!AreaThresholdEnabled)
-            return "判定：手掌擦（阈值已关）";
+            return "判定：全部按手掌擦（面积阈值已关闭）";
         if (AreaThresholdPx2 <= 0)
-            return "判定：手掌擦（阈值未标定）";
+            return "判定：全部按手掌擦（面积阈值尚未标定）";
 
         var parts = new List<string>(list.Count);
         bool anyWriting = false;
@@ -968,7 +994,7 @@ public sealed class EraserEngine
             bool writing = IsWriting(id);
             anyWriting |= writing;
             string tag = list.Count > 1 ? $"#{id} " : "";
-            parts.Add($"{tag}{Precision.FmtFixed(area, 0)} {(writing ? "书写" : "擦")}");
+            parts.Add($"{tag}{Precision.FmtFixed(area, 0)} px² → {(writing ? "书写" : "手掌擦")}");
         }
 
         string press = anyWriting
@@ -976,7 +1002,7 @@ public sealed class EraserEngine
                 ? $"（压感 {Precision.FmtFixed(WritingPressure01, 3)}→×{Precision.FmtFixed(WritingGain, 2)}）"
                 : $"（模拟 {Precision.FmtFixed(SimulatedPressure01, 3)}）")
             : "";
-        return $"判定：阈值 {Precision.FmtFixed(AreaThresholdPx2, 0)} → " + string.Join(" ｜ ", parts) + press;
+        return $"判定：擦/写阈值 {Precision.FmtFixed(AreaThresholdPx2, 0)} px² → " + string.Join(" ｜ ", parts) + press;
     }
 
     public string EraserInfo()
@@ -1000,19 +1026,24 @@ public sealed class EraserEngine
         double effK = k > 0 ? k * Math.Clamp(KTrim, 0.5, 2.0) : 1.0;
         string aspectText = Aspect switch
         {
-            AspectSource.Custom => $" 比例{Precision.Fmt(CustomAspect, 2)}:1",
-            AspectSource.Trace => " 比例手掌",
-            _ => " 比例触摸",
+            AspectSource.Custom => $" 长宽比{Precision.Fmt(CustomAspect, 2)}:1",
+            AspectSource.Trace => " 长宽比跟随手掌",
+            _ => " 长宽比跟随触摸",
         };
-        string mode = (FollowSize ? "随尺寸" : "固定手掌")
-            + (LockPalmSizeActive ? " 只增不减" : "")
+        string mode = (FollowSize ? "随触摸面积" : "固定手掌大小")
+            + (LockPalmSizeActive ? "，本次按压只扩不缩" : "")
             + aspectText
-            + (SmoothJitter ? " 平滑" : "");
+            + (SmoothJitter ? "，平滑微动" : "");
         string shape = Shape == EraserShape.Circle ? "椭圆" : "矩形";
-        string limitText = SizeLimit switch { PalmLimit.Floor => "（下限）", PalmLimit.Cap => "（上限）", _ => "（不限）" };
+        string limitText = SizeLimit switch
+        {
+            PalmLimit.Floor => "（不小于手掌）",
+            PalmLimit.Cap => "（不大于手掌）",
+            _ => "（可小于或大于手掌）",
+        };
         string body = FollowSize
-            ? $"接触 Σ {Precision.Fmt(contactSum, 0)} → 擦除 Σ {Precision.Fmt(eraseSum, 0)} px²{limitText}"
-            : $"固定手掌 → 擦除 Σ {Precision.Fmt(eraseSum, 0)} px²";
+            ? $"总接触 {Precision.Fmt(contactSum, 0)} px² → 总擦除 {Precision.Fmt(eraseSum, 0)} px²{limitText}"
+            : $"固定手掌 → 总擦除 {Precision.Fmt(eraseSum, 0)} px²";
         return $"{mode}｜{shape}｜K×{Precision.Fmt(KTrim, 2)}={Precision.Fmt(effK)}（每边 ×{Precision.Fmt(Math.Sqrt(effK))}）"
              + $"\n{body}\n" + string.Join(" ｜ ", per);
     }

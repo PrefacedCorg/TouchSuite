@@ -9,7 +9,7 @@
         <!-- 顶部信息栏：全程显示关键结果 -->
         <Border DockPanel.Dock="Top" Background="#FF1E1E1E" Padding="12,8">
             <StackPanel>
-                <StackPanel Orientation="Horizontal">
+                <WrapPanel>
                     <TextBlock Text="校准信息（全程显示）" Foreground="#FF7FD4FF" FontWeight="Bold" FontSize="14"
                                VerticalAlignment="Center" />
                     <CheckBox x:Name="HighPrecisionCheck" Content="高精度模式（后端双精度不取整 + 显示按有效位）"
@@ -18,7 +18,11 @@
                     <CheckBox x:Name="ShowHidTableCheck" Content="显示原始HID映射表"
                               Foreground="#FFE0E0E0" IsChecked="False" Margin="16,0,0,0" VerticalAlignment="Center"
                               Checked="OnShowHidTableChanged" Unchecked="OnShowHidTableChanged" />
-                </StackPanel>
+                    <Button x:Name="TouchSizeOverrideButton" Content="Raw 尺寸覆盖：关"
+                            Click="OnTouchSizeOverrideClick" Padding="10,2" Margin="18,0,0,0"
+                            VerticalAlignment="Center" FontWeight="SemiBold"
+                            ToolTip="打开独立 Raw W/H 覆盖窗口；校准和末页预览的原始HID输入都会生效。" />
+                </WrapPanel>
                 <TextBlock x:Name="InfoBar" Foreground="#FFE0E0E0" FontFamily="Consolas" FontSize="12"
                            TextWrapping="Wrap" Margin="0,4,0,0" Text="正在读取 EDID ..." />
             </StackPanel>

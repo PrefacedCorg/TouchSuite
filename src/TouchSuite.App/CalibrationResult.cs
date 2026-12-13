@@ -43,9 +43,9 @@ public sealed class CalibrationResult
     // ---- 末页设置（6 滑块 + 2 压感开关 + 形状/长宽比/面积公式）----
     public double? KTrim { get; set; }                    // K 倍率 ×0.5~×2
     public double? PalmPressureThreshold { get; set; }    // 掌擦压感阈值 0~1（默认 = b3）
-    public double? PalmNormMax { get; set; }              // 掌擦归一 max 1~3（默认 2）
+    public double? PalmNormMax { get; set; }              // 掌擦满压倍率 1~3（默认 2）；最低 = 1/max
     public double? WritingPressureThreshold { get; set; } // 书写压感阈值 0~1（默认 = c3）
-    public double? WritingNormMax { get; set; }           // 书写归一 max 1~3（默认 2）
+    public double? WritingNormMax { get; set; }           // 书写满压倍率 1~3（默认 2）；最低 = 1/max
     public bool? PalmPressureEnabled { get; set; }        // 手掌擦压感开关（关 → 模拟 512/1024）
     public bool? WritingUsesPressure { get; set; }        // 书写压感开关（关 → 模拟 512/1024）
     public bool? FollowSize { get; set; }                 // 手掌擦随触摸尺寸（按多大擦多大）

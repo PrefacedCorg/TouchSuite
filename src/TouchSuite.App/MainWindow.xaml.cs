@@ -21,6 +21,8 @@ public partial class MainWindow : Window
 
     private readonly List<FlowStep> _flow = new();
     private int _flowIndex;
+    private bool _palmTraceVisited;
+    private bool _traceRevisitFromResult;
     private ScreenMode _screenMode = ScreenMode.Edid;
     private bool _edidUnusable;   // 方式 1(EDID) 横竖都不准后置位：退回选择页时不再显示方式 1
     private FlowStep Current => _flow.Count > 0 ? _flow[Math.Clamp(_flowIndex, 0, _flow.Count - 1)] : FlowStep.Route;
@@ -90,6 +92,9 @@ public partial class MainWindow : Window
     private long _lastHidLogTicks;
     private long _lastHidTicks;         // 最近一次有效原始HID 样本时刻（HID 新鲜时忽略 WPF 面积，避免打架）
 
+    private TouchSizeOverrideWindow? _touchSizeOverrideWindow;
+    private string _touchSizeOverrideSignature = "off";
+
     // 来源下拉
     private bool _suppressSourceUi;     // 同步多个下拉时抑制 SelectionChanged 回环
     private string _palmActiveSource = "";     // 手掌当前实际生效的原始来源
@@ -100,13 +105,16 @@ public partial class MainWindow : Window
         InitializeComponent();
         FitToWorkArea();
         Loaded += OnLoaded;
-        Closed += (_, _) => _touch.Dispose();
+        Closed += OnMainWindowClosed;
+        TouchSizeOverride.Changed += OnTouchSizeOverrideChanged;
+        UpdateTouchSizeOverrideButton();
 
         // 「保存结果到文件」按钮在预览页里（EraserPreviewPage.xaml），宿主只负责落盘
         EraserPage.SaveRequested += OnSaveRequested;
 
         // 预览页的来源下拉改动 → 同步本窗口第 5/6 步的两个下拉
         EraserPage.SourceSelectionChanged += SyncSourceUi;
+        EraserPage.PalmTraceRequested += OnPalmTraceRequested;
 
         // 默认两项都判"准"（对应界面 RadioButton 的默认选中），首次标尺即按 EDID 原样
         _result.WidthRulerOk = true;
@@ -118,6 +126,66 @@ public partial class MainWindow : Window
             Color = Color.FromRgb(0x22, 0x66, 0xCC),
             FitToCurve = true,
         };
+    }
+
+    private void OnTouchSizeOverrideClick(object sender, RoutedEventArgs e)
+    {
+        if (_touchSizeOverrideWindow is { IsVisible: true })
+        {
+            _touchSizeOverrideWindow.Activate();
+            return;
+        }
+
+        _touchSizeOverrideWindow = new TouchSizeOverrideWindow { Owner = this };
+        _touchSizeOverrideWindow.Closed += (_, _) => _touchSizeOverrideWindow = null;
+        _touchSizeOverrideWindow.Show();
+    }
+
+    private void UpdateTouchSizeOverrideButton()
+    {
+        if (TouchSizeOverrideButton is null) return;
+        TouchSizeOverrideButton.Content = TouchSizeOverride.TryGetRaw(out int width, out int height)
+            ? $"Raw 覆盖：W={width} H={height}"
+            : "Raw 尺寸覆盖：关";
+    }
+
+    private void OnTouchSizeOverrideChanged()
+    {
+        UpdateTouchSizeOverrideButton();
+        string signature = TouchSizeOverride.TryGetRaw(out int width, out int height)
+            ? $"raw:{width}x{height}"
+            : "off";
+        if (signature == _touchSizeOverrideSignature)
+            return;
+        _touchSizeOverrideSignature = signature;
+
+        if (Current == FlowStep.Press)
+        {
+            _palmAreas.Clear();
+            _palmPressures.Clear();
+            _palmPeakAreaPx2 = null;
+            _palmPeakPressure = null;
+            RefreshPalmPeakText();
+            SetStatus("触摸尺寸覆盖已变化，请重新记录手掌。");
+        }
+        else if (Current == FlowStep.Finger)
+        {
+            _fingerAreas.Clear();
+            _fingerPressures.Clear();
+            _fingerPeakAreaPx2 = null;
+            _fingerPeakPressure = null;
+            RefreshFingerPeakText();
+            SetStatus("触摸尺寸覆盖已变化，请重新记录手指。");
+        }
+    }
+
+    private void OnMainWindowClosed(object? sender, EventArgs e)
+    {
+        TouchSizeOverride.Changed -= OnTouchSizeOverrideChanged;
+        TouchSizeOverride.Disable();
+        _touchSizeOverrideWindow?.Close();
+        _touchSizeOverrideWindow = null;
+        _touch.Dispose();
     }
 
     /// <summary>把窗口限制在主屏工作区内：高 DPI 下窗口按物理像素会超过屏幕，
@@ -887,6 +955,8 @@ public partial class MainWindow : Window
     /// <summary>初始（未选路线）：一条含「选路线」的默认序列。</summary>
     private void InitFlow()
     {
+        _palmTraceVisited = false;
+        _traceRevisitFromResult = false;
         _flow.Clear();
         _flow.Add(FlowStep.Route);
         _flow.Add(FlowStep.ScreenPick);
@@ -901,6 +971,8 @@ public partial class MainWindow : Window
     /// <summary>按所选方式构造步骤序列，并直接进入第一步。</summary>
     private void BuildFlow(bool traceRoute)
     {
+        _palmTraceVisited = false;
+        _traceRevisitFromResult = false;
         _flow.Clear();
         _edidUnusable = false;
         _flow.Add(FlowStep.Route);
@@ -929,6 +1001,8 @@ public partial class MainWindow : Window
     private void ShowFlow()
     {
         FlowStep s = Current;
+        if (s == FlowStep.PalmTrace)
+            _palmTraceVisited = true;
         StepRoute.Visibility = Vis(s == FlowStep.Route);
         StepScreenPick.Visibility = Vis(s == FlowStep.ScreenPick);
         StepScreen.Visibility = Vis(s == FlowStep.Screen);
@@ -939,9 +1013,11 @@ public partial class MainWindow : Window
         Step6.Visibility = Vis(s == FlowStep.Result);
 
         StepTitle.Text = TitleOf(s);
-        BackBtn.IsEnabled = _flowIndex > 0;
+        bool traceRevisit = s == FlowStep.PalmTrace && _traceRevisitFromResult;
+        BackBtn.Visibility = traceRevisit ? Visibility.Collapsed : Visibility.Visible;
+        BackBtn.IsEnabled = !traceRevisit && _flowIndex > 0;
         NextBtn.Visibility = Vis(s != FlowStep.Result);
-        NextBtn.Content = s == FlowStep.Finger ? "完成" : "下一步";
+        NextBtn.Content = traceRevisit || s == FlowStep.Finger ? "完成" : "下一步";
 
         if (s == FlowStep.ScreenPick)
             UpdateScreenPick();
@@ -955,6 +1031,42 @@ public partial class MainWindow : Window
             BuildResult();
 
         Log.Info($"进入 {TitleOf(s)}");
+    }
+
+    /// <summary>
+    /// 末页选择「手掌描摹」时：本次流程没经过描摹步骤就询问用户，
+    /// 同意后把该步骤插回当前流程并跳转过去。
+    /// </summary>
+    private bool OnPalmTraceRequested()
+    {
+        if (_palmTraceVisited)
+            return true;
+
+        MessageBoxResult answer = MessageBox.Show(
+            this,
+            "这次校准没有经过“描摹手掌”步骤。\n\n"
+            + "是否现在返回手掌描摹页补做描摹？\n\n"
+            + "【是】跳转到手掌描摹页，完成后继续后面的步骤。\n"
+            + "【否】保持当前长宽比设置。",
+            "手掌描摹",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (answer != MessageBoxResult.Yes)
+            return false;
+
+        if (!_flow.Contains(FlowStep.PalmTrace))
+        {
+            int pressIndex = _flow.IndexOf(FlowStep.Press);
+            int insertIndex = pressIndex >= 0
+                ? pressIndex
+                : Math.Max(0, _flow.IndexOf(FlowStep.Result));
+            _flow.Insert(insertIndex, FlowStep.PalmTrace);
+        }
+
+        _traceRevisitFromResult = true;
+        _flowIndex = _flow.IndexOf(FlowStep.PalmTrace);
+        ShowFlow();
+        return true;
     }
 
     private void OnBack(object sender, RoutedEventArgs e)
@@ -1019,6 +1131,11 @@ public partial class MainWindow : Window
                     SetStatus("请在左侧描摹手掌，或在右侧填入手掌宽/高（px）。");
                     return;
                 }
+                if (_traceRevisitFromResult)
+                {
+                    CompleteTraceRevisit();
+                    return;
+                }
                 Advance();
                 break;
 
@@ -1048,6 +1165,27 @@ public partial class MainWindow : Window
                 Advance();
                 break;
         }
+    }
+
+    private void CompleteTraceRevisit()
+    {
+        _palmTraceVisited = true;
+        _traceRevisitFromResult = false;
+
+        int traceIndex = _flow.IndexOf(FlowStep.PalmTrace);
+        if (traceIndex >= 0)
+            _flow.RemoveAt(traceIndex);
+
+        int resultIndex = _flow.IndexOf(FlowStep.Result);
+        if (resultIndex < 0)
+        {
+            _flow.Add(FlowStep.Result);
+            resultIndex = _flow.Count - 1;
+        }
+
+        _flowIndex = resultIndex;
+        ShowFlow();
+        SetStatus("手掌描摹已完成，已返回结果页。");
     }
 
     // ================= 屏幕标定方式（三选一，选完进对应界面）=================
@@ -1201,6 +1339,9 @@ public partial class MainWindow : Window
 
     private void OnSample(TouchSample s)
     {
+        if (TouchSizeOverride.TryApplyToSample(s, out TouchSample overriddenSample))
+            s = overriddenSample;
+
         long nowTicks = Environment.TickCount64;
         _lastSampleTicks = nowTicks;
         if (nowTicks - _lastSampleLogTicks >= 250)

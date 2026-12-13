@@ -10,7 +10,7 @@
         <!-- 左：预览区 -->
         <Grid Grid.Column="0">
             <Border x:Name="Host" Background="#FF101010">
-                <TextBlock Text="用真触摸屏按一下：绿色擦除区 = 接触尺寸 × K"
+                <TextBlock Text="按一下真触摸屏：黄色点是接触中心，绿色框是当前算出的擦除区"
                            Foreground="#FF808080" HorizontalAlignment="Center" VerticalAlignment="Center"
                            TextWrapping="Wrap" TextAlignment="Center" FontSize="15" IsHitTestVisible="False" />
             </Border>
@@ -24,7 +24,7 @@
         <Border Grid.Column="1" Width="470" Background="#FFF5F5F5" BorderBrush="#FFCCCCCC" BorderThickness="1,0,0,0">
             <ScrollViewer VerticalScrollBarVisibility="Auto" PanningMode="VerticalOnly" Padding="12">
                 <StackPanel>
-                    <TextBlock Text="面积擦预览" FontWeight="Bold" FontSize="15" Foreground="#FF1E1E1E" />
+                    <TextBlock Text="手掌擦预览与参数" FontWeight="Bold" FontSize="15" Foreground="#FF1E1E1E" />
 
                     <TextBlock Text="接触来源" Margin="0,10,0,0" Foreground="#FF444444" />
                     <ComboBox x:Name="SourceModeCombo" SelectedIndex="0" Margin="0,4,0,0"
@@ -70,23 +70,24 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="K 倍率" VerticalAlignment="Center" Foreground="#FF444444" />
+                                <TextBlock Grid.Column="0" Text="擦除区倍率" VerticalAlignment="Center" Foreground="#FF444444" />
                                 <Slider x:Name="KTrimSlider" Grid.Column="1" Minimum="0.5" Maximum="2" Value="1"
                                         TickFrequency="0.01" Margin="8,0,0,0" ValueChanged="OnKTrimChanged" />
                                 <Button Grid.Column="2" Content="恢复" Padding="6,1" FontSize="11" Margin="8,0,0,0"
                                         Click="OnResetKTrim" />
                             </Grid>
-                            <TextBlock x:Name="KTrimValueText" FontSize="11" Foreground="#FF666666" Text="×1.00" />
+                            <TextBlock x:Name="KTrimValueText" FontSize="11" Foreground="#FF666666" Text="×1.00（在 K 定值上再乘）" />
                         </StackPanel>
                     </GroupBox>
 
                     <!-- 手掌擦：两类判定 + 擦除区 -->
                     <GroupBox Header="手掌擦">
                         <StackPanel Margin="6">
-                            <TextBlock Text="判定方式（两类可同时启用）" Foreground="#FF444444" />
+                            <TextBlock TextWrapping="Wrap" Foreground="#FF555555"
+                                       Text="先判断这次是“手掌擦”还是“书写”：多指和面积两种判定可同时启用。判定为手掌擦后，再用下面的面积、限制和压感决定擦除区多大。" />
 
                             <!-- 类一：靠多点（时间窗内 ≥N 个、且聚在手掌握大小的范围内 → 判手掌擦） -->
-                            <CheckBox x:Name="MultiTouchPalmCheck" Content="靠多点（多点判手掌）" IsChecked="True"
+                            <CheckBox x:Name="MultiTouchPalmCheck" Content="多个触点同时按下时，判为手掌擦" IsChecked="False"
                                       Margin="0,4,0,0" Checked="OnMultiTouchPalmChanged" Unchecked="OnMultiTouchPalmChanged" />
                             <StackPanel x:Name="MultiTouchDetailPanel" Margin="16,2,0,0">
                                 <StackPanel Orientation="Horizontal">
@@ -106,18 +107,18 @@
                                              KeyDown="OnPalmGroupWindowKeyDown" />
                                 </StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
-                                    <TextBlock Text="大小上限" VerticalAlignment="Center" Foreground="#FF444444" />
+                                    <TextBlock Text="一组触点的最大铺开范围" VerticalAlignment="Center" Foreground="#FF444444" />
                                     <Slider x:Name="PalmGroupTolSlider" Width="120" Minimum="1" Maximum="2" Value="1"
                                             TickFrequency="0.05" Margin="8,0,0,0" ValueChanged="OnPalmGroupTolChanged" />
                                     <Button Content="恢复" Padding="6,1" FontSize="11" Margin="8,0,0,0"
                                             Click="OnResetPalmGroupTol" />
                                 </StackPanel>
                                 <TextBlock x:Name="PalmGroupTolValueText" FontSize="11" Foreground="#FF666666"
-                                           Text="×1.00（手掌宽高的倍数上限）" Margin="64,0,0,0" />
+                                           Text="×1.00（以校准手掌宽高为基准）" Margin="0,0,0,0" />
                             </StackPanel>
 
                             <!-- 类二：靠面积（单根接触面积 ≥ 阈值 → 判手掌擦） -->
-                            <CheckBox x:Name="AreaThresholdCheck" Content="靠面积（面积阈值）" IsChecked="True"
+                            <CheckBox x:Name="AreaThresholdCheck" Content="单根接触面积达到阈值时，判为手掌擦" IsChecked="True"
                                       Margin="0,6,0,0" Checked="OnAreaThresholdCheckChanged"
                                       Unchecked="OnAreaThresholdCheckChanged" />
                             <StackPanel x:Name="AreaThresholdDetailPanel" Margin="16,2,0,0">
@@ -137,19 +138,23 @@
                             </StackPanel>
 
                             <Border Height="1" Background="#FFDDDDDD" Margin="0,8,0,8" />
-                            <TextBlock Text="擦除区" Foreground="#FF444444" />
-                            <CheckBox x:Name="FollowSizeCheck" Content="随触摸尺寸（按多大擦多大）" IsChecked="True"
+                            <TextBlock Text="擦除区大小" Foreground="#FF444444" />
+                            <CheckBox x:Name="FollowSizeCheck" Content="擦除区随触摸面积变化（接触越大，擦除区越大）" IsChecked="True"
                                       Margin="0,4,0,0" Checked="OnFollowSizeChanged" Unchecked="OnFollowSizeChanged" />
-                            <StackPanel x:Name="PalmLimitPanel" Orientation="Horizontal" Margin="16,4,0,0">
-                                <TextBlock Text="限制" VerticalAlignment="Center" Foreground="#FF444444" />
-                                <RadioButton x:Name="PalmLimitNone" Content="不限" GroupName="PalmLimit"
-                                             Margin="8,0,0,0" Checked="OnPalmLimitChanged" />
-                                <RadioButton x:Name="PalmLimitFloor" Content="下限" GroupName="PalmLimit"
-                                             Margin="8,0,0,0" IsChecked="True" Checked="OnPalmLimitChanged" />
-                                <RadioButton x:Name="PalmLimitCap" Content="上限" GroupName="PalmLimit"
-                                             Margin="8,0,0,0" Checked="OnPalmLimitChanged" />
+                            <StackPanel x:Name="PalmLimitPanel" Margin="16,4,0,0">
+                                <TextBlock Text="擦除区相对“校准手掌大小”的限制" Foreground="#FF444444" />
+                                <RadioButton x:Name="PalmLimitNone" Content="不限制：可以比手掌小，也可以比手掌大"
+                                             GroupName="PalmLimit" Margin="0,3,0,0" Checked="OnPalmLimitChanged" />
+                                <RadioButton x:Name="PalmLimitFloor" Content="至少手掌大小：接触再小也不会小于手掌"
+                                             GroupName="PalmLimit" Margin="0,2,0,0" IsChecked="True"
+                                             Checked="OnPalmLimitChanged" />
+                                <RadioButton x:Name="PalmLimitCap" Content="最多手掌大小：接触再大也不会超过手掌"
+                                             GroupName="PalmLimit" Margin="0,2,0,0" Checked="OnPalmLimitChanged" />
+                                <TextBlock Text="这里限制的是每次算出的静态大小，不是同一次按压过程中的锁定。"
+                                           Margin="0,3,0,0" FontSize="11" Foreground="#FF777777"
+                                           TextWrapping="Wrap" />
                             </StackPanel>
-                            <CheckBox x:Name="PalmPressureCheck" Content="启用压感" IsChecked="True"
+                            <CheckBox x:Name="PalmPressureCheck" Content="按压力缩放擦除区（关闭则固定 1×）" IsChecked="False"
                                       Margin="0,4,0,0" Checked="OnPalmPressureChanged" Unchecked="OnPalmPressureChanged" />
                             <StackPanel x:Name="PalmPressureDetailPanel" Margin="16,4,0,0">
                                 <Grid>
@@ -158,7 +163,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="阈值" VerticalAlignment="Center" Foreground="#FF444444" />
+                                    <TextBlock Grid.Column="0" Text="1× 压感" VerticalAlignment="Center" Foreground="#FF444444" />
                                     <Slider x:Name="PalmThrSlider" Grid.Column="1" Minimum="0" Maximum="1" Value="0.5"
                                             TickFrequency="0.01" Margin="8,0,0,0" ValueChanged="OnPalmThrChanged" />
                                     <Button Grid.Column="2" Content="恢复" Padding="6,1" FontSize="11" Margin="8,0,0,0"
@@ -171,24 +176,28 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="最大放大" VerticalAlignment="Center" Foreground="#FF444444" />
+                                    <TextBlock Grid.Column="0" Text="满压倍率" VerticalAlignment="Center" Foreground="#FF444444" />
                                     <Slider x:Name="PalmMaxSlider" Grid.Column="1" Minimum="1" Maximum="3" Value="2"
                                             TickFrequency="0.05" Margin="8,0,0,0" ValueChanged="OnPalmMaxChanged" />
                                     <Button Grid.Column="2" Content="恢复" Padding="6,1" FontSize="11" Margin="8,0,0,0"
                                             Click="OnResetPalmMax" />
                                 </Grid>
-                                <TextBlock x:Name="PalmMaxValueText" FontSize="11" Foreground="#FF666666" Text="×2.00" Margin="40,0,0,0" />
+                                <TextBlock x:Name="PalmMaxValueText" FontSize="11" Foreground="#FF666666" Text="最低 ×0.50 / 最高 ×2.00" Margin="0,0,0,0" />
                             </StackPanel>
-                            <!-- 锁定：擦除区只增不减（随尺寸/压感至少开一个才显示，见 SyncEnableStates） -->
-                            <CheckBox x:Name="LockPalmSizeCheck" Content="擦时只增不减" IsChecked="False"
+                            <!-- 锁定：同一次按压内擦除区只扩大，不缩小。 -->
+                            <CheckBox x:Name="LockPalmSizeCheck" Content="同一次按压内只扩大，不缩小" IsChecked="False"
                                       Margin="0,8,0,0" Checked="OnLockPalmSizeChanged" Unchecked="OnLockPalmSizeChanged" />
+                            <TextBlock x:Name="LockPalmSizeHintText"
+                                       Text="只影响当前这次按压：接触变轻或变小时，保留已经达到的最大擦除区；抬手后重新计算。"
+                                       Margin="16,2,0,0" FontSize="11" Foreground="#FF777777"
+                                       TextWrapping="Wrap" Visibility="Collapsed" />
                         </StackPanel>
                     </GroupBox>
 
                     <!-- 书写（未启用阈值时整块隐藏） -->
                     <GroupBox x:Name="WritingSection" Header="书写">
                         <StackPanel Margin="6">
-                            <CheckBox x:Name="WritingPressureCheck" Content="启用压感" IsChecked="True"
+                            <CheckBox x:Name="WritingPressureCheck" Content="书写点大小按压力缩放（关闭则固定 1×）" IsChecked="True"
                                       Checked="OnWritingPressureChanged" Unchecked="OnWritingPressureChanged" />
                             <StackPanel x:Name="WritingPressureDetailPanel" Margin="16,4,0,0">
                                 <Grid>
@@ -197,7 +206,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="阈值" VerticalAlignment="Center" Foreground="#FF444444" />
+                                    <TextBlock Grid.Column="0" Text="1× 压感" VerticalAlignment="Center" Foreground="#FF444444" />
                                     <Slider x:Name="WritingThrSlider" Grid.Column="1" Minimum="0" Maximum="1" Value="0.5"
                                             TickFrequency="0.01" Margin="8,0,0,0" ValueChanged="OnWritingThrChanged" />
                                     <Button Grid.Column="2" Content="恢复" Padding="6,1" FontSize="11" Margin="8,0,0,0"
@@ -210,15 +219,15 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="最大放大" VerticalAlignment="Center" Foreground="#FF444444" />
+                                    <TextBlock Grid.Column="0" Text="满压倍率" VerticalAlignment="Center" Foreground="#FF444444" />
                                     <Slider x:Name="WritingMaxSlider" Grid.Column="1" Minimum="1" Maximum="3" Value="2"
                                             TickFrequency="0.05" Margin="8,0,0,0" ValueChanged="OnWritingMaxChanged" />
                                     <Button Grid.Column="2" Content="恢复" Padding="6,1" FontSize="11" Margin="8,0,0,0"
                                             Click="OnResetWritingMax" />
                                 </Grid>
-                                <TextBlock x:Name="WritingMaxValueText" FontSize="11" Foreground="#FF666666" Text="×2.00" Margin="40,0,0,0" />
+                                <TextBlock x:Name="WritingMaxValueText" FontSize="11" Foreground="#FF666666" Text="最低 ×0.50 / 最高 ×2.00" Margin="0,0,0,0" />
                             </StackPanel>
-                            <CheckBox x:Name="WritingFollowSizeCheck" Content="书写也随触摸尺寸" IsChecked="False"
+                            <CheckBox x:Name="WritingFollowSizeCheck" Content="书写点大小也跟随接触面积" IsChecked="False"
                                       Margin="0,4,0,0" Checked="OnWritingFollowSizeChanged"
                                       Unchecked="OnWritingFollowSizeChanged" />
                         </StackPanel>
@@ -235,11 +244,11 @@
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                                 <RadioButton x:Name="AspectContact" Content="跟随触摸尺寸" GroupName="Aspect"
-                                             IsChecked="True" Checked="OnAspectChanged" />
+                                             Checked="OnAspectChanged" />
                                 <RadioButton x:Name="AspectTrace" Content="手掌描摹" GroupName="Aspect"
                                              Margin="16,0,0,0" Checked="OnAspectChanged" />
                                 <RadioButton x:Name="AspectCustom" Content="自定义" GroupName="Aspect"
-                                             Margin="16,0,0,0" Checked="OnAspectChanged" />
+                                             Margin="16,0,0,0" IsChecked="True" Checked="OnAspectChanged" />
                             </StackPanel>
                             <TextBlock x:Name="AspectTraceHint" Margin="16,2,0,0" FontSize="11" Foreground="#FFAA6600"
                                        TextWrapping="Wrap" Visibility="Collapsed"
@@ -255,18 +264,18 @@
                                            FontSize="11" Margin="6,0,0,0" />
                             </StackPanel>
                             <StackPanel x:Name="SizeScalePanel" Margin="0,6,0,0">
-                                <TextBlock Text="触摸比例（只在「跟随触摸尺寸」时生效）" Foreground="#FF444444" />
+                                <TextBlock Text="HID 宽高换算方式（只改形状，不改面积/K/阈值）" Foreground="#FF444444" />
                                 <ComboBox x:Name="SizeScaleCombo" SelectedIndex="0" Margin="0,2,0,0"
                                           SelectionChanged="OnSizeScaleChanged">
-                                    <ComboBoxItem Content="归一（按屏幕拉伸）" />
-                                    <ComboBoxItem Content="不归一（1:1）" />
+                                    <ComboBoxItem Content="按屏幕拉伸（宽高分别铺满屏幕）" />
+                                    <ComboBoxItem Content="等比例 1:1（保持设备原始宽高比例）" />
                                 </ComboBox>
                             </StackPanel>
                         </StackPanel>
                     </GroupBox>
 
                     <!-- 通用 -->
-                    <CheckBox x:Name="SmoothJitterCheck" Content="平滑抖动（防闪）" IsChecked="True"
+                    <CheckBox x:Name="SmoothJitterCheck" Content="平滑尺寸和压感微动（减少擦除区闪动）" IsChecked="True"
                               Margin="0,10,0,0" Checked="OnSmoothJitterChanged" Unchecked="OnSmoothJitterChanged" />
 
                     <!-- 状态 -->
@@ -274,7 +283,7 @@
                                Foreground="#FF0A5A9A" TextWrapping="Wrap" Text="压感：—" />
                     <TextBlock x:Name="JudgeText" Margin="0,6,0,0" FontFamily="Consolas" FontSize="12"
                                Foreground="#FF0A5A9A" TextWrapping="Wrap" Text="判定：—" />
-                    <Button Content="清除预览" Margin="0,10,0,0" Padding="4,3" HorizontalAlignment="Left"
+                    <Button Content="清除预览框与判定状态" Margin="0,10,0,0" Padding="4,3" HorizontalAlignment="Left"
                             Click="OnClearPreview" />
                     <TextBlock x:Name="EraserInfoText" Margin="0,10,0,0" TextWrapping="Wrap" FontFamily="Consolas"
                                Foreground="#FF0A5A9A" Text="—" />

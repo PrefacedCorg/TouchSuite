@@ -23,6 +23,12 @@ public partial class EraserPreviewPage : UserControl
     /// <summary>点「保存结果到文件」时触发（由宿主窗口负责落盘与结果组装）。</summary>
     public event Action? SaveRequested;
 
+    /// <summary>
+    /// 用户选择「手掌描摹」时询问宿主是否允许。返回 false 表示用户取消，
+    /// 预览页应恢复上一个长宽比选项。
+    /// </summary>
+    public event Func<bool>? PalmTraceRequested;
+
     /// <summary>保存结果提示（显示在本页按钮下方）。</summary>
     public string SavePathNotice
     {
@@ -39,6 +45,11 @@ public partial class EraserPreviewPage : UserControl
     {
         InitializeComponent();
         Engine.Changed += Redraw;
+        TouchSizeOverride.Changed += () =>
+        {
+            Engine.Clear();
+            Engine.NotifyChanged();
+        };
         Loaded += (_, _) => Redraw();
 
         // 初始勾选/滑块状态同步进引擎（XAML 解析期事件早于字段赋值，会被 null 守卫挡掉）
@@ -192,9 +203,17 @@ public partial class EraserPreviewPage : UserControl
         }
         if (r.AspectSource is not null)
         {
-            AspectCustom.IsChecked = r.AspectSource == "Custom";
-            AspectTrace.IsChecked = r.AspectSource == "Trace";
-            AspectContact.IsChecked = r.AspectSource != "Custom" && r.AspectSource != "Trace";
+            _suppressAspectUi = true;
+            try
+            {
+                AspectCustom.IsChecked = r.AspectSource == "Custom";
+                AspectTrace.IsChecked = r.AspectSource == "Trace";
+                AspectContact.IsChecked = r.AspectSource != "Custom" && r.AspectSource != "Trace";
+            }
+            finally
+            {
+                _suppressAspectUi = false;
+            }
         }
         if (r.AspectW is double aw && aw > 0) AspectWInput.Text = aw.ToString("0.###");
         if (r.AspectH is double ah && ah > 0) AspectHInput.Text = ah.ToString("0.###");
@@ -439,6 +458,9 @@ public partial class EraserPreviewPage : UserControl
         double sy = Engine.PxPerDiuY > 0 ? Engine.PxPerDiuY : 1;
         DpiScale dpi = VisualTreeHelper.GetDpi(this);
         Point hostOrigin = Host.PointToScreen(new Point(0, 0));
+        string overrideText = s.OverrideWidthRaw is int rawW && s.OverrideHeightRaw is int rawH
+            ? $"；raw 覆盖 W={rawW} H={rawH}"
+            : "";
 
         // 多指：逐根接触各算各的面积 / 位置 / 判定
         if (s.Contacts is { Count: > 1 } contacts)
@@ -447,18 +469,18 @@ public partial class EraserPreviewPage : UserControl
 
             foreach (ContactRect c in contacts)
             {
-                if (c.WLogical <= 0 || c.HLogical <= 0)
+                if (c.WLogical <= 0 || c.HLogical <= 0 || fw <= 0 || fh <= 0)
                     continue;
                 double w = c.WLogical * fw;
                 double h = c.HLogical * fh;
-                if (w <= 0 || h <= 0)
-                    continue;
 
                 (double cx, double cy) = HidCenterToLocal(c.XNorm, c.YNorm, sx, sy, dpi, hostOrigin);
                 Engine.Submit(ContactSource.RawHid, c.Id,
                     new Rect(cx - w / 2, cy - h / 2, w, h),
                     applyThreshold: false,
-                    detail: $"#{c.Id} 计数 {c.WLogical}×{c.HLogical} → {Precision.Fmt(w)}×{Precision.Fmt(h)} px = {Precision.Fmt(w * h, 0)} px²",
+                    detail: $"#{c.Id} raw {c.WLogical}×{c.HLogical}"
+                          + $" → {Precision.Fmt(w)}×{Precision.Fmt(h)} px = {Precision.Fmt(w * h, 0)} px²"
+                          + overrideText,
                     deviceKey: s.DeviceKey);
             }
             return;
@@ -473,8 +495,9 @@ public partial class EraserPreviewPage : UserControl
         Engine.Submit(ContactSource.RawHid, 0,
             new Rect(cx0 - w1 / 2, cy0 - h1 / 2, w1, h1),
             applyThreshold: false,
-            detail: $"HID 计数 {s.WidthLogical}/{s.WidthLogMax}、{s.HeightLogical}/{s.HeightLogMax}"
-                  + $" ÷ 量程 × 分辨率({_resX}×{_resY}) = {Precision.Fmt(w1)}×{Precision.Fmt(h1)} px = {Precision.Fmt(w1 * h1, 0)} px²",
+            detail: $"HID raw W={s.WidthLogical}/{s.WidthLogMax}、H={s.HeightLogical}/{s.HeightLogMax}"
+                  + $" → {Precision.Fmt(w1)}×{Precision.Fmt(h1)} px = {Precision.Fmt(w1 * h1, 0)} px²"
+                  + overrideText,
             deviceKey: s.DeviceKey);
     }
 
@@ -511,11 +534,13 @@ public partial class EraserPreviewPage : UserControl
 
     private void UpdateValueTexts()
     {
-        KTrimValueText.Text = $"×{KTrimSlider.Value:0.00}";
+        KTrimValueText.Text = $"×{KTrimSlider.Value:0.00}（在 K 定值上再乘）";
         PalmThrValueText.Text = $"{PalmThrSlider.Value:0.00}";
-        PalmMaxValueText.Text = $"×{PalmMaxSlider.Value:0.00}";
+        PalmMaxValueText.Text =
+            $"最低 ×{1 / Math.Max(1, PalmMaxSlider.Value):0.00} / 最高 ×{PalmMaxSlider.Value:0.00}";
         WritingThrValueText.Text = $"{WritingThrSlider.Value:0.00}";
-        WritingMaxValueText.Text = $"×{WritingMaxSlider.Value:0.00}";
+        WritingMaxValueText.Text =
+            $"最低 ×{1 / Math.Max(1, WritingMaxSlider.Value):0.00} / 最高 ×{WritingMaxSlider.Value:0.00}";
         AreaThresholdValueText.Text = Engine.HasThresholdRange
             ? $"当前 {Precision.Fmt(AreaThresholdSlider.Value, 0)} px²"
             : "—（待标定）";
@@ -550,7 +575,9 @@ public partial class EraserPreviewPage : UserControl
         if (WritingSection is not null) WritingSection.Visibility = Vis(areaThrOn || multiOn);
 
         // 「擦时只增不减」要靠“面积在本次按压内会变”才有意义：随尺寸（接触）或手掌擦压感至少开一个
-        if (LockPalmSizeCheck is not null) LockPalmSizeCheck.Visibility = Vis(followSize || palmOn);
+        bool lockAvailable = followSize || palmOn;
+        if (LockPalmSizeCheck is not null) LockPalmSizeCheck.Visibility = Vis(lockAvailable);
+        if (LockPalmSizeHintText is not null) LockPalmSizeHintText.Visibility = Vis(lockAvailable);
 
         if (PalmLimitPanel is not null) PalmLimitPanel.Visibility = Vis(followSize);
 
@@ -646,7 +673,8 @@ public partial class EraserPreviewPage : UserControl
         if (_suppressSlider || PalmMaxValueText is null)
             return;
         Engine.PalmNormMax = e.NewValue;
-        PalmMaxValueText.Text = $"×{e.NewValue:0.00}";
+        PalmMaxValueText.Text =
+            $"最低 ×{1 / Math.Max(1, e.NewValue):0.00} / 最高 ×{e.NewValue:0.00}";
         Engine.NotifyChanged();
     }
 
@@ -692,7 +720,8 @@ public partial class EraserPreviewPage : UserControl
         if (_suppressSlider || WritingMaxValueText is null)
             return;
         Engine.WritingNormMax = e.NewValue;
-        WritingMaxValueText.Text = $"×{e.NewValue:0.00}";
+        WritingMaxValueText.Text =
+            $"最低 ×{1 / Math.Max(1, e.NewValue):0.00} / 最高 ×{e.NewValue:0.00}";
         Engine.NotifyChanged();
     }
 
@@ -727,13 +756,35 @@ public partial class EraserPreviewPage : UserControl
         ParseAspect();
     }
 
+    private bool _suppressAspectUi;
+
     private void OnAspectChanged(object sender, RoutedEventArgs e)
     {
-        if (AspectCustom is null || AspectTrace is null || AspectContact is null)
+        if (_suppressAspectUi || AspectCustom is null || AspectTrace is null || AspectContact is null)
             return;
-        Engine.Aspect = AspectCustom.IsChecked == true ? AspectSource.Custom
+
+        AspectSource requested = AspectCustom.IsChecked == true ? AspectSource.Custom
             : AspectTrace.IsChecked == true ? AspectSource.Trace
             : AspectSource.Contact;
+        if (requested == AspectSource.Trace && PalmTraceRequested is not null
+            && !PalmTraceRequested())
+        {
+            _suppressAspectUi = true;
+            try
+            {
+                AspectCustom.IsChecked = Engine.Aspect == AspectSource.Custom;
+                AspectTrace.IsChecked = Engine.Aspect == AspectSource.Trace;
+                AspectContact.IsChecked = Engine.Aspect == AspectSource.Contact;
+            }
+            finally
+            {
+                _suppressAspectUi = false;
+            }
+            SyncEnableStates();
+            return;
+        }
+
+        Engine.Aspect = requested;
         ParseAspect();
         SyncEnableStates();
         Engine.NotifyChanged();
@@ -749,6 +800,9 @@ public partial class EraserPreviewPage : UserControl
 
     private void ParseAspect()
     {
+        if (AspectWInput is null || AspectHInput is null)
+            return;
+
         double.TryParse(AspectWInput.Text.Trim(), out double w);
         double.TryParse(AspectHInput.Text.Trim(), out double h);
         if (w > 0 && h > 0)
@@ -834,7 +888,7 @@ public partial class EraserPreviewPage : UserControl
             return;
         Engine.PalmGroupTol = PalmGroupTolSlider.Value;
         if (PalmGroupTolValueText is not null)
-            PalmGroupTolValueText.Text = $"×{PalmGroupTolSlider.Value:0.00}（手掌宽高的倍数上限）";
+            PalmGroupTolValueText.Text = $"×{PalmGroupTolSlider.Value:0.00}（以校准手掌宽高为基准）";
         Engine.NotifyChanged();
     }
 
@@ -918,6 +972,9 @@ public partial class EraserPreviewPage : UserControl
             sb.Append($"压感: {p01:0.000}（0~1，来自 {s.Source}）\n");
         else
             sb.Append("压感: 无\n");
+
+        if (s.OverrideWidthRaw is int ow && s.OverrideHeightRaw is int oh)
+            sb.Append($"raw 尺寸覆盖: W={ow} H={oh}（替换 HID 计数，后续按量程换算）\n");
 
         double? areaPx2 = SamplePx.AreaPx2(s, _resX, _resY, Engine.PxPerDiuX, Engine.PxPerDiuY);
         (double W, double H)? size = SamplePx.SizePx(s, _resX, _resY, Engine.SizeScale, Engine.PxPerDiuX, Engine.PxPerDiuY);
