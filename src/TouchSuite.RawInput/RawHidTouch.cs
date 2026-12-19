@@ -122,6 +122,7 @@ public static class RawHidTouch
         /// <summary>顶层集合的 UsagePage/Usage（0x0D:0x04 等）。宿主按句柄过滤报文来源时用。</summary>
         public ushort UsagePage;
         public ushort Usage;
+        public bool IsPen => UsagePage == 0x0D && Usage is 0x01 or 0x02 or 0x20;
         public readonly List<Cap> Widths = new();      // 0x0D:0x48（每个触点槽位一条）
         public readonly List<Cap> Heights = new();     // 0x0D:0x49
         public readonly List<Cap> Pressures = new();   // 0x0D:0x30
@@ -150,6 +151,10 @@ public static class RawHidTouch
 
         /// <summary>声明了「感应范围内 0x0D:0x32」的槽位：只给需要用它判活的宿主（HidTouchBridge）。</summary>
         public readonly HashSet<ushort> InRangeLinks = new();
+
+        /// <summary>声明了「翻转 0x0D:0x3C」或「橡皮 0x0D:0x45」的槽位：RawInput 书写路径跳过这些帧，交给 WPF 橡皮处理。</summary>
+        public readonly HashSet<ushort> InvertLinks = new();
+        public readonly HashSet<ushort> EraserLinks = new();
 
         /// <summary>上一帧「真的按下」的各槽位取值。抬手过渡帧用它补出最后一组坐标 / 尺寸。</summary>
         public readonly Dictionary<ushort, LinkValues> LastValues = new();
@@ -310,6 +315,8 @@ public static class RawHidTouch
 
     private const ushort UsageTipSwitch = 0x42;   // 0x0D:0x42 笔尖接触（该槽位真的按下）
     private const ushort UsageInRange = 0x32;     // 0x0D:0x32 感应范围内（没有 TipSwitch 时判活用）
+    private const ushort UsageInvert = 0x3C;      // 0x0D:0x3C 笔尾翻转
+    private const ushort UsageEraser = 0x45;      // 0x0D:0x45 橡皮擦按键/笔尾
 
     /// <summary>延迟模式半组的最长等待（ms）：超过就把已收到的发出去，避免续报丢了把手指扣住。</summary>
     private const int PendingTimeoutMs = 60;
@@ -436,7 +443,7 @@ public static class RawHidTouch
                 Handle = hDevice,
                 Tag = TagOf(hDevice, name),
                 Preparsed = preparsed,
-                IsTouch = caps.UsagePage == 0x0D && caps.Usage is 0x04 or 0x20 or 0x22 or 0x05,
+                IsTouch = caps.UsagePage == 0x0D && caps.Usage is 0x01 or 0x02 or 0x04 or 0x05 or 0x20 or 0x22,
                 UsagePage = caps.UsagePage,
                 Usage = caps.Usage,
             };
@@ -490,6 +497,13 @@ public static class RawHidTouch
                 }
             }
 
+            // 避免把不含指向坐标的厂商数字化器集合（例如纯按钮/配置集合）误当成数位板笔。
+            if (caps.Usage is 0x01 or 0x02 && (ctx.Xs.Count == 0 || ctx.Ys.Count == 0))
+            {
+                Marshal.FreeHGlobal(preparsed);
+                continue;
+            }
+
             // 全部触点槽位（升序）：报文解码时逐个槽位取，而不是一律传 0
             ctx.Links = ctx.Widths.Concat(ctx.Heights).Concat(ctx.Xs).Concat(ctx.Ys).Concat(ctx.Pressures)
                 .Select(c => c.Link).Distinct().OrderBy(x => x).ToArray();
@@ -518,6 +532,16 @@ public static class RawHidTouch
                             && (isRange ? uMin <= UsageInRange && UsageInRange <= uMax : uMin == UsageInRange);
                         if (hasInRange)
                             ctx.InRangeLinks.Add(link);
+
+                        bool hasInvert = page == 0x0D
+                            && (isRange ? uMin <= UsageInvert && UsageInvert <= uMax : uMin == UsageInvert);
+                        if (hasInvert)
+                            ctx.InvertLinks.Add(link);
+
+                        bool hasEraser = page == 0x0D
+                            && (isRange ? uMin <= UsageEraser && UsageEraser <= uMax : uMin == UsageEraser);
+                        if (hasEraser)
+                            ctx.EraserLinks.Add(link);
                     }
                 }
             }
@@ -547,6 +571,8 @@ public static class RawHidTouch
     /// 碰鼠标 0x01 / 键盘 0x06 等会把 WPF 自己的 raw input 顶掉。</summary>
     private static RAWINPUTDEVICE[] DeviceSpec(uint flags, IntPtr hwnd) => new[]
     {
+        new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x01, dwFlags = flags, hwndTarget = hwnd },   // 数字化器（部分数位板）
+        new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x02, dwFlags = flags, hwndTarget = hwnd },   // 笔（Windows Ink 数位板）
         new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x04, dwFlags = flags, hwndTarget = hwnd },   // 触摸屏
         new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x20, dwFlags = flags, hwndTarget = hwnd },   // 笔
         new RAWINPUTDEVICE { usUsagePage = 0x0D, usUsage = 0x22, dwFlags = flags, hwndTarget = hwnd },   // 手指
@@ -659,7 +685,7 @@ public static class RawHidTouch
 
         RAWINPUTDEVICE[] devices = DeviceSpec(RIDEV_REMOVE, IntPtr.Zero);
         bool ok = RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-        RawInputDiagnostics.Write($"[RawInput] 反注册 0x0D 系列 4 条 → {(ok ? "成功" : $"失败 win32Error={Marshal.GetLastWin32Error()}")}");
+        RawInputDiagnostics.Write($"[RawInput] 反注册 0x0D 系列 {devices.Length} 条 → {(ok ? "成功" : $"失败 win32Error={Marshal.GetLastWin32Error()}")}");
         _registered = false;   // 无论成败都不再当"已注册"，重复调用走跳过分支
         return ok;
     }
@@ -783,8 +809,9 @@ public static class RawHidTouch
                 // 第一遍：按 TipSwitch 过滤（只认真的按下的槽位，排除残留幽灵槽）；同时记住本帧各槽位取值
                 List<RawContact> contacts = ReadAllLinks(ctx, report, requireTip);
 
-                // 兜底：**只在这台设备从来没置过 TipSwitch** 时忽略它再收一次（个别驱动的怪癖）。
-                if (contacts.Count == 0 && requireTip && !ctx.TipEverSeen)
+                // 兜底：**只在这台非笔设备从来没置过 TipSwitch** 时忽略它再收一次（个别触摸驱动的怪癖）。
+                // 笔设备绝不能走兜底，否则首次落笔前的悬停帧（TipSwitch=0）会在空中出墨。
+                if (contacts.Count == 0 && requireTip && !ctx.TipEverSeen && !ctx.IsPen)
                     contacts = ReadAllLinks(ctx, report, requireTip: false);
 
                 bool hasCount = TryReadContactCount(ctx, report, out uint count);
@@ -986,7 +1013,7 @@ public static class RawHidTouch
         {
             if (!ctx.LastValues.TryGetValue(link, out LinkValues last))
                 continue;
-            if ((ctx.HasWidth && last.WLogical <= 0) || (ctx.HasHeight && last.HLogical <= 0))
+            if (RequireContactSize && ((ctx.HasWidth && last.WLogical <= 0) || (ctx.HasHeight && last.HLogical <= 0)))
                 continue;
 
             list.Add(new RawContact(link, last.HasCid, last.ContactId, Down: false,
@@ -1006,6 +1033,13 @@ public static class RawHidTouch
     private static bool TryReadLink(DeviceCtx ctx, byte[] report, uint len, ushort link, bool requireTip, out LinkValues v)
     {
         v = default;
+
+        if (ctx.IsPen
+            && ((ctx.InvertLinks.Contains(link) && Pressed(ctx, report, len, link, UsageInvert))
+                || (ctx.EraserLinks.Contains(link) && Pressed(ctx, report, len, link, UsageEraser))))
+        {
+            return false;
+        }
 
         // 该槽位是否真的按下（只对声明了 TipSwitch 的槽位做这个判断）
         if (requireTip && ctx.TipSwitchLinks.Contains(link))
