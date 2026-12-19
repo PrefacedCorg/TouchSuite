@@ -85,6 +85,10 @@ public static class InputThread
     private static bool _startOk;
     private static string _startDetail = "";
     private static List<RawHidTouch.HidDeviceInfo> _devices = new();
+    private static long _lastForwardedHoverTicks;
+    private static bool _forwardAllSystemPointerHover;
+    private static readonly long MouseHoverForwardIntervalTicks =
+        Math.Max(1, Stopwatch.Frequency / 60);
 
     /// <summary>
     /// 启动输入线程并等它完成注册（触摸 + RAWMOUSE）。
@@ -180,22 +184,18 @@ public static class InputThread
         return RawInputWin32.PostMessageW(hwnd, (uint)ReRegisterMessage, IntPtr.Zero, IntPtr.Zero);
     }
 
-    /// <summary>在输入线程上重新注册触摸与鼠标，不重建窗口/线程。</summary>
+    /// <summary>
+    /// 在输入线程上只重新注册 0x0D 数字化器，不重建窗口/线程，也不重绑 RAWMOUSE。
+    /// RAWMOUSE 在同进程辅助窗口激活时不会被抢走，焦点切换时重绑反而会打断正在使用的鼠标流。
+    /// </summary>
     private static void ReRegisterCore()
     {
         if (_hwnd == IntPtr.Zero)
             return;
 
         bool hid = RawHidTouch.Register(_hwnd, out int hidError);
-        bool mouse = true;
-        int mouseError = 0;
-        if (_registerMouse)
-            mouse = RawMouseInput.Register(_hwnd, out mouseError);
-        string detail = hid
-            ? (mouse ? "" : $"鼠标注册失败 err={mouseError}")
-            : $"触摸注册失败 err={hidError}";
-        RawInputDiagnostics.Write($"[输入线程] 重新注册 触摸={hid} "
-            + $"鼠标={(_registerMouse ? mouse.ToString() : "跳过")} {detail}");
+        string detail = hid ? "" : $"触摸注册失败 err={hidError}";
+        RawInputDiagnostics.Write($"[输入线程] 重新注册 0x0D 触摸={hid} 鼠标=跳过 {detail}");
     }
 
     /// <summary>UI 线程取走当前积压（保持到达顺序）。</summary>
@@ -330,7 +330,8 @@ public static class InputThread
             // 先按鼠标解：RAWMOUSE 与 HID 报文在同一个 WM_INPUT 通路上，靠 dwType 区分。
             if (RawMouseInput.TryRead(lParam, out RawMouseInput.Event mouse, out _))
             {
-                Enqueue(new InputItem(mouse, ticks));
+                if (ShouldForwardMouse(mouse, ticks))
+                    Enqueue(new InputItem(mouse, ticks));
                 return;
             }
 
@@ -349,6 +350,32 @@ public static class InputThread
             // 非托管窗口过程的边界：异常不能逃出去。
             RawInputDiagnostics.Write($"[输入线程] WM_INPUT 解析异常：{ex}");
         }
+    }
+
+    /// <summary>
+    /// 单鼠标/系统指针模式只需要在按下、按住和抬起期间拿到完整高频轨迹；悬停移动
+    /// 最多以 60Hz 送一份用于设备活跃判定。否则 800~1000Hz 鼠标会把共享内存、
+    /// 唤醒事件和宿主 UI 队列全部刷满，切焦点时尤其明显。多鼠标软件光标模式仍全量转发。
+    /// </summary>
+    private static bool ShouldForwardMouse(RawMouseInput.Event mouse, long ticks)
+    {
+        if (!mouse.Move || mouse.LeftDown || mouse.ButtonFlags != 0)
+            return true;
+        if (mouse.Promoted)
+            return false;
+
+        bool useSystemPointer = RawMouseInput.UseSystemPointerPositionProvider?.Invoke()
+            ?? RawMouseInput.UseSystemPointerPosition;
+        if (!useSystemPointer)
+            return true;
+
+        if (_lastForwardedHoverTicks != 0
+            && ticks - _lastForwardedHoverTicks < MouseHoverForwardIntervalTicks)
+            return _forwardAllSystemPointerHover;
+
+        _lastForwardedHoverTicks = ticks;
+        _forwardAllSystemPointerHover = RawMouseInput.ConcurrentActiveCount(1.5) >= 2;
+        return true;
     }
 
     /// <summary>报文里的设备不在表里（例如启动后才出现的合成指针设备）→ 限流重扫补进表。</summary>
