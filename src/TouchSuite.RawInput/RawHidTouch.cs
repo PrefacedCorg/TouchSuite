@@ -312,8 +312,8 @@ public static class RawHidTouch
         out uint usageValue, IntPtr preparsedData, byte[] report, uint reportLength);
 
     [DllImport("hid.dll")]
-    private static extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection,
-        ref ushort usageList, ref uint usageLength, IntPtr preparsedData, byte[] report, uint reportLength);
+    private static unsafe extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection,
+        ushort* usageList, ref uint usageLength, IntPtr preparsedData, byte[] report, uint reportLength);
 
     private const ushort UsageTipSwitch = 0x42;   // 0x0D:0x42 笔尖接触（该槽位真的按下）
     private const ushort UsageInRange = 0x32;     // 0x0D:0x32 感应范围内（没有 TipSwitch 时判活用）
@@ -576,10 +576,14 @@ public static class RawHidTouch
         {
             foreach (IntPtr stale in staleHandles)
             {
-                if (Ctx.Remove(stale, out DeviceCtx? oldCtx) && oldCtx.Preparsed != IntPtr.Zero)
+                if (Ctx.TryGetValue(stale, out DeviceCtx? oldCtx))
                 {
-                    Marshal.FreeHGlobal(oldCtx.Preparsed);
-                    oldCtx.Preparsed = IntPtr.Zero;
+                    Ctx.Remove(stale);
+                    if (oldCtx.Preparsed != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(oldCtx.Preparsed);
+                        oldCtx.Preparsed = IntPtr.Zero;
+                    }
                 }
             }
         }
@@ -1144,14 +1148,16 @@ public static class RawHidTouch
     }
 
     /// <summary>该槽位本帧的某个数字化器按钮（TipSwitch / Confidence）是否按下。</summary>
-    private static bool Pressed(DeviceCtx ctx, byte[] report, uint len, ushort link, ushort usage)
+    private static unsafe bool Pressed(DeviceCtx ctx, byte[] report, uint len, ushort link, ushort usage)
     {
-        Span<ushort> usages = stackalloc ushort[64];
-        uint n = (uint)usages.Length;
-        if (HidP_GetUsages(HidP_Input, 0x0D, link, ref MemoryMarshal.GetReference(usages), ref n, ctx.Preparsed, report, len) != HIDP_STATUS_SUCCESS)
+        const int Capacity = 64;
+        ushort* usages = stackalloc ushort[Capacity];
+        uint n = Capacity;
+        if (HidP_GetUsages(HidP_Input, 0x0D, link, usages, ref n, ctx.Preparsed, report, len) != HIDP_STATUS_SUCCESS)
             return false;
-        for (uint i = 0; i < n; i++)
-            if (usages[(int)i] == usage)
+        uint count = Math.Min(n, (uint)Capacity);
+        for (uint i = 0; i < count; i++)
+            if (usages[i] == usage)
                 return true;
         return false;
     }
