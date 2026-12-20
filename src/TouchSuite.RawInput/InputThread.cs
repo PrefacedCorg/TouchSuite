@@ -109,7 +109,7 @@ public static class InputThread
     public static bool Start(IntPtr uiHwnd, bool registerMouse, out string detail,
         out List<RawHidTouch.HidDeviceInfo> devices)
     {
-        ManualResetEventSlim signal;
+        using var signal = new ManualResetEventSlim(false);
         lock (Gate)
         {
             if (_thread is { IsAlive: true })
@@ -124,7 +124,6 @@ public static class InputThread
             _startOk = false;
             _startDetail = "";
             _devices = new List<RawHidTouch.HidDeviceInfo>();
-            signal = new ManualResetEventSlim(false);
             _startSignal = signal;
             _thread = new Thread(ThreadProc) { IsBackground = true, Name = "TouchSuite Input" };
             _thread.Start();
@@ -295,7 +294,16 @@ public static class InputThread
         _startSignal?.Set();
 
         if (!ok)
+        {
+            RawMouseInput.Unregister();
+            RawHidTouch.Unregister();
+            if (_hwnd != IntPtr.Zero)
+            {
+                _ = RawInputWin32.DestroyWindow(_hwnd);
+                _hwnd = IntPtr.Zero;
+            }
             return;
+        }
 
         while (!_stopping)
         {

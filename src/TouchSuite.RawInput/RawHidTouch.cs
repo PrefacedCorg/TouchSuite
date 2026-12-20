@@ -180,6 +180,8 @@ public static class RawHidTouch
     }
 
     private static readonly Dictionary<IntPtr, DeviceCtx> Ctx = new();
+    private static IntPtr _readBuffer;
+    private static int _readBufferSize;
 
     /// <summary>
     /// 设备表锁：输入线程解析报文、宿主（含同进程内的校准向导）重扫设备时都会碰 <see cref="Ctx"/>。
@@ -311,7 +313,7 @@ public static class RawHidTouch
 
     [DllImport("hid.dll")]
     private static extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection,
-        [Out] ushort[] usageList, ref uint usageLength, IntPtr preparsedData, byte[] report, uint reportLength);
+        ref ushort usageList, ref uint usageLength, IntPtr preparsedData, byte[] report, uint reportLength);
 
     private const ushort UsageTipSwitch = 0x42;   // 0x0D:0x42 笔尖接触（该槽位真的按下）
     private const ushort UsageInRange = 0x32;     // 0x0D:0x32 感应范围内（没有 TipSwitch 时判活用）
@@ -420,12 +422,14 @@ public static class RawHidTouch
         if (GetRawInputDeviceList(list, ref count, structSize) == unchecked((uint)-1))
             return results;
 
+        var seenHandles = new HashSet<IntPtr>();
         for (int i = 0; i < list.Length; i++)
         {
             if (list[i].dwType != RIM_TYPEHID)
                 continue;
 
             IntPtr hDevice = list[i].hDevice;
+            seenHandles.Add(hDevice);
             string name = GetDeviceName(hDevice);
             IntPtr preparsed = GetPreparsedData(hDevice, out bool ok);
             if (!ok || preparsed == IntPtr.Zero)
@@ -562,6 +566,24 @@ public static class RawHidTouch
                     + $"{name}");
         }
 
+        List<IntPtr>? staleHandles = null;
+        foreach (KeyValuePair<IntPtr, DeviceCtx> kvp in Ctx)
+        {
+            if (!seenHandles.Contains(kvp.Key))
+                (staleHandles ??= new List<IntPtr>()).Add(kvp.Key);
+        }
+        if (staleHandles != null)
+        {
+            foreach (IntPtr stale in staleHandles)
+            {
+                if (Ctx.Remove(stale, out DeviceCtx? oldCtx) && oldCtx.Preparsed != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(oldCtx.Preparsed);
+                    oldCtx.Preparsed = IntPtr.Zero;
+                }
+            }
+        }
+
         return results;
     }
 
@@ -677,16 +699,38 @@ public static class RawHidTouch
     /// <summary>反注册：dwFlags = RIDEV_REMOVE，hwndTarget = IntPtr.Zero（文档要求二者搭配）。可安全重复调用。</summary>
     public static bool Unregister()
     {
+        bool ok = true;
         if (!_registered)
         {
             RawInputDiagnostics.Write("[RawInput] 反注册跳过（当前未注册）");
-            return true;
+        }
+        else
+        {
+            RAWINPUTDEVICE[] devices = DeviceSpec(RIDEV_REMOVE, IntPtr.Zero);
+            ok = RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+            RawInputDiagnostics.Write($"[RawInput] 反注册 0x0D 系列 {devices.Length} 条 → {(ok ? "成功" : $"失败 win32Error={Marshal.GetLastWin32Error()}")}");
+            _registered = false;   // 无论成败都不再当"已注册"，重复调用走跳过分支
         }
 
-        RAWINPUTDEVICE[] devices = DeviceSpec(RIDEV_REMOVE, IntPtr.Zero);
-        bool ok = RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-        RawInputDiagnostics.Write($"[RawInput] 反注册 0x0D 系列 {devices.Length} 条 → {(ok ? "成功" : $"失败 win32Error={Marshal.GetLastWin32Error()}")}");
-        _registered = false;   // 无论成败都不再当"已注册"，重复调用走跳过分支
+        lock (DeviceGate)
+        {
+            foreach (DeviceCtx ctx in Ctx.Values)
+            {
+                if (ctx.Preparsed != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(ctx.Preparsed);
+                    ctx.Preparsed = IntPtr.Zero;
+                }
+            }
+            Ctx.Clear();
+            if (_readBuffer != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(_readBuffer);
+                _readBuffer = IntPtr.Zero;
+                _readBufferSize = 0;
+            }
+        }
+
         return ok;
     }
 
@@ -735,8 +779,15 @@ public static class RawHidTouch
         if (size == 0)
             return false;
 
-        IntPtr buf = Marshal.AllocHGlobal((int)size);
-        try
+        if ((int)size > _readBufferSize)
+        {
+            IntPtr grown = Marshal.AllocHGlobal((int)size);
+            if (_readBuffer != IntPtr.Zero)
+                Marshal.FreeHGlobal(_readBuffer);
+            _readBuffer = grown;
+            _readBufferSize = (int)size;
+        }
+        IntPtr buf = _readBuffer;
         {
             if (GetRawInputData(lParam, RID_INPUT, buf, ref size, header) != size)
                 return false;
@@ -920,10 +971,6 @@ public static class RawHidTouch
 
             return frames.Count > 0;
         }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
     }
 
     /// <summary>
@@ -1099,12 +1146,12 @@ public static class RawHidTouch
     /// <summary>该槽位本帧的某个数字化器按钮（TipSwitch / Confidence）是否按下。</summary>
     private static bool Pressed(DeviceCtx ctx, byte[] report, uint len, ushort link, ushort usage)
     {
-        var usages = new ushort[64];
+        Span<ushort> usages = stackalloc ushort[64];
         uint n = (uint)usages.Length;
-        if (HidP_GetUsages(HidP_Input, 0x0D, link, usages, ref n, ctx.Preparsed, report, len) != HIDP_STATUS_SUCCESS)
+        if (HidP_GetUsages(HidP_Input, 0x0D, link, ref MemoryMarshal.GetReference(usages), ref n, ctx.Preparsed, report, len) != HIDP_STATUS_SUCCESS)
             return false;
         for (uint i = 0; i < n; i++)
-            if (usages[i] == usage)
+            if (usages[(int)i] == usage)
                 return true;
         return false;
     }

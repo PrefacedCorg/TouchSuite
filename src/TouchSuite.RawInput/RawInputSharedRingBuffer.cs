@@ -34,8 +34,8 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
     private const int OffsetErrorLength = 72;
     private const int OffsetError = 76;
 
-    public const int DefaultSlotCount = 1024;
-    public const int DefaultSlotCapacity = 16 * 1024;
+    public const int DefaultSlotCount = 512;
+    public const int DefaultSlotCapacity = 4 * 1024;
 
     private readonly MemoryMappedFile _mapping;
     private readonly MemoryMappedViewAccessor _view;
@@ -59,62 +59,70 @@ public sealed unsafe class RawInputSharedRingBuffer : IDisposable
         if (string.IsNullOrWhiteSpace(name))
             throw new ArgumentException("共享内存名称不能为空", nameof(name));
 
-        _mapping = create
-            ? MemoryMappedFile.CreateNew(name, HeaderSize + (long)slotCount * (SlotHeaderSize + slotCapacity))
-            : MemoryMappedFile.OpenExisting(name);
-        _view = _mapping.CreateViewAccessor();
-        _viewHandle = _view.SafeMemoryMappedViewHandle;
-
-        byte* pointer = null;
-        _viewHandle.AcquirePointer(ref pointer);
-        _basePointer = pointer + _view.PointerOffset;
-        _hasPointer = true;
-
-        _canPublish = canPublish;
-        _canConsume = canConsume;
-
-        if (create)
+        try
         {
-            _slotCount = ValidateSlotCount(slotCount);
-            _slotCapacity = Math.Max(1024, slotCapacity);
-            _slotMask = _slotCount - 1;
-            _slotStride = SlotHeaderSize + _slotCapacity;
-            Volatile.Write(ref ReadLong(0), Magic);
-            Volatile.Write(ref ReadInt(OffsetVersion), Version);
-            Volatile.Write(ref ReadInt(OffsetHeaderSize), HeaderSize);
-            Volatile.Write(ref ReadInt(OffsetSlotCount), _slotCount);
-            Volatile.Write(ref ReadInt(OffsetSlotCapacity), _slotCapacity);
-            Volatile.Write(ref ReadInt(OffsetUseSystemPointer), 1);
-        }
-        else
-        {
-            if (Volatile.Read(ref ReadLong(0)) != Magic)
-                throw new InvalidDataException("RawInput 共享内存 magic 不匹配");
-            if (Volatile.Read(ref ReadInt(OffsetVersion)) != Version)
-                throw new InvalidDataException("RawInput 共享内存版本不匹配");
-            if (Volatile.Read(ref ReadInt(OffsetHeaderSize)) != HeaderSize)
-                throw new InvalidDataException("RawInput 共享内存头长度不匹配");
+            _mapping = create
+                ? MemoryMappedFile.CreateNew(name, HeaderSize + (long)slotCount * (SlotHeaderSize + slotCapacity))
+                : MemoryMappedFile.OpenExisting(name);
+            _view = _mapping.CreateViewAccessor();
+            _viewHandle = _view.SafeMemoryMappedViewHandle;
 
-            _slotCount = ValidateSlotCount(Volatile.Read(ref ReadInt(OffsetSlotCount)));
-            _slotCapacity = Math.Max(1024, Volatile.Read(ref ReadInt(OffsetSlotCapacity)));
-            _slotMask = _slotCount - 1;
-            _slotStride = SlotHeaderSize + _slotCapacity;
-        }
+            byte* pointer = null;
+            _viewHandle.AcquirePointer(ref pointer);
+            _basePointer = pointer + _view.PointerOffset;
+            _hasPointer = true;
 
-        if (_canPublish)
-        {
-            _scratch = new MemoryStream(_slotCapacity);
-            _writer = new BinaryWriter(_scratch, Encoding.UTF8, leaveOpen: true);
-            _encodedStrings = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+            _canPublish = canPublish;
+            _canConsume = canConsume;
+
+            if (create)
             {
-                [""] = Array.Empty<byte>()
-            };
+                _slotCount = ValidateSlotCount(slotCount);
+                _slotCapacity = Math.Max(1024, slotCapacity);
+                _slotMask = _slotCount - 1;
+                _slotStride = SlotHeaderSize + _slotCapacity;
+                Volatile.Write(ref ReadLong(0), Magic);
+                Volatile.Write(ref ReadInt(OffsetVersion), Version);
+                Volatile.Write(ref ReadInt(OffsetHeaderSize), HeaderSize);
+                Volatile.Write(ref ReadInt(OffsetSlotCount), _slotCount);
+                Volatile.Write(ref ReadInt(OffsetSlotCapacity), _slotCapacity);
+                Volatile.Write(ref ReadInt(OffsetUseSystemPointer), 1);
+            }
+            else
+            {
+                if (Volatile.Read(ref ReadLong(0)) != Magic)
+                    throw new InvalidDataException("RawInput 共享内存 magic 不匹配");
+                if (Volatile.Read(ref ReadInt(OffsetVersion)) != Version)
+                    throw new InvalidDataException("RawInput 共享内存版本不匹配");
+                if (Volatile.Read(ref ReadInt(OffsetHeaderSize)) != HeaderSize)
+                    throw new InvalidDataException("RawInput 共享内存头长度不匹配");
+
+                _slotCount = ValidateSlotCount(Volatile.Read(ref ReadInt(OffsetSlotCount)));
+                _slotCapacity = Math.Max(1024, Volatile.Read(ref ReadInt(OffsetSlotCapacity)));
+                _slotMask = _slotCount - 1;
+                _slotStride = SlotHeaderSize + _slotCapacity;
+            }
+
+            if (_canPublish)
+            {
+                _scratch = new MemoryStream(_slotCapacity);
+                _writer = new BinaryWriter(_scratch, Encoding.UTF8, leaveOpen: true);
+                _encodedStrings = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+                {
+                    [""] = Array.Empty<byte>()
+                };
+            }
+            else
+            {
+                _scratch = null!;
+                _writer = null!;
+                _encodedStrings = null!;
+            }
         }
-        else
+        catch
         {
-            _scratch = null!;
-            _writer = null!;
-            _encodedStrings = null!;
+            Dispose();
+            throw;
         }
     }
 
