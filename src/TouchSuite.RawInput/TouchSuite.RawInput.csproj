@@ -19,6 +19,17 @@
     <CheckEolTargetFramework>false</CheckEolTargetFramework>
     <Version>0.1.0</Version>
     <Product>TouchSuite RawInput 输入封装</Product>
+    <IsPackable>true</IsPackable>
+    <PackageId>TouchSuite.RawInput</PackageId>
+    <Title>TouchSuite.RawInput</Title>
+    <Description>Windows RawInput / HID 触摸、手写笔、鼠标与键盘输入封装库，支持 .NET Framework 4.6.2、.NET 6 与 .NET 10。</Description>
+    <PackageTags>rawinput;hid;touch;stylus;pen;mouse;keyboard;win32;windows</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
@@ -26,6 +37,10 @@
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
     <!-- net462 无内置 ValueTuple（RawMouseInput.SnapshotPositions 等公开 API 用到） -->
     <PackageReference Include="System.ValueTuple" Version="4.5.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="" />
   </ItemGroup>
 
 </Project>

@@ -1,0 +1,13 @@
+<Project>
+  <!-- Keep TouchSuite builds consistent when consumed as a git submodule. -->
+  <PropertyGroup>
+    <Authors>PrefacedCorg</Authors>
+    <Company>TouchSuite</Company>
+    <Copyright>Copyright (c) PrefacedCorg</Copyright>
+    <PackageProjectUrl>https://github.com/PrefacedCorg/TouchSuite</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/PrefacedCorg/TouchSuite</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+  </PropertyGroup>
+</Project>
