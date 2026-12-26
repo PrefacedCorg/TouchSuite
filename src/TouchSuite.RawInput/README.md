@@ -51,3 +51,7 @@ Raw Input 需要窗口消息循环。WPF 可通过 `WindowInteropHelper` 获取�
 ## 项目地址
 
 https://github.com/PrefacedCorg/TouchSuite
+
+## 许可证
+
+[MIT](https://github.com/PrefacedCorg/TouchSuite/blob/main/LICENSE)

@@ -17,7 +17,7 @@
     <UseWPF>false</UseWPF>
     <UseWindowsForms>false</UseWindowsForms>
     <CheckEolTargetFramework>false</CheckEolTargetFramework>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <Product>TouchSuite RawInput 输入封装</Product>
     <IsPackable>true</IsPackable>
     <PackageId>TouchSuite.RawInput</PackageId>
